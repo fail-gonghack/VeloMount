@@ -32,6 +32,9 @@ use crate::win32_ui::{
 pub const WINFSP_FLOSS_NOTICE: &str =
     "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)";
 
+pub const VELOMOUNT_REPO_URL: &str = "https://github.com/fail-gonghack/VeloMount";
+pub const VELOMOUNT_FEEDBACK_URL: &str =
+    "https://github.com/fail-gonghack/VeloMount/issues/new/choose";
 pub const WINFSP_REPO_URL: &str = "https://github.com/winfsp/winfsp";
 
 const ABOUT_CLASS_NAME: &str = "VeloMountAboutWnd";
@@ -45,6 +48,8 @@ static ABOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AboutHot {
+    VeloMountGithub,
+    SendFeedback,
     WinFspGithub,
     CloseOk,
 }
@@ -233,16 +238,28 @@ pub fn refresh_about_if_open() {
 }
 
 impl AboutState {
+    fn btn_velomount_rc(&self) -> RECT {
+        rect_dpi(18, 292, 134, 34, self.dpi)
+    }
+
+    fn btn_feedback_rc(&self) -> RECT {
+        rect_dpi(158, 292, 118, 34, self.dpi)
+    }
+
     fn btn_github_rc(&self) -> RECT {
-        rect_dpi(18, 292, 162, 34, self.dpi)
+        rect_dpi(282, 292, 116, 34, self.dpi)
     }
 
     fn btn_close_rc(&self) -> RECT {
-        rect_dpi(392, 292, 110, 34, self.dpi)
+        rect_dpi(406, 292, 96, 34, self.dpi)
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<AboutHot> {
-        if pt_in_rect(self.btn_github_rc(), x, y) {
+        if pt_in_rect(self.btn_velomount_rc(), x, y) {
+            Some(AboutHot::VeloMountGithub)
+        } else if pt_in_rect(self.btn_feedback_rc(), x, y) {
+            Some(AboutHot::SendFeedback)
+        } else if pt_in_rect(self.btn_github_rc(), x, y) {
             Some(AboutHot::WinFspGithub)
         } else if pt_in_rect(self.btn_close_rc(), x, y) {
             Some(AboutHot::CloseOk)
@@ -354,6 +371,28 @@ impl AboutState {
             );
 
             // 4. Footer Buttons
+            cv.draw_button(
+                self.btn_velomount_rc(),
+                t("about.btn_velomount_github"),
+                ButtonStyle::Secondary,
+                self.hovered == Some(AboutHot::VeloMountGithub),
+                self.pressed == Some(AboutHot::VeloMountGithub),
+                true,
+                self.fonts.body,
+                p,
+                d,
+            );
+            cv.draw_button(
+                self.btn_feedback_rc(),
+                t("about.btn_feedback"),
+                ButtonStyle::Secondary,
+                self.hovered == Some(AboutHot::SendFeedback),
+                self.pressed == Some(AboutHot::SendFeedback),
+                true,
+                self.fonts.body,
+                p,
+                d,
+            );
             cv.draw_button(
                 self.btn_github_rc(),
                 t("about.btn_github"),
@@ -501,6 +540,8 @@ unsafe extern "system" fn about_wnd_proc(
                     }
                     if let Some(target) = hit.filter(|_| hit == was) {
                         match target {
+                            AboutHot::VeloMountGithub => shell_open(VELOMOUNT_REPO_URL),
+                            AboutHot::SendFeedback => shell_open(VELOMOUNT_FEEDBACK_URL),
                             AboutHot::WinFspGithub => shell_open(WINFSP_REPO_URL),
                             AboutHot::CloseOk => unsafe {
                                 DestroyWindow(hwnd);

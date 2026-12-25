@@ -3,15 +3,21 @@
 [English](./README.md) | **한국어**
 
 [![CI](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml/badge.svg)](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml)
+[![최신 릴리스 다운로드](https://img.shields.io/github/v/release/fail-gonghack/VeloMount?color=0078D4&label=download)](https://github.com/fail-gonghack/VeloMount/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#처음-사용하시나요-3단계-간단-설치)
 [![지원 언어: 한국어, 영어](https://img.shields.io/badge/지원%20언어-한국어%20%7C%20English-109E60.svg)](#지원-언어)
+[![피드백 및 질문](https://img.shields.io/badge/피드백-이슈%20및%20Discussions-8A2BE2.svg)](#피드백-및-소통-창구)
 
 **VeloMount**는 Rust로 처음부터 Windows 환경에 맞춰 네이티브로 설계한 광고 없는 초경량 오픈소스(`Apache-2.0`) 원격 스토리지 드라이브 마운트 프로그램입니다.
 
 **지원 언어:** **한국어**, **영어 (English)** — Windows 표시 언어를 자동 감지하며, 앱 하단 메뉴에서 재시작 없이 실시간 전환할 수 있습니다.
 
 POSIX FUSE 호환 계층이나 무거운 브라우저 기반 UI 없이 **WinFsp Native UTF-16 API**와 직접 연동하여, 평시 **`~3.4 MiB`** 메모리로 트레이에 상주하면서도 Windows 탐색기 프리징 없이 10종의 클라우드·NAS·사내 서버 스토리지를 쾌적하게 마운트합니다.
+
+| 광고 없는 드라이브 대시보드 (평시 트레이 `~3.4 MiB`) | 마운트 전 1클릭 연결 테스트 & Win11 Fluent 설정 |
+| :---: | :---: |
+| ![VeloMount 드라이브 대시보드](./docs/assets/dashboard-ko.png) | ![VeloMount 드라이브 연결 설정](./docs/assets/edit-profile-ko.png) |
 
 ---
 
@@ -25,8 +31,8 @@ Windows 탐색기에 원격 드라이브를 표시하려면 무료 오픈소스 
 
 **2단계. VeloMount 다운로드 및 실행**
 👉 [VeloMount 다운로드 페이지(Releases)](https://github.com/fail-gonghack/VeloMount/releases/latest)에서 편한 방식 하나를 선택하세요.
-- **일반 설치형 (초보자 추천):** `velomount-v0.1.1-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
-- **무설치 포터블:** `velomount-v0.1.1-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
+- **일반 설치형 (초보자 추천):** `velomount-v0.1.2-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
+- **무설치 포터블:** `velomount-v0.1.2-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
 
 > **파란색 "Windows의 PC 보호(SmartScreen)" 창이 뜨나요?**
 > 비영리 오픈소스 초기 버전에는 유료 기업용 코드 서명이 아직 적용되어 있지 않아 Windows가 확인 창을 띄울 수 있습니다. 창 왼쪽의 **`추가 정보`**를 누른 뒤 **`실행`**을 클릭하시면 정상 실행됩니다.
@@ -47,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 릴리스 페이지의 `SHA256SUMS.txt`와 다운로드한 파일 해시 비교:
 ```powershell
-Get-FileHash .\velomount-v0.1.1-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -117,6 +123,17 @@ Get-FileHash .\velomount-v0.1.1-windows-x64-portable.zip -Algorithm SHA256
 - **영어 / English** (`en.json`, 기본 폴백)
 
 실행 시 Windows 표시 언어를 자동으로 감지하며, 대시보드 하단 우측 언어 선택기(`자동 / English / 한국어`)에서 재시작 없이 즉시 전환할 수 있습니다. 추후 다른 언어 추가 시 [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)에 JSON 파일 하나만 번역해 추가할 수 있어 다국어 기여를 환영합니다.
+
+---
+
+## 피드백 및 소통 창구
+
+VeloMount는 실제 NAS·홈랩·클라우드 사용자분들의 피드백을 바탕으로 빠르게 개선되고 있습니다. 짧은 한 줄 후기나 불편했던 점도 큰 도움이 됩니다!
+
+- **💬 [10초 가벼운 한줄 피드백 남기기](https://github.com/fail-gonghack/VeloMount/issues/new?template=quick_feedback.yml)** — 테스트해 보신 NAS/서버 기종, 좋았던 점, 아쉬운 점을 한 줄이라도 편하게 남겨주세요.
+- **💡 [GitHub Discussions (질문 · 설정 팁 · 자유 의견)](https://github.com/fail-gonghack/VeloMount/discussions)** — 사용 중 궁금한 점이나 새로운 기능 아이디어를 자유롭게 나누고 투표(`👍`)할 수 있습니다.
+- **🐛 [버그 및 연결 오류 제보](https://github.com/fail-gonghack/VeloMount/issues/new?template=bug_report.yml)** / **✨ [기능 제안](https://github.com/fail-gonghack/VeloMount/issues/new?template=feature_request.yml)** — 실행 중인 VeloMount 대시보드 상단 **`피드백`** 버튼, 트레이 우클릭 메뉴, `정보(About)` 창에서도 바로 열 수 있습니다.
+- **🌍 다국어 번역 기여 환영:** [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 폴더에 JSON 파일 하나만 추가하면 새 언어를 지원할 수 있습니다.
 
 ---
 

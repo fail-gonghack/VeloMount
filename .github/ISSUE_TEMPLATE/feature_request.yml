@@ -1,0 +1,27 @@
+name: "✨ Feature Request / 기능 제안 · 다국어 기여"
+description: "Suggest a new capability, UX improvement, or additional language translation (English / 한국어)."
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Category / 분류"
+      options:
+        - "Protocol & Connection Options / 프로토콜 및 연결 옵션"
+        - "Explorer & Cache Performance / 탐색기 및 캐시 동작"
+        - "System Tray & Fluent UI / 트레이 및 UI 편의성"
+        - "New Language Translation (locales/*.json) / 새 언어 번역 추가"
+        - "Packaging / winget / Installer / 배포 및 설치"
+        - "winfsp-dl Crate API"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "Idea or Problem to Solve / 제안 내용 및 필요 배경"
+      description: "Describe the workflow or pain point this feature would improve (English or 한국어)."
+      placeholder: "e.g. It would be really convenient if right-clicking a drive allowed..."
+    validations:
+      required: true

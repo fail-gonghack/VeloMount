@@ -1,0 +1,78 @@
+name: "🐛 Bug Report / 버그 및 연결 오류 제보"
+description: "Report a mount failure, Explorer freeze/error, or UI glitch (English / 한국어)."
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Note / 개인정보 주의:** Please **remove or mask** real server IPs/domains, usernames, passwords, tokens, and private keys before submitting.
+        > 실제 서버 주소(도메인/공인 IP), 계정명, 비밀번호, 개인키, 토큰 등 민감 정보는 반드시 가리고 작성해 주세요.
+
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: "Affected Protocol or Area / 문제가 발생한 프로토콜 또는 영역"
+      options:
+        - "SFTP"
+        - "SMB2 / SMB3"
+        - "WebDAV / WebDAVS"
+        - "FTP / FTPES / FTPS"
+        - "NFS v3"
+        - "HTTP / HTTPS Web Folder (Autoindex)"
+        - "S3 / MinIO / Cloudflare R2 / Backblaze B2"
+        - "Microsoft OneDrive (OAuth2 PKCE)"
+        - "Google Drive (OAuth2 PKCE)"
+        - "Local Folder"
+        - "Windows Explorer / VFS Cache"
+        - "Dashboard / Tray UI / Installer"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "VeloMount Version / 버전"
+      description: "Shown in About VeloMount (e.g. v0.1.2)"
+      placeholder: "v0.1.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows
+    attributes:
+      label: "Windows Version / 운영체제"
+      options:
+        - "Windows 11 x64 (24H2 / 23H2 / 22H2)"
+        - "Windows 10 x64"
+        - "Windows Server x64"
+        - "Other"
+    validations:
+      required: true
+
+  - type: input
+    id: server_env
+    attributes:
+      label: "Remote Server or NAS Type / 원격 서버·NAS 종류 (Optional / 선택)"
+      placeholder: "e.g. Synology DSM 7.2, Ubuntu OpenSSH 9.6, Nextcloud 30, TrueNAS, Cloudflare R2, ipTIME USB NAS..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: "What Happened? / 어떤 증상이나 오류 메시지가 나타났나요?"
+      description: "Include the banner/error message shown by Test Connection or Mount if available."
+      placeholder: "Describe what happened and what you expected..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to Reproduce / 재현 순서 (Optional / 선택)"
+      placeholder: |
+        1. Add drive with protocol '...'
+        2. Click 'Test Connection' or copy a file in Explorer...
+    validations:
+      required: false

@@ -6,7 +6,7 @@
 use core::mem::{size_of, zeroed};
 use std::sync::Arc;
 
-use crate::about_wnd::{close_about_if_open, show_about_window};
+use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
 use crate::i18n::{t, tf};
 use crate::manager::{MountManager, MountState, NoticeLevel};
 use crate::settings_wnd::{
@@ -36,6 +36,7 @@ const IDM_UNMOUNT_ALL: usize = 4003;
 const IDM_EXIT_APP: usize = 4004;
 const IDM_TOGGLE_STARTUP: usize = 4005;
 const IDM_TOGGLE_NOTIFICATIONS: usize = 4006;
+const IDM_OPEN_FEEDBACK: usize = 4007;
 const IDM_PROFILE_TOGGLE_BASE: usize = 4100;
 const IDM_PROFILE_EXPLORE_BASE: usize = 4500;
 const IDM_PROFILE_REFRESH_CACHE_BASE: usize = 4900;
@@ -293,6 +294,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
     }
 
     let w_settings = to_wide(t("tray.menu.settings"));
+    let w_feedback = to_wide(t("tray.menu.feedback"));
     let w_about = to_wide(t("tray.menu.about"));
     let w_startup = to_wide(t("tray.menu.startup"));
     let w_notifs = to_wide(t("tray.menu.notifications"));
@@ -312,6 +314,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
 
     unsafe {
         AppendMenuW(hmenu, MF_STRING, IDM_OPEN_SETTINGS, w_settings.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FEEDBACK, w_feedback.as_ptr());
         AppendMenuW(hmenu, MF_STRING, IDM_OPEN_ABOUT, w_about.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
         AppendMenuW(
@@ -378,6 +381,9 @@ fn handle_tray_command(
     match cmd {
         IDM_OPEN_SETTINGS => {
             show_settings_window(st.manager.clone(), cur_icon);
+        }
+        IDM_OPEN_FEEDBACK => {
+            shell_open(VELOMOUNT_FEEDBACK_URL);
         }
         IDM_OPEN_ABOUT => {
             show_about_window(settings_window_hwnd(), cur_icon);

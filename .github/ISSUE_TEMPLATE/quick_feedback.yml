@@ -1,0 +1,38 @@
+name: "💬 Quick Feedback / 가벼운 한줄 피드백"
+description: "10-second feedback — share your experience, NAS compatibility, or anything that felt awkward (English / 한국어)."
+title: "[Feedback] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying **VeloMount**! Feel free to write a quick note in **English** or **Korean (한국어)** — even a single sentence helps shape the next release.
+        **VeloMount**를 사용해 주셔서 감사합니다! 잘 동작하는지, 어느 부분이 불편한지 **한 줄이라도 편하게** 남겨주세요.
+
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: "Protocol / 주로 사용하신 연결 방식 (Optional / 선택)"
+      options:
+        - "SFTP"
+        - "SMB2 / SMB3 (NAS / Windows Share)"
+        - "WebDAV / WebDAVS (Synology / QNAP / Nextcloud)"
+        - "FTP / FTPES / FTPS"
+        - "NFS v3"
+        - "HTTP / HTTPS Web Folder (Autoindex)"
+        - "S3 / MinIO / Cloudflare R2 / Backblaze B2"
+        - "Microsoft OneDrive"
+        - "Google Drive"
+        - "Local Folder"
+        - "General UI / System Tray / Installer"
+    validations:
+      required: false
+
+  - type: textarea
+    id: message
+    attributes:
+      label: "Your Feedback / 피드백 내용"
+      description: "What worked well? What felt confusing or slow? Which NAS/server did you test with? / 좋았던 점, 아쉬운 점, 테스트해 보신 NAS·서버 기종이나 바라는 기능을 자유롭게 적어주세요."
+      placeholder: "e.g. Synology WebDAV works great, would love a shortcut for... / 시놀로지 SFTP 연결은 쾌적한데 이 옵션이 있으면 더 편할 것 같아요."
+    validations:
+      required: true

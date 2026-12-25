@@ -46,6 +46,7 @@ pub const ICON_SYNC: &str = "\u{E777}";
 pub const ICON_HELP: &str = "\u{E897}";
 pub const ICON_FOLDER_OPEN: &str = "\u{E8B7}";
 pub const ICON_CHROME_CLOSE: &str = "\u{E8BB}";
+pub const ICON_FEEDBACK: &str = "\u{E8BD}";
 pub const ICON_COPY: &str = "\u{E8C8}";
 pub const ICON_CHROME_MINIMIZE: &str = "\u{E921}";
 pub const ICON_INFO: &str = "\u{E946}";
@@ -720,17 +721,17 @@ fn detect_system_icon_font_family() -> Option<&'static str> {
             return None;
         }
         let mut found = None;
-        // Verify Settings gear (E713), ChromeMinimize (E921), and ChromeClose (E8BB) all exist
-        let probe_glyphs: [u16; 3] = [0xE713, 0xE921, 0xE8BB];
+        // Verify Settings gear (E713), Feedback/Message (E8BD), ChromeMinimize (E921), and ChromeClose (E8BB) all exist
+        let probe_glyphs: [u16; 4] = [0xE713, 0xE8BD, 0xE921, 0xE8BB];
         for candidate in ["Segoe Fluent Icons", "Segoe MDL2 Assets"] {
             let f = make_named_font(candidate, 11, 400, 96);
             if f != 0 {
                 let prev = SelectObject(dc, f);
-                let mut gi: [u16; 3] = [0xFFFF; 3];
-                let n = GetGlyphIndicesW(dc, probe_glyphs.as_ptr(), 3, gi.as_mut_ptr(), 1);
+                let mut gi: [u16; 4] = [0xFFFF; 4];
+                let n = GetGlyphIndicesW(dc, probe_glyphs.as_ptr(), 4, gi.as_mut_ptr(), 1);
                 SelectObject(dc, prev);
                 DeleteObject(f);
-                if n == 3 && gi.iter().all(|&g| g != 0xFFFF && g != 0) {
+                if n == 4 && gi.iter().all(|&g| g != 0xFFFF && g != 0) {
                     found = Some(candidate);
                     break;
                 }
@@ -843,6 +844,8 @@ pub struct FluentCanvas {
     pub hdc: isize,
     pub width: i32,
     pub height: i32,
+    #[cfg(test)]
+    bits: *mut u8,
     hbm: isize,
     old_bm: isize,
     gp: *mut c_void,
@@ -895,6 +898,8 @@ impl FluentCanvas {
             hdc: mem_dc,
             width: w,
             height: h,
+            #[cfg(test)]
+            bits,
             hbm,
             old_bm,
             gp,
@@ -1682,6 +1687,149 @@ impl FluentCanvas {
                 SelectObject(self.hdc, prev_font);
             }
         }
+    }
+
+    /// Exports the offscreen DIB as an anti-aliased Win11 rounded-corner 32-bpp ARGB PNG (`#[cfg(test)]` doc asset helper).
+    #[cfg(test)]
+    pub fn save_rounded_window_png(
+        &self,
+        out_path: &std::path::Path,
+        corner_radius: f32,
+        border_color: Color,
+    ) -> Result<(), String> {
+        #[repr(C)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+
+        // Draw crisp 1px outer DWM window frame stroke before extracting pixels
+        self.stroke_round_rect_f(
+            0.5,
+            0.5,
+            (self.width as f32 - 1.0).max(1.0),
+            (self.height as f32 - 1.0).max(1.0),
+            corner_radius,
+            border_color,
+            1.15,
+        );
+
+        let _ = gdiplus().ok_or_else(|| String::from("gdiplus initialization failed"))?;
+        if self.bits.is_null() {
+            return Err(String::from("DIB bits pointer is null"));
+        }
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let byte_len = w * h * 4;
+        let src = unsafe { core::slice::from_raw_parts(self.bits, byte_len) };
+        let mut argb = src.to_vec();
+
+        // GDI DrawTextW clears alpha bytes on text pixels to 0; restore opaque alpha inside
+        // the rounded window mask and 4x4 supersample the 4 rounded corners for transparent PNG edges.
+        let r = corner_radius.max(0.0);
+        let wf = w as f32;
+        let hf = h as f32;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let xf = x as f32;
+                let yf = y as f32;
+                let in_corner_zone =
+                    (xf < r || xf >= wf - r) && (yf < r || yf >= hf - r) && r > 0.5;
+                if !in_corner_zone {
+                    argb[idx + 3] = 255;
+                } else {
+                    let cx = if xf < r { r } else { wf - r };
+                    let cy = if yf < r { r } else { hf - r };
+                    let mut inside = 0u32;
+                    for sy in 0..4 {
+                        for sx in 0..4 {
+                            let px = xf + (sx as f32 + 0.5) * 0.25;
+                            let py = yf + (sy as f32 + 0.5) * 0.25;
+                            let dx = px - cx;
+                            let dy = py - cy;
+                            if dx * dx + dy * dy <= r * r {
+                                inside += 1;
+                            }
+                        }
+                    }
+                    let alpha = ((inside * 255 + 8) / 16) as u8;
+                    if alpha == 0 {
+                        argb[idx] = 0;
+                        argb[idx + 1] = 0;
+                        argb[idx + 2] = 0;
+                        argb[idx + 3] = 0;
+                    } else {
+                        argb[idx + 3] = alpha;
+                    }
+                }
+            }
+        }
+
+        let dll = to_wide("gdiplus.dll");
+        let h_dll = unsafe { LoadLibraryExW(dll.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if h_dll == 0 {
+            return Err(String::from("failed loading gdiplus.dll"));
+        }
+        unsafe {
+            let p_create = GetProcAddress(h_dll, c"GdipCreateBitmapFromScan0".as_ptr().cast());
+            let p_save = GetProcAddress(h_dll, c"GdipSaveImageToFile".as_ptr().cast());
+            let p_dispose = GetProcAddress(h_dll, c"GdipDisposeImage".as_ptr().cast());
+            if p_create.is_null() || p_save.is_null() || p_dispose.is_null() {
+                return Err(String::from("missing GDI+ bitmap export symbols"));
+            }
+            let create_bm: unsafe extern "system" fn(
+                i32,
+                i32,
+                i32,
+                i32,
+                *const u8,
+                *mut *mut c_void,
+            ) -> i32 = transmute_copy(&p_create);
+            let save_img: unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const Guid,
+                *const c_void,
+            ) -> i32 = transmute_copy(&p_save);
+            let dispose_img: unsafe extern "system" fn(*mut c_void) -> i32 =
+                transmute_copy(&p_dispose);
+
+            // PixelFormat32bppARGB = 0x0026200A
+            let mut gp_bm: *mut c_void = core::ptr::null_mut();
+            let st1 = create_bm(
+                self.width,
+                self.height,
+                (w * 4) as i32,
+                0x0026_200A,
+                argb.as_ptr(),
+                &mut gp_bm,
+            );
+            if st1 != 0 || gp_bm.is_null() {
+                return Err(format!("GdipCreateBitmapFromScan0 failed with status {st1}"));
+            }
+
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            // Built-in Windows GDI+ PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+            let png_clsid = Guid {
+                data1: 0x557C_F406,
+                data2: 0x1A04,
+                data3: 0x11D3,
+                data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+            };
+            let wide_path = to_wide(&out_path.to_string_lossy());
+            let st2 = save_img(gp_bm, wide_path.as_ptr(), &png_clsid, core::ptr::null());
+            let _ = dispose_img(gp_bm);
+            if st2 != 0 {
+                return Err(format!("GdipSaveImageToFile failed with status {st2}"));
+            }
+        }
+        Ok(())
     }
 }
 

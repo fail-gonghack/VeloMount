@@ -3,15 +3,21 @@
 **English** | [한국어](./README.ko.md)
 
 [![CI](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml/badge.svg)](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml)
+[![Download Latest](https://img.shields.io/github/v/release/fail-gonghack/VeloMount?color=0078D4&label=download)](https://github.com/fail-gonghack/VeloMount/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#easy-3-step-setup-for-beginners)
 [![Languages: English, Korean](https://img.shields.io/badge/languages-English%20%7C%20한국어-109E60.svg)](#supported-languages)
+[![Feedback & Discussions](https://img.shields.io/badge/feedback-Issues%20%26%20Discussions-8A2BE2.svg)](#feedback--community)
 
 **VeloMount** is an ultra-lightweight, ad-free, open-source (`Apache-2.0`) remote storage drive mounter built natively for Windows in Rust.
 
 **Supported Languages:** **English**, **Korean (한국어)** — automatically detected from your Windows UI language, with instant in-app switching (no restart required).
 
 It connects directly to the Windows kernel via the native UTF-16 **WinFsp** API — eliminating POSIX FUSE translation layers, browser-based UI bloat, subscription walls, and Windows Explorer freezes — while keeping idle tray memory at **`~3.4 MiB`**.
+
+| Ad-Free Drive Dashboard (`~3.4 MiB` Idle Tray RAM) | Pre-Mount Connection Test & Win11 Fluent Settings |
+| :---: | :---: |
+| ![VeloMount Drive Dashboard](./docs/assets/dashboard-en.png) | ![VeloMount Drive Settings](./docs/assets/edit-profile-en.png) |
 
 ---
 
@@ -25,8 +31,8 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.1-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.1-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.2-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.2-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
@@ -47,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.1-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -117,6 +123,17 @@ All numbers below are reproducible with `cargo run --release -p velomount-core -
 - **Korean / 한국어** (`ko.json`)
 
 VeloMount detects your Windows display language automatically on launch and lets you switch anytime from the Dashboard bottom bar (`Auto / English / 한국어`). Adding a new language only requires translating a single JSON file in [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) — PRs for additional languages are welcome!
+
+---
+
+## Feedback & Community
+
+VeloMount is actively shaped by real-world NAS, homelab, and cloud storage users. Even a one-line note is genuinely helpful!
+
+- **💬 [Quick 10-Second Feedback](https://github.com/fail-gonghack/VeloMount/issues/new?template=quick_feedback.yml)** — Share which NAS/server you tested, what worked well, or what felt awkward *(English or 한국어 welcome)*.
+- **💡 [GitHub Discussions (Q&A & Ideas)](https://github.com/fail-gonghack/VeloMount/discussions)** — Ask setup questions, share tuning tips, or upvote feature requests.
+- **🐛 [Report a Bug](https://github.com/fail-gonghack/VeloMount/issues/new?template=bug_report.yml)** / **✨ [Request a Feature](https://github.com/fail-gonghack/VeloMount/issues/new?template=feature_request.yml)** — Or click **Feedback** directly from the VeloMount Dashboard, tray menu, or `About` dialog.
+- **🌍 Translations Welcome:** Adding a new UI language only requires translating one JSON file in [`crates/velomount-app/locales/`](./crates/velomount-app/locales/).
 
 ---
 

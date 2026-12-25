@@ -26,7 +26,7 @@ use velomount_core::{
     OAuthTokenResult,
 };
 
-use crate::about_wnd::show_about_window;
+use crate::about_wnd::{show_about_window, VELOMOUNT_FEEDBACK_URL};
 use crate::config::{
     default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
     SftpAuthKind, TlsTrustKind,
@@ -34,8 +34,8 @@ use crate::config::{
 use crate::fluent_ui::{
     apply_win11_window_theme, backend_visual_spec, enable_win11_custom_titlebar, pt_in_rect, rect,
     rect_dpi, ButtonStyle, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette, ICON_ADD,
-    ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FOLDER_OPEN, ICON_INFO, ICON_PLAY,
-    ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+    ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK, ICON_FOLDER_OPEN, ICON_INFO,
+    ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
@@ -195,6 +195,7 @@ enum HotSpot {
     // Dashboard view hotspots
     DashAddDrive,
     DashEmptyAddDrive,
+    DashOpenFeedback,
     DashOpenAbout,
     DashRowMount(usize),
     DashRowExplore(usize),
@@ -311,6 +312,7 @@ struct DashLayoutPlan {
     rc_caption_min: RECT,
     rc_caption_close: RECT,
     rc_btn_add: RECT,
+    rc_btn_feedback: RECT,
     rc_btn_about: RECT,
     rc_banner: Option<(RECT, RECT)>,
     rc_list_clip: RECT,
@@ -1345,7 +1347,8 @@ impl SettingsState {
         let d = self.effective_dpi();
         let rc_caption_min = rect_dpi(688, 0, 46, TITLEBAR_H, d);
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
-        let rc_btn_add = rect_dpi(456, 7, 124, 28, d);
+        let rc_btn_add = rect_dpi(354, 7, 124, 28, d);
+        let rc_btn_feedback = rect_dpi(484, 7, 98, 28, d);
         let rc_btn_about = rect_dpi(586, 7, 84, 28, d);
 
         let (rc_banner, list_top_l) = if self.banner.is_some() {
@@ -1391,6 +1394,7 @@ impl SettingsState {
             rc_caption_min,
             rc_caption_close,
             rc_btn_add,
+            rc_btn_feedback,
             rc_btn_about,
             rc_banner,
             rc_list_clip,
@@ -2062,6 +2066,9 @@ impl SettingsState {
                 if pt_in_rect(plan.rc_btn_add, x, y) {
                     return Some(HotSpot::DashAddDrive);
                 }
+                if pt_in_rect(plan.rc_btn_feedback, x, y) {
+                    return Some(HotSpot::DashOpenFeedback);
+                }
                 if pt_in_rect(plan.rc_btn_about, x, y) {
                     return Some(HotSpot::DashOpenAbout);
                 }
@@ -2335,6 +2342,19 @@ impl SettingsState {
             true,
             &self.fonts,
             true,
+            p,
+            d,
+        );
+        cv.draw_icon_text_button(
+            plan.rc_btn_feedback,
+            ICON_FEEDBACK,
+            t("dash.feedback"),
+            ButtonStyle::Ghost,
+            self.hovered == Some(HotSpot::DashOpenFeedback),
+            self.pressed == Some(HotSpot::DashOpenFeedback),
+            true,
+            &self.fonts,
+            false,
             p,
             d,
         );
@@ -3164,6 +3184,9 @@ impl SettingsState {
             // ─── Dashboard Actions ───────────────────────────────────────
             HotSpot::DashAddDrive | HotSpot::DashEmptyAddDrive => {
                 self.enter_edit_profile(DriveProfile::default(), true);
+            }
+            HotSpot::DashOpenFeedback => {
+                shell_open(VELOMOUNT_FEEDBACK_URL);
             }
             HotSpot::DashOpenAbout => {
                 show_about_window(hwnd, self.app_icon);
@@ -4713,7 +4736,8 @@ mod tests {
         assert!(!is_ctrl_visible(st.ed_name));
         assert!(!is_ctrl_visible(st.ed_host));
         let dash = st.compute_dashboard_layout();
-        assert!(!rects_overlap(dash.rc_btn_add, dash.rc_btn_about));
+        assert!(!rects_overlap(dash.rc_btn_add, dash.rc_btn_feedback));
+        assert!(!rects_overlap(dash.rc_btn_feedback, dash.rc_btn_about));
         assert!(!rects_overlap(dash.rc_toggle_startup, dash.rc_toggle_notifs));
         assert!(!rects_overlap(dash.rc_toggle_notifs, dash.rc_lang_dropdown));
         if let Some(wf) = dash.rc_winfsp_btn {
@@ -4833,6 +4857,7 @@ mod tests {
 
             // Dashboard header & empty state
             check_icon_btn_fits(loc.code, dash.rc_btn_add, t("dash.add_drive"), true);
+            check_icon_btn_fits(loc.code, dash.rc_btn_feedback, t("dash.feedback"), false);
             check_icon_btn_fits(loc.code, dash.rc_btn_about, t("dash.about"), false);
             check_text_fits(
                 loc.code,
@@ -4923,8 +4948,10 @@ mod tests {
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
             check_text_fits(loc.code, rect_dpi(40, 0, 280, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
             check_text_fits(loc.code, rect_dpi(410, 0, 280, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
-            check_text_fits(loc.code, rect_dpi(18, 292, 162, 34, d), t("about.btn_github"), st.fonts.body, 8);
-            check_text_fits(loc.code, rect_dpi(392, 292, 110, 34, d), t("common.ok"), st.fonts.body_bold, 8);
+            check_text_fits(loc.code, rect_dpi(18, 292, 134, 34, d), t("about.btn_velomount_github"), st.fonts.body, 8);
+            check_text_fits(loc.code, rect_dpi(158, 292, 118, 34, d), t("about.btn_feedback"), st.fonts.body, 8);
+            check_text_fits(loc.code, rect_dpi(282, 292, 116, 34, d), t("about.btn_github"), st.fonts.body, 8);
+            check_text_fits(loc.code, rect_dpi(406, 292, 96, 34, d), t("common.ok"), st.fonts.body_bold, 8);
 
             st.enter_dashboard();
         }
@@ -4940,5 +4967,226 @@ mod tests {
             "Clipped UI text found:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    #[ignore = "regenerates docs/assets/*.png screenshots on demand"]
+    fn render_readme_screenshots() {
+        use crate::fluent_ui::Color;
+        use std::path::PathBuf;
+
+        let prev_lang = crate::i18n::current_preference();
+        init_modern_visual_styles_and_dpi();
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager, 0, false);
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+
+        let saved_hwnd = st.hwnd_self;
+        let render_dpi: u32 = 120; // Crisp 125% HiDPI (975 x 760)
+        st.hwnd_self = 0;
+        st.dpi = render_dpi;
+        st.window_active = true;
+        st.palette = FluentPalette::dark();
+        st.fonts = FluentFonts::new(render_dpi);
+        st.brushes = FluentBrushes::new(&st.palette);
+        st.val_win_startup = true;
+        st.val_notifications = true;
+
+        let w_px = scale_dpi(CLIENT_W, render_dpi);
+        let h_px = scale_dpi(CLIENT_H, render_dpi);
+        let corner_r = scale_dpi(8, render_dpi) as f32;
+        let frame_border = Color::rgb(64, 64, 64);
+
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("assets");
+
+        for (lang_code, is_ko) in [("en", false), ("ko", true)] {
+            crate::i18n::set_language_preference(lang_code);
+
+            let p_sftp = DriveProfile {
+                id: String::from("demo-sftp"),
+                name: String::from(if is_ko {
+                    "집 시놀로지 NAS (SFTP)"
+                } else {
+                    "Home Synology NAS"
+                }),
+                drive_letter: String::from("Z:"),
+                volume_label: String::from("HomeNAS"),
+                backend_kind: ProfileBackendKind::Sftp,
+                sftp_host: String::from("192.168.1.10"),
+                sftp_port: 22,
+                sftp_user: String::from("admin"),
+                remote_root: String::from("/volume1/media"),
+                auto_mount: true,
+                read_only: false,
+                encrypted_secret_hex: String::from("01"),
+                ..DriveProfile::default()
+            };
+            let p_webdav = DriveProfile {
+                id: String::from("demo-webdav"),
+                name: String::from(if is_ko {
+                    "작업실 Nextcloud (WebDAVS)"
+                } else {
+                    "Studio Nextcloud WebDAVS"
+                }),
+                drive_letter: String::from("W:"),
+                backend_kind: ProfileBackendKind::WebDav,
+                webdav_endpoint: String::from("https://192.168.1.10:5006/dav"),
+                webdav_user: String::from("creator"),
+                remote_root: String::from("/projects"),
+                ..DriveProfile::default()
+            };
+            let p_r2 = DriveProfile {
+                id: String::from("demo-s3"),
+                name: String::from(if is_ko {
+                    "Cloudflare R2 아카이브"
+                } else {
+                    "Cloudflare R2 Archive"
+                }),
+                drive_letter: String::from("R:"),
+                backend_kind: ProfileBackendKind::S3,
+                s3_region: String::from("auto"),
+                s3_bucket: String::from("studio-archive"),
+                remote_root: String::from("/backups"),
+                read_only: true,
+                ..DriveProfile::default()
+            };
+            let p_onedrive = DriveProfile {
+                id: String::from("demo-od"),
+                name: String::from(if is_ko {
+                    "개인 OneDrive 클라우드"
+                } else {
+                    "Personal OneDrive"
+                }),
+                drive_letter: String::from("O:"),
+                backend_kind: ProfileBackendKind::OneDrive,
+                remote_root: String::from("/Documents"),
+                encrypted_oauth_refresh_token_hex: String::from("01"),
+                ..DriveProfile::default()
+            };
+
+            // 1. Render Dashboard Screenshot
+            st.view = ViewMode::Dashboard;
+            st.banner = None;
+            st.rows = vec![
+                (
+                    p_sftp.clone(),
+                    MountState::Mounted {
+                        drive: String::from("Z:"),
+                    },
+                ),
+                (
+                    p_webdav,
+                    MountState::Mounted {
+                        drive: String::from("W:"),
+                    },
+                ),
+                (p_r2, MountState::Stopped),
+                (p_onedrive, MountState::Stopped),
+            ];
+
+            let cv_dash = FluentCanvas::new(0, w_px, h_px).expect("dashboard canvas");
+            cv_dash.fill_rect(rect(0, 0, w_px, h_px), st.palette.bg_window);
+            st.paint_dashboard(&cv_dash);
+            cv_dash.draw_pill_badge(
+                rect_dpi(134, 11, 114, 20, render_dpi),
+                &tf("dash.connected_pill", &[("count", "2")]),
+                st.palette.success_soft_bg,
+                st.palette.success_text,
+                st.fonts.caption_bold,
+            );
+            cv_dash
+                .save_rounded_window_png(
+                    &assets_dir.join(format!("dashboard-{lang_code}.png")),
+                    corner_r,
+                    frame_border,
+                )
+                .expect("save dashboard png");
+
+            // 2. Render EditProfile (SFTP + Connection Verified Banner + Advanced Open) Screenshot
+            st.rows = vec![(p_sftp.clone(), MountState::Stopped)];
+            st.load_profile_into_form(p_sftp);
+            // Clear local machine path so screenshots never embed the developer's local Windows username
+            set_control_text(st.ed_hostkey_val, "");
+            st.view = ViewMode::EditProfile { is_new: false };
+            st.advanced_open = true;
+            let detail = tf(
+                "conn.sftp_summary",
+                &[("cipher", "aes256-gcm@openssh.com"), ("ms", "3")],
+            );
+            st.banner = Some(InlineBanner {
+                kind: BannerKind::Success,
+                text: tf("banner.test_success", &[("detail", detail.as_str())]),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            });
+
+            let cv_edit = FluentCanvas::new(0, w_px, h_px).expect("edit canvas");
+            cv_edit.fill_rect(rect(0, 0, w_px, h_px), st.palette.bg_window);
+            st.paint_edit_profile(&cv_edit, false);
+
+            // Overlay the text inside visible child EDIT boxes (since Win32 child EDIT HWNDs paint separately)
+            let plan = st.compute_edit_layout(false);
+            let pad_x = scale_dpi(9, render_dpi);
+            for ep in &plan.edits {
+                if !ep.visible {
+                    continue;
+                }
+                let raw_txt = get_control_text(ep.hwnd);
+                let (display_txt, col) = if ep.hwnd == st.ed_secret {
+                    (String::from("••••••••••••"), st.palette.text_primary)
+                } else if !raw_txt.is_empty() {
+                    (
+                        raw_txt,
+                        if ep.read_only {
+                            st.palette.text_secondary
+                        } else {
+                            st.palette.text_primary
+                        },
+                    )
+                } else if ep.hwnd == st.ed_hostkey_val {
+                    (
+                        String::from(t("hint.known_hosts")),
+                        st.palette.text_muted,
+                    )
+                } else {
+                    (String::new(), st.palette.text_muted)
+                };
+                if !display_txt.is_empty() {
+                    let inner_rc = RECT {
+                        left: ep.box_rc.left + pad_x,
+                        top: ep.box_rc.top,
+                        right: (ep.box_rc.right - pad_x).max(ep.box_rc.left + pad_x),
+                        bottom: ep.box_rc.bottom,
+                    };
+                    cv_edit.draw_text(
+                        inner_rc,
+                        &display_txt,
+                        st.fonts.body,
+                        col,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+
+            cv_edit
+                .save_rounded_window_png(
+                    &assets_dir.join(format!("edit-profile-{lang_code}.png")),
+                    corner_r,
+                    frame_border,
+                )
+                .expect("save edit-profile png");
+        }
+
+        st.hwnd_self = saved_hwnd;
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
     }
 }
