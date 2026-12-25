@@ -20,10 +20,12 @@ use velomount_core::{
     WriteStrategy,
 };
 
+use crate::about_wnd::refresh_about_if_open;
 use crate::config::{
     default_known_hosts_path, default_known_tls_certs_path, AppConfig, DriveProfile,
     FtpSecurityKind, HostKeyMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
+use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{PostMessageW, WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION};
 
 /// Severity level for tray balloon notifications (`NIF_INFO`).
@@ -53,13 +55,13 @@ pub enum MountState {
 }
 
 impl MountState {
-    pub fn display_korean(&self) -> String {
+    pub fn display_label(&self) -> String {
         match self {
-            Self::Stopped => String::from("중지됨"),
-            Self::Connecting => String::from("연결 중..."),
-            Self::Mounted { drive } => format!("마운트됨 ({drive})"),
-            Self::Unmounting => String::from("해제 중..."),
-            Self::Error(msg) => format!("오류: {msg}"),
+            Self::Stopped => String::from(t("state.stopped")),
+            Self::Connecting => String::from(t("state.connecting")),
+            Self::Mounted { drive } => tf("state.mounted", &[("drive", drive)]),
+            Self::Unmounting => String::from(t("state.unmounting")),
+            Self::Error(msg) => tf("state.error", &[("msg", msg)]),
         }
     }
 
@@ -71,12 +73,12 @@ impl MountState {
     }
 }
 
-/// Outcome of an asynchronous pre-mount `[연결 테스트]` probe.
+/// Outcome of an asynchronous pre-mount connection test probe.
 #[derive(Clone, Debug)]
 pub struct ConnectionTestReport {
-    /// Single-line status summary displayed in the Settings window status bar.
+    /// Single-line status summary displayed in the Settings window banner.
     pub status_bar_summary: String,
-    /// Multi-line Korean diagnostic summary displayed in the result dialog.
+    /// Multi-line localized diagnostic summary displayed in the result dialog.
     pub dialog_body: String,
 }
 
@@ -149,6 +151,19 @@ impl MountManager {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.config.notifications_enabled = enabled;
         guard.config.save_default()
+    }
+
+    pub fn set_language_preference(&self, pref: &str) -> Result<(), String> {
+        let norm = normalize_preference(pref);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.config.language = norm.clone();
+            guard.config.save_default()?;
+        }
+        set_language_preference(&norm);
+        refresh_about_if_open();
+        self.post_ui_update();
+        Ok(())
     }
 
     pub fn push_notice(
@@ -241,7 +256,7 @@ impl MountManager {
     pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.active_hosts.contains_key(profile_id) {
-            return Err(String::from("마운트 중인 프로필은 먼저 마운트 해제 후 삭제해 주세요."));
+            return Err(String::from(t("err.delete_mounted")));
         }
         guard.config.profiles.retain(|p| p.id != profile_id);
         guard.states.remove(profile_id);
@@ -255,7 +270,7 @@ impl MountManager {
             .profiles
             .iter()
             .find(|p| p.id == profile_id)
-            .ok_or_else(|| String::from("복제할 프로필을 찾을 수 없습니다."))?;
+            .ok_or_else(|| String::from(t("err.duplicate_not_found")))?;
         let copy = src.duplicate_with_new_id();
         guard.config.profiles.push(copy.clone());
         guard.config.save_default()?;
@@ -303,12 +318,20 @@ impl MountManager {
                         guard
                             .states
                             .insert(profile.id.clone(), MountState::Mounted { drive: drive.clone() });
-                        let ro_note = if profile.read_only { " (읽기 전용)" } else { "" };
+                        let ro_note = if profile.read_only {
+                            t("notice.ro_suffix")
+                        } else {
+                            ""
+                        };
                         Some((
-                            String::from("VeloMount — 마운트 완료"),
-                            format!(
-                                "'{}' 드라이브가 {drive}\\ 에 연결되었습니다{ro_note}.",
-                                profile.name
+                            String::from(t("notice.mount_ok_title")),
+                            tf(
+                                "notice.mount_ok_body",
+                                &[
+                                    ("name", profile.name.as_str()),
+                                    ("drive", drive.as_str()),
+                                    ("ro", ro_note),
+                                ],
                             ),
                             NoticeLevel::Info,
                         ))
@@ -318,8 +341,11 @@ impl MountManager {
                             .states
                             .insert(profile.id.clone(), MountState::Error(err_msg.clone()));
                         Some((
-                            String::from("VeloMount — 연결 실패"),
-                            format!("'{}' 마운트 실패: {err_msg}", profile.name),
+                            String::from(t("notice.mount_fail_title")),
+                            tf(
+                                "notice.mount_fail_body",
+                                &[("name", profile.name.as_str()), ("error", err_msg.as_str())],
+                            ),
                             NoticeLevel::Error,
                         ))
                     }
@@ -337,9 +363,17 @@ impl MountManager {
         let weak_mgr = Arc::downgrade(self);
         Arc::new(move |remote_path, err| {
             if let Some(mgr) = weak_mgr.upgrade() {
+                let err_str = err.to_string();
                 mgr.push_notice(
-                    "VeloMount — 백그라운드 업로드 실패",
-                    format!("[{profile_name}] '{remote_path}' 업로드 오류: {err}"),
+                    t("notice.upload_fail_title"),
+                    tf(
+                        "notice.upload_fail_body",
+                        &[
+                            ("name", profile_name.as_str()),
+                            ("path", remote_path),
+                            ("error", err_str.as_str()),
+                        ],
+                    ),
                     NoticeLevel::Warning,
                 );
             }
@@ -516,41 +550,52 @@ fn build_and_mount_profile(
         | ProfileBackendKind::GoogleDrive
         | ProfileBackendKind::OneDrive => {
             let spec = build_cloud_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                CloudBackend::connect(spec.config)
-                    .map_err(|e| format!("{} 연결/인증 실패: {e}", spec.display_name))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(CloudBackend::connect(spec.config).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", spec.display_name), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", spec.share_tag)
                     .with_file_system_name(spec.fs_name)
                     .with_read_only(prof.read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::LocalFolder => {
             let path_str = clean_user_path(&prof.local_backing_path);
             if path_str.is_empty() {
-                return Err(String::from("로컬 원본 폴더 경로를 입력해 주세요."));
+                return Err(String::from(t("err.local_path_required")));
             }
             let strategy = if prof.local_staged_mode {
                 WriteStrategy::StageAndUpload
             } else {
                 WriteStrategy::DirectRandomWrite
             };
-            let backend = Arc::new(
-                LocalBackend::new(path_str, strategy)
-                    .map_err(|e| format!("로컬 폴더 초기화 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(LocalBackend::new(path_str, strategy).map_err(|e| {
+                let err = e.to_string();
+                tf("err.local_init_failed", &[("error", err.as_str())])
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let share_tag = sanitize_share_tag(&prof.name);
             let mut host = FileSystemHost::new(
                 vfs,
@@ -558,116 +603,159 @@ fn build_and_mount_profile(
                     .with_file_system_name("VeloFS")
                     .with_read_only(prof.read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Ftp => {
             let (ftp_cfg, share_tag) = build_ftp_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                FtpBackend::connect(ftp_cfg)
-                    .map_err(|e| format!("FTP/FTPS 연결/인증 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(FtpBackend::connect(ftp_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloFTP")
                     .with_read_only(effective_read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Smb => {
             let (smb_cfg, share_tag) = build_smb_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                SmbBackend::connect(smb_cfg)
-                    .map_err(|e| format!("SMB 연결/인증 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(SmbBackend::connect(smb_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "SMB"), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloSMB")
                     .with_read_only(effective_read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Nfs => {
             let (nfs_cfg, share_tag) = build_nfs_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                NfsBackend::connect(nfs_cfg)
-                    .map_err(|e| format!("NFSv3 연결/마운트 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(NfsBackend::connect(nfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloNFS")
                     .with_read_only(effective_read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::HttpDir => {
             let (http_cfg, share_tag) = build_http_dir_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                HttpDirBackend::connect(http_cfg)
-                    .map_err(|e| format!("HTTP 웹 폴더 연결 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(HttpDirBackend::connect(http_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.http_connect_failed", &[("error", err.as_str())])
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloHTTP")
                     .with_read_only(true),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Sftp => {
             let (sftp_cfg, share_tag) = build_sftp_config_for_profile(prof, remote_root)?;
-            let backend = Arc::new(
-                SftpBackend::connect(sftp_cfg)
-                    .map_err(|e| format!("SFTP 연결/인증 실패: {e}"))?,
-            );
-            let vfs =
-                VeloVfs::new(backend, vfs_cfg).map_err(|e| format!("VFS 생성 실패: {e}"))?;
+            let backend = Arc::new(SftpBackend::connect(sftp_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "SFTP"), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
             let mut host = FileSystemHost::new(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloSFTP")
                     .with_read_only(prof.read_only),
             )
-            .map_err(|e| format!("WinFsp 호스트 생성 실패: {e}"))?;
+            .map_err(|e| {
+                let err = e.to_string();
+                tf("err.winfsp_host_failed", &[("error", err.as_str())])
+            })?;
 
-            let actual_mp = host
-                .mount(mp_arg)
-                .map_err(|e| format!("마운트 실패: {e}"))?;
+            let actual_mp = host.mount(mp_arg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.mount_failed", &[("error", err.as_str())])
+            })?;
             Ok((actual_mp, Box::new(HostedVfs { host })))
         }
     }
@@ -690,9 +778,7 @@ fn resolve_profile_tls_policy(prof: &DriveProfile) -> Result<TlsCertPolicy, Stri
         TlsTrustKind::PinSha256 => {
             let pin = prof.tls_pin_sha256.trim();
             if pin.is_empty() {
-                return Err(String::from(
-                    "고정할 서버 TLS 인증서 SHA256 지문을 입력해 주세요.",
-                ));
+                return Err(String::from(t("err.tls_pin_required")));
             }
             Ok(TlsCertPolicy::PinSha256(pin.to_string()))
         }
@@ -705,7 +791,7 @@ fn build_ftp_config_for_profile(
 ) -> Result<(FtpConfig, String), String> {
     let host = prof.ftp_host.trim();
     if host.is_empty() {
-        return Err(String::from("FTP/FTPS 서버 주소를 입력해 주세요."));
+        return Err(String::from(t("err.ftp_host_required")));
     }
     let user = if prof.ftp_user.trim().is_empty() {
         "anonymous"
@@ -756,13 +842,11 @@ fn build_smb_config_for_profile(
         .trim()
         .trim_matches(|c| c == '/' || c == '\\');
     if host.is_empty() || share.is_empty() {
-        return Err(String::from(
-            "SMB 서버 주소와 공유 이름(예: veloshare)을 모두 입력해 주세요.",
-        ));
+        return Err(String::from(t("err.smb_host_share_required")));
     }
     let user = prof.smb_user.trim();
     if user.is_empty() {
-        return Err(String::from("SMB 로그인 계정을 입력해 주세요."));
+        return Err(String::from(t("err.smb_user_required")));
     }
     let pw = prof
         .decrypt_secret()?
@@ -780,12 +864,10 @@ fn build_nfs_config_for_profile(
 ) -> Result<(NfsConfig, String), String> {
     let host = prof.nfs_host.trim();
     if host.is_empty() {
-        return Err(String::from("NFS 서버 주소를 입력해 주세요."));
+        return Err(String::from(t("err.nfs_host_required")));
     }
     if remote_root.trim().is_empty() || remote_root.trim() == "/" {
-        return Err(String::from(
-            "NFS 서버의 익스포트(Export) 경로를 입력해 주세요. (예: /srv/nfs 또는 /volume1/media)",
-        ));
+        return Err(String::from(t("err.nfs_export_required")));
     }
     let nfs_port = if prof.nfs_port == 0 { 2049 } else { prof.nfs_port };
     let mport = if prof.nfs_mount_port == 0 {
@@ -805,9 +887,7 @@ fn build_http_dir_config_for_profile(
 ) -> Result<(HttpDirConfig, String), String> {
     let ep = prof.http_endpoint.trim();
     if ep.is_empty() {
-        return Err(String::from(
-            "HTTP/HTTPS 웹 폴더 주소를 입력해 주세요. (예: http://192.168.0.11:8088)",
-        ));
+        return Err(String::from(t("err.http_url_required")));
     }
     let tls_policy = resolve_profile_tls_policy(prof)?;
     let auth = if prof.http_user.trim().is_empty() {
@@ -836,9 +916,7 @@ fn build_cloud_config_for_profile(
         ProfileBackendKind::WebDav => {
             let endpoint = prof.webdav_endpoint.trim();
             if endpoint.is_empty() {
-                return Err(String::from(
-                    "WebDAV 엔드포인트 URL을 입력해 주세요. (예: https://nas.example.com/dav)",
-                ));
+                return Err(String::from(t("err.webdav_url_required")));
             }
             let user_opt = {
                 let u = prof.webdav_user.trim();
@@ -865,7 +943,7 @@ fn build_cloud_config_for_profile(
         ProfileBackendKind::S3 => {
             let bucket = prof.s3_bucket.trim();
             if bucket.is_empty() {
-                return Err(String::from("S3 버킷 이름을 입력해 주세요."));
+                return Err(String::from(t("err.s3_bucket_required")));
             }
             let endpoint_opt = {
                 let ep = prof.s3_endpoint.trim();
@@ -917,18 +995,14 @@ fn build_cloud_config_for_profile(
             };
 
             if access_token.is_none() && refresh_token.is_none() {
-                return Err(String::from(
-                    "Google Drive OAuth2 Access Token 또는 Refresh Token(+ Client ID/Secret)을 입력해 주세요.",
-                ));
+                return Err(String::from(t("err.gdrive_token_required")));
             }
             if refresh_token.is_some() && (client_id.is_none() || client_secret.is_none()) {
-                return Err(String::from(
-                    "Google Drive Refresh Token 사용 시 Client ID와 Client Secret이 모두 필요합니다.",
-                ));
+                return Err(String::from(t("err.gdrive_client_required")));
             }
             let target_desc = match &drive_id {
-                Some(did) => format!("Google 공유 드라이브 ({did})"),
-                None => String::from("Google 내 드라이브 (My Drive)"),
+                Some(did) => tf("conn.gdrive_shared", &[("id", did.as_str())]),
+                None => String::from(t("conn.gdrive_my_drive")),
             };
             let config = CloudConfig::new(CloudProvider::GoogleDrive {
                 access_token,
@@ -956,14 +1030,10 @@ fn build_cloud_config_for_profile(
             };
 
             if access_token.is_none() && refresh_token.is_none() {
-                return Err(String::from(
-                    "OneDrive OAuth2 Access Token 또는 Refresh Token(+ Client ID)을 입력해 주세요.",
-                ));
+                return Err(String::from(t("err.onedrive_token_required")));
             }
             if refresh_token.is_some() && client_id.is_none() {
-                return Err(String::from(
-                    "OneDrive Refresh Token 사용 시 Client ID가 필요합니다.",
-                ));
+                return Err(String::from(t("err.onedrive_client_required")));
             }
             let config = CloudConfig::new(CloudProvider::OneDrive {
                 access_token,
@@ -998,7 +1068,7 @@ fn build_sftp_config_for_profile(
     let host_str = prof.sftp_host.trim();
     let user_str = prof.sftp_user.trim();
     if host_str.is_empty() || user_str.is_empty() {
-        return Err(String::from("SFTP 호스트와 사용자 계정을 입력해 주세요."));
+        return Err(String::from(t("err.sftp_host_user_required")));
     }
 
     let secret_opt = prof.decrypt_secret()?;
@@ -1017,7 +1087,7 @@ fn build_sftp_config_for_profile(
 
     let auth = match prof.sftp_auth_kind {
         SftpAuthKind::Password => {
-            let pw = secret_opt.ok_or_else(|| String::from("SFTP 비밀번호를 입력해 주세요."))?;
+            let pw = secret_opt.ok_or_else(|| String::from(t("err.sftp_password_required")))?;
             if pw.expose().trim_start().starts_with("-----BEGIN ") {
                 SftpAuth::PrivateKeyPem {
                     pem: pw,
@@ -1040,22 +1110,16 @@ fn build_sftp_config_for_profile(
                         passphrase: None,
                     }
                 } else {
-                    return Err(String::from(
-                        "'키 입력...' 버튼을 눌러 SSH 개인키(PEM/OpenSSH) 전문을 붙여넣어 주세요.",
-                    ));
+                    return Err(String::from(t("err.sftp_inline_key_required")));
                 }
             } else {
-                return Err(String::from(
-                    "'키 입력...' 버튼을 눌러 SSH 개인키(PEM/OpenSSH) 전문을 붙여넣어 주세요.",
-                ));
+                return Err(String::from(t("err.sftp_inline_key_required")));
             }
         }
         SftpAuthKind::PrivateKeyFile => {
             if !effective_key_path.is_empty() {
                 if effective_key_path.starts_with("-----BEGIN ") {
-                    return Err(String::from(
-                        "개인키 텍스트는 '인증 방식 -> SSH 개인키 직접 입력'을 선택한 뒤 '키 입력...' 버튼에 붙여넣어 주세요.",
-                    ));
+                    return Err(String::from(t("err.sftp_key_in_path_field")));
                 }
                 SftpAuth::PrivateKeyFile {
                     key_path: PathBuf::from(&effective_key_path),
@@ -1077,9 +1141,7 @@ fn build_sftp_config_for_profile(
                     SftpAuth::Password(sec)
                 }
             } else {
-                return Err(String::from(
-                    "SSH 개인키 파일을 선택하거나, 비밀번호 접속이면 '인증 방식'을 '비밀번호'로 바꾸고 비밀번호를 입력해 주세요.",
-                ));
+                return Err(String::from(t("err.sftp_key_or_pw_required")));
             }
         }
     };
@@ -1094,7 +1156,7 @@ fn build_sftp_config_for_profile(
         HostKeyMode::PinSha256 => {
             let pin = prof.host_key_value.trim();
             if pin.is_empty() {
-                return Err(String::from("고정할 서버 SHA256 지문을 입력해 주세요."));
+                return Err(String::from(t("err.sftp_pin_required")));
             }
             HostKeyPolicy::PinSha256(pin.to_string())
         }
@@ -1123,33 +1185,45 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             let (sftp_cfg, _) = build_sftp_config_for_profile(prof, remote_root)?;
             // Skip background Data TCP pre-warm since we drop the test session immediately.
             let backend = SftpBackend::connect(sftp_cfg.with_prewarm_data_session(false))
-                .map_err(|e| format!("SFTP 연결/인증 실패: {e}"))?;
-            let root_md = backend
-                .stat("/")
-                .map_err(|e| format!("원격 루트 경로('{remote_root}') 확인 실패: {e}"))?;
+                .map_err(|e| {
+                    let err = e.to_string();
+                    tf(
+                        "err.connect_auth_failed",
+                        &[("proto", "SFTP"), ("error", err.as_str())],
+                    )
+                })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.remote_root_stat_failed",
+                    &[("root", remote_root), ("error", err.as_str())],
+                )
+            })?;
             if !root_md.is_dir() {
-                return Err(format!(
-                    "지정한 원격 루트 경로('{remote_root}')가 폴더(디렉터리)가 아니라 파일입니다."
-                ));
+                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
             }
             let _ = backend.space_info();
             let cipher = backend
                 .negotiated_cipher()
-                .unwrap_or_else(|| String::from("알 수 없음"));
-            let ms = started.elapsed().as_millis();
+                .unwrap_or_else(|| String::from(t("common.unknown")));
+            let ms = started.elapsed().as_millis().to_string();
+            let port_str = prof.sftp_port.max(1).to_string();
             drop(backend);
 
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] SFTP 협상 암호: {cipher}, 원격 경로 확인됨 ({ms} ms)"
+                status_bar_summary: tf(
+                    "conn.sftp_summary",
+                    &[("cipher", cipher.as_str()), ("ms", ms.as_str())],
                 ),
-                dialog_body: format!(
-                    "연결 성공! (협상 암호: {cipher}, 원격 경로 확인됨)\n\n\
-                     • 대상 서버: {}:{}\n\
-                     • 원격 루트: {remote_root}\n\
-                     • 응답 시간: {ms} ms",
-                    prof.sftp_host.trim(),
-                    prof.sftp_port.max(1)
+                dialog_body: tf(
+                    "conn.sftp_dialog",
+                    &[
+                        ("cipher", cipher.as_str()),
+                        ("host", prof.sftp_host.trim()),
+                        ("port", port_str.as_str()),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
@@ -1158,31 +1232,40 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
         | ProfileBackendKind::GoogleDrive
         | ProfileBackendKind::OneDrive => {
             let spec = build_cloud_config_for_profile(prof, remote_root)?;
-            let backend = CloudBackend::connect(spec.config)
-                .map_err(|e| format!("{} 연결/인증 실패: {e}", spec.display_name))?;
-            let root_md = backend
-                .stat("/")
-                .map_err(|e| format!("원격 루트 경로('{remote_root}') 확인 실패: {e}"))?;
+            let backend = CloudBackend::connect(spec.config).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", spec.display_name), ("error", err.as_str())],
+                )
+            })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.remote_root_stat_failed",
+                    &[("root", remote_root), ("error", err.as_str())],
+                )
+            })?;
             if !root_md.is_dir() {
-                return Err(format!(
-                    "지정한 원격 루트 경로('{remote_root}')가 폴더(디렉터리)가 아니라 파일입니다."
-                ));
+                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
             }
             let _ = backend.space_info();
-            let ms = started.elapsed().as_millis();
+            let ms = started.elapsed().as_millis().to_string();
             drop(backend);
 
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] {} 인증 및 원격 경로 확인됨 ({ms} ms)",
-                    spec.display_name
+                status_bar_summary: tf(
+                    "conn.cloud_summary",
+                    &[("proto", spec.display_name), ("ms", ms.as_str())],
                 ),
-                dialog_body: format!(
-                    "연결 성공! ({} 인증 및 원격 경로 확인됨)\n\n\
-                     • 대상: {}\n\
-                     • 원격 루트: {remote_root}\n\
-                     • 응답 시간: {ms} ms",
-                    spec.display_name, spec.target_desc
+                dialog_body: tf(
+                    "conn.cloud_dialog",
+                    &[
+                        ("proto", spec.display_name),
+                        ("target", spec.target_desc.as_str()),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
@@ -1191,40 +1274,62 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             let sec_label = match prof.ftp_security {
                 FtpSecurityKind::ExplicitTls => "FTPES (Explicit TLS)",
                 FtpSecurityKind::ImplicitTls => "FTPS (Implicit TLS)",
-                FtpSecurityKind::Plain => "FTP (평문)",
+                FtpSecurityKind::Plain => t("conn.ftp_plain"),
             };
-            let backend = FtpBackend::connect(ftp_cfg)
-                .map_err(|e| format!("FTP/FTPS 연결/인증 실패: {e}"))?;
-            let root_md = backend
-                .stat("/")
-                .map_err(|e| format!("원격 루트 경로('{remote_root}') 확인 실패: {e}"))?;
+            let backend = FtpBackend::connect(ftp_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
+                )
+            })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.remote_root_stat_failed",
+                    &[("root", remote_root), ("error", err.as_str())],
+                )
+            })?;
             if !root_md.is_dir() {
-                return Err(String::from("지정한 원격 경로가 디렉터리가 아닙니다."));
+                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
             }
             let tls_fp = backend
                 .peer_tls_sha256()
                 .map(|fp| format!(", TLS: {fp}"))
                 .unwrap_or_default();
-            let ms = started.elapsed().as_millis();
+            let ms = started.elapsed().as_millis().to_string();
+            let port_str = prof.ftp_port.max(1).to_string();
             drop(backend);
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] {sec_label} 인증 및 원격 경로 확인됨 ({ms} ms){tls_fp}"
+                status_bar_summary: tf(
+                    "conn.ftp_summary",
+                    &[
+                        ("sec", sec_label),
+                        ("ms", ms.as_str()),
+                        ("tls", tls_fp.as_str()),
+                    ],
                 ),
-                dialog_body: format!(
-                    "연결 성공! ({sec_label} 인증 및 원격 경로 확인됨)\n\n\
-                     • 대상 서버: {}:{}\n\
-                     • 원격 루트: {remote_root}\n\
-                     • 응답 시간: {ms} ms",
-                    prof.ftp_host.trim(),
-                    prof.ftp_port.max(1)
+                dialog_body: tf(
+                    "conn.ftp_dialog",
+                    &[
+                        ("sec", sec_label),
+                        ("host", prof.ftp_host.trim()),
+                        ("port", port_str.as_str()),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
         ProfileBackendKind::Smb => {
             let (smb_cfg, _) = build_smb_config_for_profile(prof, remote_root)?;
-            let backend = SmbBackend::connect(smb_cfg)
-                .map_err(|e| format!("SMB 연결/인증 실패: {e}"))?;
+            let backend = SmbBackend::connect(smb_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "SMB"), ("error", err.as_str())],
+                )
+            })?;
             let dialect = match backend.negotiated_dialect() {
                 0x0202 => "SMB 2.0.2",
                 0x0210 => "SMB 2.1",
@@ -1237,105 +1342,121 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
                 }
             };
             let _ = backend.space_info();
-            let ms = started.elapsed().as_millis();
+            let ms = started.elapsed().as_millis().to_string();
+            let port_str = prof.smb_port.max(1).to_string();
             drop(backend);
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] {dialect} NTLMv2 서명 인증 및 공유 확인됨 ({ms} ms)"
+                status_bar_summary: tf(
+                    "conn.smb_summary",
+                    &[("dialect", dialect), ("ms", ms.as_str())],
                 ),
-                dialog_body: format!(
-                    "연결 성공! ({dialect} NTLMv2 인증 및 공유 확인됨)\n\n\
-                     • 대상 공유: \\\\{}:{}\\{}\n\
-                     • 하위 경로: {remote_root}\n\
-                     • 응답 시간: {ms} ms",
-                    prof.smb_host.trim(),
-                    prof.smb_port.max(1),
-                    prof.smb_share.trim()
+                dialog_body: tf(
+                    "conn.smb_dialog",
+                    &[
+                        ("dialect", dialect),
+                        ("host", prof.smb_host.trim()),
+                        ("port", port_str.as_str()),
+                        ("share", prof.smb_share.trim()),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
         ProfileBackendKind::Nfs => {
             let (nfs_cfg, _) = build_nfs_config_for_profile(prof, remote_root)?;
-            let backend = NfsBackend::connect(nfs_cfg)
-                .map_err(|e| format!("NFSv3 연결/마운트 실패: {e}"))?;
+            let backend = NfsBackend::connect(nfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+            })?;
             let _ = backend.space_info();
-            let ms = started.elapsed().as_millis();
+            let ms = started.elapsed().as_millis().to_string();
+            let port_str = prof.nfs_port.max(1).to_string();
+            let uid_str = prof.nfs_uid.to_string();
+            let gid_str = prof.nfs_gid.to_string();
             drop(backend);
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] NFSv3 익스포트('{remote_root}') 마운트 확인됨 ({ms} ms)"
+                status_bar_summary: tf(
+                    "conn.nfs_summary",
+                    &[("root", remote_root), ("ms", ms.as_str())],
                 ),
-                dialog_body: format!(
-                    "연결 성공! (NFSv3 익스포트 접근 확인됨)\n\n\
-                     • 대상 서버: {}:{}\n\
-                     • 익스포트: {remote_root} (UID {} / GID {})\n\
-                     • 응답 시간: {ms} ms",
-                    prof.nfs_host.trim(),
-                    prof.nfs_port.max(1),
-                    prof.nfs_uid,
-                    prof.nfs_gid
+                dialog_body: tf(
+                    "conn.nfs_dialog",
+                    &[
+                        ("host", prof.nfs_host.trim()),
+                        ("port", port_str.as_str()),
+                        ("root", remote_root),
+                        ("uid", uid_str.as_str()),
+                        ("gid", gid_str.as_str()),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
         ProfileBackendKind::HttpDir => {
             let (http_cfg, _) = build_http_dir_config_for_profile(prof, remote_root)?;
-            let backend = HttpDirBackend::connect(http_cfg)
-                .map_err(|e| format!("HTTP 웹 폴더 연결 실패: {e}"))?;
-            let entries = backend
-                .list_dir("/")
-                .map_err(|e| format!("HTTP 디렉터리 목록 파싱 실패: {e}"))?;
-            let ms = started.elapsed().as_millis();
+            let backend = HttpDirBackend::connect(http_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.http_connect_failed", &[("error", err.as_str())])
+            })?;
+            let entries = backend.list_dir("/").map_err(|e| {
+                let err = e.to_string();
+                tf("err.http_list_failed", &[("error", err.as_str())])
+            })?;
+            let ms = started.elapsed().as_millis().to_string();
+            let count_str = entries.len().to_string();
             drop(backend);
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] HTTP 웹 폴더 항목 {}개 확인됨 (읽기 전용, {ms} ms)",
-                    entries.len()
+                status_bar_summary: tf(
+                    "conn.http_summary",
+                    &[("count", count_str.as_str()), ("ms", ms.as_str())],
                 ),
-                dialog_body: format!(
-                    "연결 성공! (HTTP 웹 폴더 항목 {}개 확인됨)\n\n\
-                     • 대상 URL: {}\n\
-                     • 응답 시간: {ms} ms",
-                    entries.len(),
-                    prof.http_endpoint.trim()
+                dialog_body: tf(
+                    "conn.http_dialog",
+                    &[
+                        ("count", count_str.as_str()),
+                        ("url", prof.http_endpoint.trim()),
+                        ("ms", ms.as_str()),
+                    ],
                 ),
             })
         }
         ProfileBackendKind::LocalFolder => {
             let path_str = clean_user_path(&prof.local_backing_path);
             if path_str.is_empty() {
-                return Err(String::from("로컬 원본 폴더 경로를 입력해 주세요."));
+                return Err(String::from(t("err.local_path_required")));
             }
             let p = std::path::Path::new(path_str);
             if !p.exists() {
-                return Err(format!("지정한 로컬 원본 폴더가 존재하지 않습니다: '{path_str}'"));
+                return Err(tf("err.local_not_found", &[("path", path_str)]));
             }
             if !p.is_dir() {
-                return Err(format!("지정한 로컬 경로가 폴더(디렉터리)가 아닙니다: '{path_str}'"));
+                return Err(tf("err.local_not_dir", &[("path", path_str)]));
             }
             let strategy = if prof.local_staged_mode {
                 WriteStrategy::StageAndUpload
             } else {
                 WriteStrategy::DirectRandomWrite
             };
-            let backend = LocalBackend::new(path_str, strategy)
-                .map_err(|e| format!("로컬 폴더 접근 실패: {e}"))?;
-            let root_md = backend
-                .stat("/")
-                .map_err(|e| format!("로컬 폴더 상태 확인 실패: {e}"))?;
+            let backend = LocalBackend::new(path_str, strategy).map_err(|e| {
+                let err = e.to_string();
+                tf("err.local_access_failed", &[("error", err.as_str())])
+            })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf("err.local_stat_failed", &[("error", err.as_str())])
+            })?;
             if !root_md.is_dir() {
-                return Err(String::from("지정한 로컬 경로가 폴더(디렉터리)가 아닙니다."));
+                return Err(tf("err.local_not_dir", &[("path", path_str)]));
             }
             let _ = backend.space_info();
-            let ms = started.elapsed().as_millis();
+            let ms = started.elapsed().as_millis().to_string();
 
             Ok(ConnectionTestReport {
-                status_bar_summary: format!(
-                    " [연결 테스트 성공] 로컬 원본 폴더 확인됨 ({ms} ms)"
-                ),
-                dialog_body: format!(
-                    "연결 성공! (로컬 원본 폴더 접근 확인됨)\n\n\
-                     • 원본 폴더: {path_str}\n\
-                     • 응답 시간: {ms} ms"
+                status_bar_summary: tf("conn.local_summary", &[("ms", ms.as_str())]),
+                dialog_body: tf(
+                    "conn.local_dialog",
+                    &[("path", path_str), ("ms", ms.as_str())],
                 ),
             })
         }
@@ -1381,6 +1502,7 @@ mod tests {
 
     #[test]
     fn test_profile_connection_verifies_local_folder_and_rejects_missing_paths() {
+        let prev = crate::i18n::current_preference();
         let tmp = std::env::temp_dir().join(format!(
             "velomount_conn_test_{}",
             velomount_core::winfsp_dl::now_filetime()
@@ -1393,8 +1515,13 @@ mod tests {
             ..DriveProfile::default()
         };
 
-        let ok_report = test_profile_connection(&prof).expect("valid local folder test succeeds");
-        assert!(ok_report.dialog_body.contains("연결 성공!"));
+        crate::i18n::set_language_preference("ko");
+        let ok_ko = test_profile_connection(&prof).expect("valid local folder test succeeds (ko)");
+        assert!(ok_ko.dialog_body.contains("연결 성공!"));
+
+        crate::i18n::set_language_preference("en");
+        let ok_en = test_profile_connection(&prof).expect("valid local folder test succeeds (en)");
+        assert!(ok_en.dialog_body.contains("Connected!"));
 
         prof.local_backing_path = tmp.join("__missing_subdir__").to_string_lossy().into_owned();
         assert!(
@@ -1402,6 +1529,7 @@ mod tests {
             "nonexistent local backing folder must fail connection test"
         );
 
+        crate::i18n::set_language_preference(&prev);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

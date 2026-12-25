@@ -5,8 +5,11 @@
 [![CI](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml/badge.svg)](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#easy-3-step-setup-for-beginners)
+[![Languages: English, Korean](https://img.shields.io/badge/languages-English%20%7C%20한국어-109E60.svg)](#supported-languages)
 
 **VeloMount** is an ultra-lightweight, ad-free, open-source (`Apache-2.0`) remote storage drive mounter built natively for Windows in Rust.
+
+**Supported Languages:** **English**, **Korean (한국어)** — automatically detected from your Windows UI language, with instant in-app switching (no restart required).
 
 It connects directly to the Windows kernel via the native UTF-16 **WinFsp** API — eliminating POSIX FUSE translation layers, browser-based UI bloat, subscription walls, and Windows Explorer freezes — while keeping idle tray memory at **`~3.4 MiB`**.
 
@@ -22,16 +25,16 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.0-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.0-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.1-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.1-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
 
 **Step 3. Connect Your Drive**
-1. Double-click the blue **V** icon in the **Windows system tray** (bottom-right of your taskbar) to open the Dashboard.
+1. Double-click the blue **V** icon in the **Windows system tray** (bottom-right of your taskbar) to open the Dashboard *(VeloMount automatically matches your Windows UI language — English or Korean — and lets you switch anytime from the bottom-right Language selector)*.
 2. Click **Add Drive**, select your service (SFTP, NAS SMB/WebDAV, OneDrive, S3, etc.), and enter your server/account details.
-3. Click **Connection Test** to verify connectivity, then click **Save & Connect** — your new drive will appear immediately in File Explorer!
+3. Click **Test Connection** to verify connectivity, then click **Save & Connect** — your new drive will appear immediately in File Explorer!
    *(Closing the settings window with `X` does not disconnect your drives; VeloMount stays quietly in the tray, and you can connect, disconnect, or refresh caches anytime via right-click.)*
 
 <details>
@@ -44,7 +47,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.0-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.1-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -57,7 +60,7 @@ Get-FileHash .\velomount-v0.1.0-windows-x64-portable.zip -Algorithm SHA256
 | --- | --- | --- |
 | **Kernel Bridge** | Custom **`winfsp-dl`** (Zero-SDK, Zero-Dependency Rust FFI) | Talks directly to `FSP_FILE_SYSTEM_INTERFACE` in native UTF-16 (no POSIX FUSE layer). Compiles with plain `cargo build` (no WinFsp SDK `.h`/`.lib` or `bindgen`). Every C callback is wrapped in `catch_unwind`. |
 | **VFS & Cache Engine** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% memory-safe virtual filesystem isolating Windows Explorer from network latency via shell-spam negative caching (`0` remote RPCs for `desktop.ini`/`Thumbs.db`), thumbnail-storm concurrency semaphores, adaptive 2-tier chunk caching (`256 KiB` random seeks → `4 MiB` sequential + Read-Ahead), and post-flush small-file Write-Through caching. |
-| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, dark/light sync, native `EDIT` IME support). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
+| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, dark/light sync, native `EDIT` IME support, and live **English / Korean** i18n via [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
 | **Protocols & Crypto** | Pure-Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | Dual-Plane pipelined SFTP (dedicated Metadata + multi-TCP Data lanes, 64-deep raw `SSH_FXP_READ`/`WRITE`, `AES-256-GCM` default + `ChaCha20` Low-Spec mode), plus pure-Rust user-space **SMB 2.1/3.0** and **NFS v3** clients. Single audited `ring` crypto stack — no OpenSSL, no `aws-lc-rs`, **0 copyleft crates** across all 319 dependencies. |
 | **Credential & Host Security** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 Pinning** | Zero plaintext secrets on disk (`%APPDATA%\VeloMount\profiles.json` stores DPAPI ciphertext only). Blind `accept-all` modes are disallowed; SSH secondary Data lanes enforce Anti-Split-MITM host-key pinning; malicious remote filenames (`..`, ADS, `CON`/`NUL`) and FTP Bounce SSRF are blocked. |
 
@@ -105,6 +108,15 @@ All numbers below are reproducible with `cargo run --release -p velomount-core -
 | **`winfsp-dl`** | [`crates/winfsp-dl`](./crates/winfsp-dl/README.md) | Isolated FFI + `catch_unwind` | Standalone-ready Zero-SDK, Zero-Dependency dynamic loader & safe Rust `FileSystem` trait for the WinFsp Native API |
 | **`velomount-core`** | [`crates/velomount-core`](./crates/velomount-core) | `#![forbid(unsafe_code)]` | Anti-freeze VFS, metadata/negative cache, concurrency semaphore, adaptive 2-tier chunk cache + Write-Through, staging upload queue, and all 10 protocol backends |
 | **`velomount-app`** | [`crates/velomount-app`](./crates/velomount-app) | `catch_wndproc` guarded | Native Win32 system tray host, on-demand Win11 Fluent 2-view GUI, Windows DPAPI credential vault, tray notifications, and startup integration |
+
+---
+
+## Supported Languages
+
+- **English** (`en.json`, canonical fallback)
+- **Korean / 한국어** (`ko.json`)
+
+VeloMount detects your Windows display language automatically on launch and lets you switch anytime from the Dashboard bottom bar (`Auto / English / 한국어`). Adding a new language only requires translating a single JSON file in [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) — PRs for additional languages are welcome!
 
 ---
 

@@ -27,7 +27,7 @@ fn main() {
 
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="*" name="VeloMount.App" type="win32"/>
+  <assemblyIdentity version="0.1.1.0" processorArchitecture="*" name="VeloMount.App" type="win32"/>
   <description>VeloMount Remote Storage Drive Mounter</description>
   <dependency>
     <dependentAssembly>

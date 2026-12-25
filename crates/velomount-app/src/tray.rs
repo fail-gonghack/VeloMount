@@ -7,6 +7,7 @@ use core::mem::{size_of, zeroed};
 use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window};
+use crate::i18n::{t, tf};
 use crate::manager::{MountManager, MountState, NoticeLevel};
 use crate::settings_wnd::{
     close_settings_if_open, refresh_settings_if_open, settings_window_hwnd, show_settings_window,
@@ -112,7 +113,7 @@ impl TrayHost {
         }
 
         if register_shell_icon {
-            update_tray_icon(hwnd, icon_idle, "VeloMount — 대기 중 (우클릭하여 설정)", true);
+            update_tray_icon(hwnd, icon_idle, t("tray.tip.idle"), true);
         }
 
         Ok(Self {
@@ -224,7 +225,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
 
     let snap = st.manager.snapshot();
     let active_cnt = st.manager.active_mount_count();
-    let header = to_wide(&format!("VeloMount (활성 마운트: {active_cnt}개)"));
+    let header = to_wide(&tf("tray.menu.header", &[("count", &active_cnt.to_string())]));
     unsafe {
         AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
@@ -233,10 +234,17 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
     for (idx, (prof, state)) in snap.iter().enumerate().take(50) {
         match state {
             MountState::Mounted { drive } => {
-                let ro_tag = if prof.read_only { " [읽기 전용]" } else { "" };
-                let item = to_wide(&format!("{} ({drive}){ro_tag} — 마운트 해제", prof.name));
-                let open_item = to_wide(&format!("   └ 탐색기에서 {drive}\\ 열기"));
-                let refresh_item = to_wide("   └ 캐시 새로고침 (원격 변경사항 반영)");
+                let ro_tag = if prof.read_only {
+                    format!(" [{}]", t("common.read_only_tag"))
+                } else {
+                    String::new()
+                };
+                let item = to_wide(&tf(
+                    "tray.menu.unmount_item",
+                    &[("name", &prof.name), ("drive", drive), ("ro", &ro_tag)],
+                ));
+                let open_item = to_wide(&tf("tray.menu.open_explorer", &[("drive", drive)]));
+                let refresh_item = to_wide(t("tray.menu.refresh_cache"));
                 unsafe {
                     AppendMenuW(
                         hmenu,
@@ -259,13 +267,13 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                 }
             }
             MountState::Connecting | MountState::Unmounting => {
-                let item = to_wide(&format!("{} ({})", prof.name, state.display_korean()));
+                let item = to_wide(&format!("{} ({})", prof.name, state.display_label()));
                 unsafe {
                     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, item.as_ptr());
                 }
             }
             MountState::Stopped | MountState::Error(_) => {
-                let item = to_wide(&format!("{} — 마운트 연결", prof.name));
+                let item = to_wide(&tf("tray.menu.mount_item", &[("name", &prof.name)]));
                 unsafe {
                     AppendMenuW(
                         hmenu,
@@ -284,12 +292,12 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
         }
     }
 
-    let w_settings = to_wide("설정 열기 (Settings)...");
-    let w_about = to_wide("정보 (About VeloMount)...");
-    let w_startup = to_wide("Windows 로그인 시 자동 시작");
-    let w_notifs = to_wide("트레이 알림 표시 (마운트/업로드 오류)");
-    let w_unmount_all = to_wide("모두 마운트 해제 (Unmount All)");
-    let w_exit = to_wide("종료 (Exit)");
+    let w_settings = to_wide(t("tray.menu.settings"));
+    let w_about = to_wide(t("tray.menu.about"));
+    let w_startup = to_wide(t("tray.menu.startup"));
+    let w_notifs = to_wide(t("tray.menu.notifications"));
+    let w_unmount_all = to_wide(t("tray.menu.unmount_all"));
+    let w_exit = to_wide(t("tray.menu.exit"));
 
     let startup_flag = if is_windows_startup_enabled() {
         MF_CHECKED
@@ -419,10 +427,10 @@ fn handle_tray_command(
             if let Some((prof, MountState::Mounted { drive })) = snap.get(idx) {
                 if st.manager.refresh_profile_caches(&prof.id) {
                     st.manager.push_notice(
-                        "VeloMount — 캐시 새로고침 완료",
-                        format!(
-                            "'{}' ({drive}\\)의 메타데이터 및 읽기 청크 캐시를 새로고침했습니다.",
-                            prof.name
+                        t("notice.cache_refresh_title"),
+                        tf(
+                            "notice.cache_refresh_body",
+                            &[("name", &prof.name), ("drive", drive)],
                         ),
                         NoticeLevel::Info,
                     );
@@ -462,13 +470,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     let (icon, tip) = if active > 0 {
                         (
                             st.icon_active,
-                            format!("VeloMount — {active}개 원격 드라이브 마운트됨"),
+                            tf("tray.tip.active", &[("count", &active.to_string())]),
                         )
                     } else {
-                        (
-                            st.icon_idle,
-                            String::from("VeloMount — 대기 중 (우클릭하여 설정)"),
-                        )
+                        (st.icon_idle, String::from(t("tray.tip.idle")))
                     };
                     update_tray_icon(hwnd, icon, &tip, false);
                 }

@@ -46,6 +46,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_language() -> String {
+    String::from(crate::i18n::LANG_AUTO)
+}
+
 fn default_s3_region() -> String {
     String::from("us-east-1")
 }
@@ -248,7 +252,7 @@ impl Default for DriveProfile {
         };
         Self {
             id: next_profile_id(),
-            name: String::from("새 원격 드라이브"),
+            name: String::from(crate::i18n::t("common.default_drive_name")),
             backend_kind: ProfileBackendKind::Sftp,
             drive_letter: String::from("*"),
             volume_label: String::from("VeloDrive"),
@@ -405,12 +409,12 @@ impl DriveProfile {
         !self.encrypted_oauth_client_secret_hex.trim().is_empty()
     }
 
-    /// Clones this profile with a fresh unique ID, `"(복사본)"` name suffix, and `"*"` auto drive letter
+    /// Clones this profile with a fresh unique ID, localized copy suffix, and `"*"` auto drive letter
     /// while preserving all DPAPI-encrypted credentials and backend settings.
     pub fn duplicate_with_new_id(&self) -> Self {
         let mut copy = self.clone();
         copy.id = next_profile_id();
-        copy.name = format!("{} (복사본)", self.name.trim());
+        copy.name = crate::i18n::tf("common.copy_suffix", &[("name", self.name.trim())]);
         copy.drive_letter = String::from("*");
         copy.auto_mount = false;
         copy
@@ -424,6 +428,9 @@ pub struct AppConfig {
     /// Show tray balloon notifications (`NIF_INFO`) on mount events and background upload failures.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// UI language preference (`"auto"` to follow Windows UI language, or `"en"`, `"ko"`, ...).
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl Default for AppConfig {
@@ -431,6 +438,7 @@ impl Default for AppConfig {
         Self {
             profiles: Vec::new(),
             notifications_enabled: true,
+            language: default_language(),
         }
     }
 }
@@ -633,6 +641,7 @@ mod tests {
         let cfg = AppConfig {
             profiles: vec![prof],
             notifications_enabled: true,
+            ..AppConfig::default()
         };
         let tmp_json = std::env::temp_dir().join(format!(
             "velomount_dpapi_test_{}.json",
@@ -665,9 +674,15 @@ mod tests {
             .set_oauth_client_secret_plaintext("GOCSPX-client_secret_val")
             .unwrap();
 
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
         let dup = gdrive.duplicate_with_new_id();
         assert_ne!(dup.id, gdrive.id);
         assert_eq!(dup.name, "내 구글 드라이브 (복사본)");
+        crate::i18n::set_language_preference("en");
+        let dup_en = gdrive.duplicate_with_new_id();
+        assert_eq!(dup_en.name, "내 구글 드라이브 (Copy)");
+        crate::i18n::set_language_preference(&prev_lang);
         assert_eq!(dup.drive_letter, "*");
         assert_eq!(
             dup.decrypt_oauth_refresh_token().unwrap().unwrap().expose(),

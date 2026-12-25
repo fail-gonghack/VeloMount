@@ -183,6 +183,7 @@ pub const DT_RIGHT: u32 = 0x0002;
 pub const DT_VCENTER: u32 = 0x0004;
 pub const DT_WORDBREAK: u32 = 0x0010;
 pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_CALCRECT: u32 = 0x0400;
 pub const DT_NOPREFIX: u32 = 0x0800;
 pub const DT_END_ELLIPSIS: u32 = 0x8000;
 
@@ -523,6 +524,7 @@ extern "system" {
     ) -> isize;
     pub fn CloseHandle(h_object: isize) -> i32;
     pub fn GetLogicalDrives() -> u32;
+    pub fn GetUserDefaultUILanguage() -> u16;
     pub fn CreateActCtxW(p_act_ctx: *const ACTCTXW) -> isize;
     pub fn ActivateActCtx(h_act_ctx: isize, lp_cookie: *mut usize) -> i32;
     pub fn GetCurrentProcess() -> isize;
@@ -1326,11 +1328,15 @@ pub fn set_windows_startup_enabled(enable: bool) -> Result<(), String> {
         )
     };
     if st != 0 || hkey == 0 {
-        return Err(format!("레지스트리 Run 키 열기 실패 (오류 코드: {st})"));
+        return Err(crate::i18n::tf(
+            "err.startup_reg_open",
+            &[("code", &st.to_string())],
+        ));
     }
 
     let res = if enable {
-        let exe = std::env::current_exe().map_err(|e| format!("실행 파일 경로 확인 실패: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| crate::i18n::tf("err.startup_exe_path", &[("error", &e.to_string())]))?;
         let cmd = format!("\"{}\"", exe.display());
         let cmd_w = to_wide(&cmd);
         let byte_len = (cmd_w.len() * size_of::<u16>()) as u32;
@@ -1347,7 +1353,10 @@ pub fn set_windows_startup_enabled(enable: bool) -> Result<(), String> {
         if w == 0 {
             Ok(())
         } else {
-            Err(format!("Windows 자동 시작 등록 실패 (오류 코드: {w})"))
+            Err(crate::i18n::tf(
+                "err.startup_reg_set",
+                &[("code", &w.to_string())],
+            ))
         }
     } else {
         let d = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
@@ -1355,7 +1364,10 @@ pub fn set_windows_startup_enabled(enable: bool) -> Result<(), String> {
         if d == 0 || d == 2 {
             Ok(())
         } else {
-            Err(format!("Windows 자동 시작 해제 실패 (오류 코드: {d})"))
+            Err(crate::i18n::tf(
+                "err.startup_reg_del",
+                &[("code", &d.to_string())],
+            ))
         }
     };
 
@@ -1394,21 +1406,16 @@ pub fn is_winfsp_missing() -> bool {
     )
 }
 
-/// Returns the Korean user-facing installation guidance shown when WinFsp is missing.
-pub const fn winfsp_install_guide_text() -> &'static str {
-    "Windows 가상 드라이브 마운트에 필요한 'WinFsp' 런타임이 아직 설치되어 있지 않습니다.\n\n\
-     • [방법 1] '예(Y)'를 누르면 공식 다운로드 페이지(https://winfsp.dev/rel/)가 열립니다.\n\
-     • [방법 2] 터미널(PowerShell / 명령 프롬프트)에서 아래 명령어로 바로 설치할 수 있습니다:\n\
-       winget install -e --id WinFsp.WinFsp\n\n\
-     (설치가 완료되면 VeloMount를 재시작할 필요 없이 즉시 마운트 연결이 가능합니다.)\n\n\
-     지금 WinFsp 공식 다운로드 페이지를 브라우저에서 열까요?"
+/// Returns the localized installation guidance shown when WinFsp is missing.
+pub fn winfsp_install_guide_text() -> &'static str {
+    crate::i18n::t("winfsp.guide_body")
 }
 
-/// Prompts a friendly Korean installation dialog when WinFsp is missing and opens the
-/// official download page if the user clicks `[예]`.
+/// Prompts a localized installation dialog when WinFsp is missing and opens the
+/// official download page if the user clicks Yes.
 pub fn prompt_winfsp_install_guide(owner_hwnd: isize) {
     let body_w = to_wide(winfsp_install_guide_text());
-    let title_w = to_wide("WinFsp 런타임 설치 안내");
+    let title_w = to_wide(crate::i18n::t("winfsp.guide_title"));
     let ans = unsafe {
         MessageBoxW(
             owner_hwnd,

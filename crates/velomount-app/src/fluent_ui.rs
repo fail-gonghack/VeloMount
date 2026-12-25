@@ -24,9 +24,9 @@ use crate::win32_ui::{
     scale_dpi, to_wide, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GetGlyphIndicesW,
     GetProcAddress, LoadLibraryExW, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, SelectObject,
-    SetBkMode, SetTextColor, BITMAPINFOHEADER, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HKEY_CURRENT_USER, KEY_READ, LOAD_LIBRARY_SEARCH_SYSTEM32, RECT,
-    REG_DWORD, SRCCOPY,
+    SetBkMode, SetTextColor, BITMAPINFOHEADER, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HKEY_CURRENT_USER, KEY_READ,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, RECT, REG_DWORD, SRCCOPY,
 };
 
 // ─── Genuine Windows 10/11 Segoe Fluent / MDL2 System Glyph Codepoints ───────
@@ -345,13 +345,13 @@ pub fn backend_visual_spec(
             Color::rgb(134, 239, 172),
         ),
         (ProfileBackendKind::HttpDir, false) => (
-            "HTTP 웹폴더",
+            crate::i18n::t("backend.short.http_dir"),
             ICON_GLOBE,
             Color::rgb(224, 242, 254),
             Color::rgb(3, 105, 161),
         ),
         (ProfileBackendKind::HttpDir, true) => (
-            "HTTP 웹폴더",
+            crate::i18n::t("backend.short.http_dir"),
             ICON_GLOBE,
             Color::rgb(24, 52, 74),
             Color::rgb(125, 211, 252),
@@ -393,13 +393,13 @@ pub fn backend_visual_spec(
             Color::rgb(110, 231, 183),
         ),
         (ProfileBackendKind::LocalFolder, false) => (
-            "로컬 폴더",
+            crate::i18n::t("backend.short.local_folder"),
             ICON_FOLDER_OPEN,
             Color::rgb(232, 234, 238),
             Color::rgb(64, 72, 84),
         ),
         (ProfileBackendKind::LocalFolder, true) => (
-            "로컬 폴더",
+            crate::i18n::t("backend.short.local_folder"),
             ICON_FOLDER_OPEN,
             Color::rgb(54, 56, 60),
             Color::rgb(212, 216, 222),
@@ -1409,7 +1409,7 @@ impl FluentCanvas {
         );
     }
 
-    /// Draws a WinUI 3 `4px`-rounded button with a `Segoe Fluent Icons` glyph + Korean text label
+    /// Draws a WinUI 3 `4px`-rounded button with a centered `Segoe Fluent Icons` glyph + label
     /// (gracefully centering `label` alone if no system icon font is present).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_icon_text_button(
@@ -1436,14 +1436,15 @@ impl FluentCanvas {
         if fill.a > 0 || border.a > 0 {
             self.draw_card(rc, r, fill, border);
         }
-        let icon_zone = scale_dpi(24, dpi);
-        let pad_l = scale_dpi(8, dpi);
-        let icon_rc = rect(
-            rc.left + pad_l,
-            rc.top,
-            icon_zone,
-            rc.bottom - rc.top,
-        );
+        let pad_x = scale_dpi(6, dpi);
+        let icon_w = scale_dpi(16, dpi);
+        let gap = scale_dpi(5, dpi);
+        let text_w = self.measure_text_width(label, text_font);
+        let btn_w = rc.right - rc.left;
+        let content_w = icon_w + gap + text_w;
+        let start_x = (rc.left + (btn_w - content_w) / 2).max(rc.left + pad_x);
+
+        let icon_rc = rect(start_x, rc.top, icon_w, rc.bottom - rc.top);
         self.draw_text(
             icon_rc,
             icon_glyph,
@@ -1451,10 +1452,12 @@ impl FluentCanvas {
             fg,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+        let txt_left = start_x + icon_w + gap;
+        let txt_right = (rc.right - pad_x).max(txt_left);
         let txt_rc = RECT {
-            left: rc.left + pad_l + icon_zone,
+            left: txt_left,
             top: rc.top,
-            right: rc.right - scale_dpi(8, dpi),
+            right: txt_right,
             bottom: rc.bottom,
         };
         self.draw_text(
@@ -1462,7 +1465,7 @@ impl FluentCanvas {
             label,
             text_font,
             fg,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
 
@@ -1632,6 +1635,33 @@ impl FluentCanvas {
             bg,
         );
         self.draw_text(rc, text, font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    pub fn measure_text_width(&self, text: &str, font: isize) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let wide = to_wide(text);
+        let char_len = wide.len().saturating_sub(1) as i32;
+        let mut rc = RECT::default();
+        unsafe {
+            let prev_font = if font != 0 {
+                SelectObject(self.hdc, font)
+            } else {
+                0
+            };
+            DrawTextW(
+                self.hdc,
+                wide.as_ptr(),
+                char_len,
+                &mut rc,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            if prev_font != 0 {
+                SelectObject(self.hdc, prev_font);
+            }
+        }
+        (rc.right - rc.left).max(0)
     }
 
     pub fn draw_text(&self, mut rc: RECT, text: &str, font: isize, color: Color, flags: u32) {

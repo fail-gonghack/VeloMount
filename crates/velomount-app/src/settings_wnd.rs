@@ -37,6 +37,7 @@ use crate::fluent_ui::{
     ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FOLDER_OPEN, ICON_INFO, ICON_PLAY,
     ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
+use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
     clean_user_path, file_looks_like_private_key, test_profile_connection, ConnectionTestReport,
     MountManager, MountState,
@@ -94,42 +95,44 @@ const IDC_EDIT_CONCURRENCY: usize = 1042;
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
-const BACKEND_ITEMS: &[&str] = &[
-    "SFTP  —  SSH 보안 직결 네트워크 드라이브",
-    "FTP / FTPS  —  공유기 간이 NAS · 표준 파일 서버",
-    "WebDAV  —  시놀로지 · QNAP · Nextcloud NAS",
-    "SMB2 / SMB3  —  Windows · NAS 네트워크 공유 폴더",
-    "NFS v3  —  리눅스 · TrueNAS · Proxmox 고속 공유",
-    "HTTP / HTTPS 웹 폴더  —  디렉터리 인덱스 읽기 전용",
-    "S3 호환 스토리지  —  MinIO · AWS S3 · Cloudflare R2",
-    "Microsoft OneDrive  —  OAuth2 PKCE 브라우저 로그인",
-    "Google Drive  —  고급 (개인 OAuth 클라이언트 JSON)",
-    "로컬 폴더  —  VeloVfs 캐시 · 스테이징 가상 드라이브",
-];
+fn backend_items() -> [&'static str; 10] {
+    [
+        t("backend.desc.sftp"),
+        t("backend.desc.ftp"),
+        t("backend.desc.webdav"),
+        t("backend.desc.smb"),
+        t("backend.desc.nfs"),
+        t("backend.desc.http_dir"),
+        t("backend.desc.s3"),
+        t("backend.desc.onedrive"),
+        t("backend.desc.gdrive"),
+        t("backend.desc.local"),
+    ]
+}
 
-const AUTH_ITEMS: &[&str] = &[
-    "비밀번호 인증",
-    "SSH 개인키 파일 선택 (.pem / id_ed25519)",
-    "SSH 개인키 텍스트 직접 붙여넣기",
-];
+fn auth_items() -> [&'static str; 3] {
+    [
+        t("auth.sftp.password"),
+        t("auth.sftp.key_file"),
+        t("auth.sftp.key_inline"),
+    ]
+}
 
-const FTP_SECURITY_ITEMS: &[&str] = &[
-    "FTPES — 포트 21 명시적 TLS 암호화 (권장)",
-    "FTPS — 포트 990 암시적 TLS 암호화",
-    "FTP — 암호화 없음 (내부망 구형 공유기/장비용)",
-];
+fn ftp_security_items() -> [&'static str; 3] {
+    [
+        t("sec.ftp.explicit_tls"),
+        t("sec.ftp.implicit_tls"),
+        t("sec.ftp.plain"),
+    ]
+}
 
-const HOSTKEY_ITEMS: &[&str] = &[
-    "TOFU (최초 연결 키 자동 고정)",
-    "Strict (known_hosts 등록 서버만 허용)",
-    "SHA256 서버 지문 직접 고정",
-];
+fn hostkey_items() -> [&'static str; 3] {
+    [t("hk.sftp.tofu"), t("hk.sftp.strict"), t("hk.sftp.pin")]
+}
 
-const TLS_TRUST_ITEMS: &[&str] = &[
-    "TOFU (공인 SSL + 사설 인증서 최초 자동 고정)",
-    "공인 SSL 인증서만 허용 (OS WebPKI)",
-    "SHA256 인증서 지문 직접 고정",
-];
+fn tls_trust_items() -> [&'static str; 3] {
+    [t("tls.tofu"), t("tls.system"), t("tls.pin")]
+}
 
 fn backend_kind_to_index(kind: ProfileBackendKind) -> usize {
     match kind {
@@ -201,6 +204,7 @@ enum HotSpot {
     ToggleWinStartup,
     ToggleNotifications,
     WinFspInstallBtn,
+    DashLanguageDropdown,
 
     // Shared banner
     DismissBanner,
@@ -316,6 +320,7 @@ struct DashLayoutPlan {
     rc_toggle_startup: RECT,
     rc_toggle_notifs: RECT,
     rc_winfsp_btn: Option<RECT>,
+    rc_lang_dropdown: RECT,
 }
 
 struct SettingsState {
@@ -406,7 +411,10 @@ pub fn refresh_settings_if_open() {
                 if !was_same {
                     st.banner = Some(InlineBanner {
                         kind: BannerKind::Error,
-                        text: format!("[{}] 연결 실패: {err}", p.name),
+                        text: tf(
+                            "banner.mount_failed",
+                            &[("name", p.name.as_str()), ("error", err.as_str())],
+                        ),
                         expires_at: Instant::now() + Duration::from_secs(16),
                     });
                 }
@@ -642,7 +650,7 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
     match p.backend_kind {
         ProfileBackendKind::Sftp => {
             let host = if p.sftp_host.trim().is_empty() {
-                "주소 미설정"
+                t("dash.summary_host_unset")
             } else {
                 p.sftp_host.trim()
             };
@@ -660,7 +668,7 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::Ftp => {
             let host = if p.ftp_host.trim().is_empty() {
-                "주소 미설정"
+                t("dash.summary_host_unset")
             } else {
                 p.ftp_host.trim()
             };
@@ -673,7 +681,7 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::WebDav => {
             let ep = if p.webdav_endpoint.trim().is_empty() {
-                "WebDAV URL 미설정"
+                t("dash.summary_webdav_unset")
             } else {
                 p.webdav_endpoint.trim()
             };
@@ -681,7 +689,7 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::Smb => {
             let host = if p.smb_host.trim().is_empty() {
-                "주소 미설정"
+                t("dash.summary_host_unset")
             } else {
                 p.smb_host.trim()
             };
@@ -699,7 +707,7 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::Nfs => {
             let host = if p.nfs_host.trim().is_empty() {
-                "주소 미설정"
+                t("dash.summary_host_unset")
             } else {
                 p.nfs_host.trim()
             };
@@ -707,11 +715,11 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::HttpDir => {
             let ep = if p.http_endpoint.trim().is_empty() {
-                "HTTP URL 미설정"
+                t("dash.summary_http_unset")
             } else {
                 p.http_endpoint.trim()
             };
-            format!("{ep}   ·   읽기 전용")
+            tf("dash.summary_http_ro", &[("endpoint", ep)])
         }
         ProfileBackendKind::S3 => {
             let b = if p.s3_bucket.trim().is_empty() {
@@ -728,23 +736,23 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
         }
         ProfileBackendKind::OneDrive => {
             let auth = if p.has_saved_oauth_refresh_token() || p.has_saved_secret() {
-                "연동 완료"
+                t("dash.summary_oauth_ready")
             } else {
-                "로그인 필요"
+                t("dash.summary_oauth_needed")
             };
             format!("Microsoft OneDrive ({auth})   ·   {root}")
         }
         ProfileBackendKind::GoogleDrive => {
             let auth = if p.has_saved_oauth_refresh_token() || p.has_saved_secret() {
-                "연동 완료"
+                t("dash.summary_oauth_ready")
             } else {
-                "로그인 필요"
+                t("dash.summary_oauth_needed")
             };
             format!("Google Drive ({auth})   ·   {root}")
         }
         ProfileBackendKind::LocalFolder => {
             if p.local_backing_path.trim().is_empty() {
-                String::from("로컬 폴더 미설정")
+                String::from(t("dash.summary_local_unset"))
             } else {
                 p.local_backing_path.trim().to_string()
             }
@@ -826,150 +834,129 @@ impl SettingsState {
     fn update_cue_banners(&self) {
         let kind = self.current_backend();
         let has_sec = self.editing_profile.has_saved_secret();
-        set_edit_cue_banner(self.ed_name, "예: 집 시놀로지 NAS, 사내 SFTP");
+        set_edit_cue_banner(self.ed_name, t("hint.drive_name"));
         set_edit_cue_banner(self.ed_label, "VeloDrive");
         set_edit_cue_banner(self.ed_path_or_root, "/");
 
         match kind {
             ProfileBackendKind::Sftp => {
-                set_edit_cue_banner(self.ed_host, "예: 192.168.219.102 또는 sftp.example.com");
+                set_edit_cue_banner(self.ed_host, t("hint.sftp_host"));
                 set_edit_cue_banner(self.ed_port, "22");
-                set_edit_cue_banner(self.ed_user, "로그인 계정 아이디");
+                set_edit_cue_banner(self.ed_user, t("hint.sftp_user"));
                 set_edit_cue_banner(
                     self.ed_secret,
                     if self.sel_auth_idx == 0 {
                         if has_sec {
-                            "저장된 비밀번호 유지 (변경 시 입력)"
+                            t("hint.keep_password")
                         } else {
-                            "SFTP 비밀번호"
+                            t("hint.sftp_password")
                         }
                     } else if has_sec {
-                        "저장된 키 암호 유지 (변경 시 입력)"
+                        t("hint.keep_passphrase")
                     } else {
-                        "개인키 암호 (없으면 비워두기)"
+                        t("hint.key_passphrase")
                     },
                 );
-                set_edit_cue_banner(self.ed_keypath, "개인키 파일 경로 (.pem / id_ed25519)");
+                set_edit_cue_banner(self.ed_keypath, t("hint.key_path"));
                 set_edit_cue_banner(
                     self.ed_hostkey_val,
                     if self.sel_hostkey_idx == 2 {
-                        "예: SHA256:AbCdEf1234..."
+                        t("hint.sha256_pin")
                     } else {
-                        "OpenSSH known_hosts 경로"
+                        t("hint.known_hosts")
                     },
                 );
             }
             ProfileBackendKind::Ftp => {
-                set_edit_cue_banner(self.ed_host, "예: 192.168.0.11 또는 ftp.example.com");
+                set_edit_cue_banner(self.ed_host, t("hint.ftp_host"));
                 set_edit_cue_banner(self.ed_port, "21");
-                set_edit_cue_banner(self.ed_user, "FTP 계정 (비우면 anonymous)");
+                set_edit_cue_banner(self.ed_user, t("hint.ftp_user"));
                 set_edit_cue_banner(
                     self.ed_secret,
                     if has_sec {
-                        "저장된 비밀번호 유지 (변경 시 입력)"
+                        t("hint.keep_password")
                     } else {
-                        "FTP 비밀번호"
+                        t("hint.ftp_password")
                     },
                 );
-                set_edit_cue_banner(self.ed_hostkey_val, "예: SHA256:AbCd... 또는 AA:BB:CC:...");
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.tls_pin"));
             }
             ProfileBackendKind::WebDav => {
-                set_edit_cue_banner(
-                    self.ed_host,
-                    "예: https://192.168.0.11:5006 또는 https://nas.example.com/dav",
-                );
-                set_edit_cue_banner(self.ed_user, "WebDAV 아이디 (Basic / Digest 자동 지원)");
+                set_edit_cue_banner(self.ed_host, t("hint.webdav_url"));
+                set_edit_cue_banner(self.ed_user, t("hint.webdav_user"));
                 set_edit_cue_banner(
                     self.ed_secret,
                     if has_sec {
-                        "저장된 비밀번호 유지 (변경 시 입력)"
+                        t("hint.keep_password")
                     } else {
-                        "WebDAV 비밀번호"
+                        t("hint.webdav_password")
                     },
                 );
-                set_edit_cue_banner(self.ed_hostkey_val, "예: SHA256:AbCd... 또는 AA:BB:CC:...");
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.tls_pin"));
             }
             ProfileBackendKind::Smb => {
-                set_edit_cue_banner(self.ed_host, "예: 192.168.0.11 또는 nas.local");
+                set_edit_cue_banner(self.ed_host, t("hint.smb_host"));
                 set_edit_cue_banner(self.ed_port, "445");
-                set_edit_cue_banner(self.ed_keypath, "공유 폴더 이름 (예: veloshare)");
-                set_edit_cue_banner(self.ed_path_or_root, "하위 경로 (기본: /)");
-                set_edit_cue_banner(self.ed_user, "SMB 로그인 계정");
+                set_edit_cue_banner(self.ed_keypath, t("hint.smb_share"));
+                set_edit_cue_banner(self.ed_path_or_root, t("hint.subpath_root"));
+                set_edit_cue_banner(self.ed_user, t("hint.smb_user"));
                 set_edit_cue_banner(
                     self.ed_secret,
                     if has_sec {
-                        "저장된 비밀번호 유지 (변경 시 입력)"
+                        t("hint.keep_password")
                     } else {
-                        "SMB 비밀번호"
+                        t("hint.smb_password")
                     },
                 );
-                set_edit_cue_banner(
-                    self.ed_hostkey_val,
-                    "도메인 또는 작업 그룹 (선택, 예: WORKGROUP)",
-                );
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.smb_domain"));
             }
             ProfileBackendKind::Nfs => {
-                set_edit_cue_banner(self.ed_host, "예: 192.168.0.11 또는 truenas.local");
+                set_edit_cue_banner(self.ed_host, t("hint.nfs_host"));
                 set_edit_cue_banner(self.ed_port, "2049");
-                set_edit_cue_banner(
-                    self.ed_path_or_root,
-                    "서버 익스포트 경로 (예: /srv/nfs 또는 /volume1/media)",
-                );
-                set_edit_cue_banner(self.ed_user, "UID (기본: 1000)");
-                set_edit_cue_banner(self.ed_keypath, "GID (기본: 1000)");
-                set_edit_cue_banner(
-                    self.ed_hostkey_val,
-                    "0 또는 비워두면 Portmapper(111) 자동 탐색 (예: 20048, 12049)",
-                );
+                set_edit_cue_banner(self.ed_path_or_root, t("hint.nfs_export"));
+                set_edit_cue_banner(self.ed_user, t("hint.nfs_uid"));
+                set_edit_cue_banner(self.ed_keypath, t("hint.nfs_gid"));
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.nfs_mount_port"));
             }
             ProfileBackendKind::HttpDir => {
-                set_edit_cue_banner(
-                    self.ed_host,
-                    "예: http://192.168.0.11:8088 또는 https://mirror.local/pub/",
-                );
-                set_edit_cue_banner(self.ed_user, "인증 계정 (공개 서버면 비워두기)");
+                set_edit_cue_banner(self.ed_host, t("hint.http_url"));
+                set_edit_cue_banner(self.ed_user, t("hint.http_user"));
                 set_edit_cue_banner(
                     self.ed_secret,
                     if has_sec {
-                        "저장된 비밀번호 유지 (변경 시 입력)"
+                        t("hint.keep_password")
                     } else {
-                        "Basic / Digest 비밀번호 (선택)"
+                        t("hint.http_password")
                     },
                 );
-                set_edit_cue_banner(self.ed_hostkey_val, "예: SHA256:AbCd... 또는 AA:BB:CC:...");
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.tls_pin"));
             }
             ProfileBackendKind::S3 => {
-                set_edit_cue_banner(
-                    self.ed_host,
-                    "AWS S3 기본은 비워두기 (R2 · MinIO는 https://... 입력)",
-                );
-                set_edit_cue_banner(self.ed_port, "us-east-1 또는 auto");
-                set_edit_cue_banner(self.ed_user, "버킷 이름 (예: my-bucket)");
+                set_edit_cue_banner(self.ed_host, t("hint.s3_endpoint"));
+                set_edit_cue_banner(self.ed_port, t("hint.s3_region"));
+                set_edit_cue_banner(self.ed_user, t("hint.s3_bucket"));
                 set_edit_cue_banner(self.ed_keypath, "Access Key ID");
                 set_edit_cue_banner(
                     self.ed_secret,
                     if has_sec {
-                        "저장된 Secret Key 유지"
+                        t("hint.keep_secret_key")
                     } else {
                         "Secret Access Key"
                     },
                 );
-                set_edit_cue_banner(self.ed_hostkey_val, "예: SHA256:AbCd... 또는 AA:BB:CC:...");
+                set_edit_cue_banner(self.ed_hostkey_val, t("hint.tls_pin"));
             }
             ProfileBackendKind::GoogleDrive => {
                 set_edit_cue_banner(self.ed_host, "Google OAuth Client ID");
-                set_edit_cue_banner(self.ed_port, "공유 드라이브 ID (선택)");
-                set_edit_cue_banner(self.ed_secret, "임시 수동 Access Token (선택)");
+                set_edit_cue_banner(self.ed_port, t("hint.gdrive_drive_id"));
+                set_edit_cue_banner(self.ed_secret, t("hint.manual_access_token"));
             }
             ProfileBackendKind::OneDrive => {
-                set_edit_cue_banner(
-                    self.ed_host,
-                    "Azure 앱 Client ID (리디렉션 http://127.0.0.1:53682/callback)",
-                );
-                set_edit_cue_banner(self.ed_secret, "임시 수동 Access Token (선택)");
+                set_edit_cue_banner(self.ed_host, t("hint.onedrive_client_id"));
+                set_edit_cue_banner(self.ed_secret, t("hint.manual_access_token"));
             }
             ProfileBackendKind::LocalFolder => {
-                set_edit_cue_banner(self.ed_path_or_root, "예: D:\\MyFolder");
+                set_edit_cue_banner(self.ed_path_or_root, t("hint.local_folder"));
             }
         }
     }
@@ -992,9 +979,9 @@ impl SettingsState {
                     set_control_text(
                         self.ed_keypath,
                         if p.has_saved_inline_key() {
-                            "[개인키 저장됨]"
+                            t("hint.inline_key_saved")
                         } else {
-                            "[우측 '키 입력...' 버튼을 눌러 붙여넣기]"
+                            t("hint.inline_key_empty")
                         },
                     );
                 } else {
@@ -1111,17 +1098,17 @@ impl SettingsState {
                 set_control_text(
                     self.ed_keypath,
                     if p.has_saved_oauth_client_secret() {
-                        "Client Secret 저장됨"
+                        t("hint.client_secret_saved")
                     } else {
-                        "JSON 불러오기 또는 직접입력"
+                        t("hint.client_secret_gdrive_empty")
                     },
                 );
                 set_control_text(
                     self.ed_hostkey_val,
                     if p.has_saved_oauth_refresh_token() {
-                        "로그인 완료 (자동 갱신 활성)"
+                        t("hint.oauth_ready")
                     } else {
-                        "아직 로그인되지 않음"
+                        t("hint.oauth_not_signed_in")
                     },
                 );
                 set_control_text(self.ed_path_or_root, &p.remote_root);
@@ -1134,17 +1121,17 @@ impl SettingsState {
                 set_control_text(
                     self.ed_keypath,
                     if p.has_saved_oauth_client_secret() {
-                        "Client Secret 저장됨"
+                        t("hint.client_secret_saved")
                     } else {
-                        "선택 사항 (데스크톱 앱은 공란 가능)"
+                        t("hint.client_secret_onedrive_empty")
                     },
                 );
                 set_control_text(
                     self.ed_hostkey_val,
                     if p.has_saved_oauth_refresh_token() {
-                        "로그인 완료 (자동 갱신 활성)"
+                        t("hint.oauth_ready")
                     } else {
-                        "아직 로그인되지 않음"
+                        t("hint.oauth_not_signed_in")
                     },
                 );
                 set_control_text(self.ed_path_or_root, &p.remote_root);
@@ -1358,8 +1345,8 @@ impl SettingsState {
         let d = self.effective_dpi();
         let rc_caption_min = rect_dpi(688, 0, 46, TITLEBAR_H, d);
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
-        let rc_btn_add = rect_dpi(476, 7, 120, 28, d);
-        let rc_btn_about = rect_dpi(602, 7, 66, 28, d);
+        let rc_btn_add = rect_dpi(456, 7, 124, 28, d);
+        let rc_btn_about = rect_dpi(586, 7, 84, 28, d);
 
         let (rc_banner, list_top_l) = if self.banner.is_some() {
             (
@@ -1372,7 +1359,7 @@ impl SettingsState {
 
         let rc_list_clip = rect_dpi(18, list_top_l, 744, 540 - list_top_l, d);
         let rc_empty_add = if self.rows.is_empty() {
-            Some(rect_dpi(304, 294, 172, 36, d))
+            Some(rect_dpi(288, 294, 204, 36, d))
         } else {
             None
         };
@@ -1383,7 +1370,7 @@ impl SettingsState {
             rows.push(DashRowLayout {
                 idx,
                 card_rc: rect_dpi(22, ly, 736, 72, d),
-                btn_mount: rect_dpi(520, ly + 19, 92, 34, d),
+                btn_mount: rect_dpi(500, ly + 19, 112, 34, d),
                 btn_explore: rect_dpi(620, ly + 19, 36, 34, d),
                 btn_edit: rect_dpi(662, ly + 19, 36, 34, d),
                 btn_delete: rect_dpi(704, ly + 19, 36, 34, d),
@@ -1391,13 +1378,14 @@ impl SettingsState {
         }
 
         let rc_bottom_bar = rect_dpi(22, 548, 736, 46, d);
-        let rc_toggle_startup = rect_dpi(214, 561, 40, 20, d);
-        let rc_toggle_notifs = rect_dpi(448, 561, 40, 20, d);
+        let rc_toggle_startup = rect_dpi(212, 561, 40, 20, d);
+        let rc_toggle_notifs = rect_dpi(438, 561, 40, 20, d);
         let rc_winfsp_btn = if is_winfsp_missing() {
-            Some(rect_dpi(620, 557, 124, 28, d))
+            Some(rect_dpi(504, 557, 116, 28, d))
         } else {
             None
         };
+        let rc_lang_dropdown = rect_dpi(628, 557, 118, 28, d);
 
         DashLayoutPlan {
             rc_caption_min,
@@ -1412,6 +1400,7 @@ impl SettingsState {
             rc_toggle_startup,
             rc_toggle_notifs,
             rc_winfsp_btn,
+            rc_lang_dropdown,
         }
     }
 
@@ -1427,18 +1416,18 @@ impl SettingsState {
 
         let rc_caption_min = rect_dpi(688, 0, 46, TITLEBAR_H, d);
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
-        let rc_back = rect_dpi(44, 7, 92, 28, d);
+        let rc_back = rect_dpi(44, 7, 94, 28, d);
         let rc_test_conn = rect_dpi(
-            if is_new { 554 } else { 474 },
+            if is_new { 526 } else { 422 },
             7,
-            114,
+            144,
             28,
             d,
         );
         let rc_duplicate = if is_new {
             None
         } else {
-            Some(rect_dpi(594, 7, 74, 28, d))
+            Some(rect_dpi(572, 7, 98, 28, d))
         };
 
         let (rc_banner, mut cur_y) = if self.banner.is_some() {
@@ -1510,26 +1499,27 @@ impl SettingsState {
         };
 
         // Row 1: Service Type
-        let cy = add_row("서비스 종류", true, &mut cur_y);
+        let backends = backend_items();
+        let cy = add_row(t("edit.row.service"), true, &mut cur_y);
         dropdowns.push(DropdownSpec {
             spot: HotSpot::DropBackend,
-            value_text: String::from(BACKEND_ITEMS[self.sel_backend_idx.min(BACKEND_ITEMS.len() - 1)]),
+            value_text: String::from(backends[self.sel_backend_idx.min(backends.len() - 1)]),
             box_rc: rect_dpi(200, cy, 540, 28, d),
         });
 
         // Row 2: Drive Letter & Profile Name
-        let cy = add_row("드라이브 및 이름", false, &mut cur_y);
+        let cy = add_row(t("edit.row.drive_name"), false, &mut cur_y);
         let cur_drv = self
             .drive_choices
             .get(self.sel_drive_idx)
             .map(|s| {
                 if s == "*" {
-                    String::from("* (자동 할당)")
+                    String::from(t("common.auto_assign"))
                 } else {
-                    format!("{s} (네트워크)")
+                    tf("common.network_drive", &[("drive", s.as_str())])
                 }
             })
-            .unwrap_or_else(|| String::from("* (자동 할당)"));
+            .unwrap_or_else(|| String::from(t("common.auto_assign")));
         dropdowns.push(DropdownSpec {
             spot: HotSpot::DropDrive,
             value_text: cur_drv,
@@ -1540,24 +1530,25 @@ impl SettingsState {
         // Backend-specific rows (all strictly x = 200..740!)
         match kind {
             ProfileBackendKind::Sftp => {
-                let cy = add_row("서버 주소 / 포트", false, &mut cur_y);
+                let cy = add_row(t("edit.row.host_port"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 444, 28, false);
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
-                let cy = add_row("원격 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
 
-                let cy = add_row("인증 방식", false, &mut cur_y);
+                let auths = auth_items();
+                let cy = add_row(t("edit.row.auth_method"), false, &mut cur_y);
                 dropdowns.push(DropdownSpec {
                     spot: HotSpot::DropAuth,
-                    value_text: String::from(AUTH_ITEMS[self.sel_auth_idx.min(2)]),
+                    value_text: String::from(auths[self.sel_auth_idx.min(2)]),
                     box_rc: rect_dpi(200, cy, 540, 28, d),
                 });
 
                 let cred_lbl = if self.sel_auth_idx == 0 {
-                    "계정 및 비밀번호"
+                    t("edit.row.user_password")
                 } else {
-                    "계정 및 키 암호"
+                    t("edit.row.user_passphrase")
                 };
                 let cy = add_row(cred_lbl, false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1565,12 +1556,16 @@ impl SettingsState {
 
                 if self.sel_auth_idx != 0 {
                     let is_inline = self.sel_auth_idx == 2;
-                    let cy = add_row("SSH 개인키", false, &mut cur_y);
+                    let cy = add_row(t("edit.row.ssh_key"), false, &mut cur_y);
                     set_edit(self.ed_keypath, 200, cy, 436, 28, is_inline);
                     buttons.push(ActionBtnSpec {
                         spot: HotSpot::BtnBrowseKey,
                         icon: "",
-                        label: String::from(if is_inline { "키 입력..." } else { "파일 선택" }),
+                        label: String::from(if is_inline {
+                            t("common.enter_key")
+                        } else {
+                            t("common.browse")
+                        }),
                         style: ButtonStyle::Secondary,
                         rc: rect_dpi(644, cy, 96, 28, d),
                         enabled: true,
@@ -1579,94 +1574,95 @@ impl SettingsState {
                 }
             }
             ProfileBackendKind::Ftp => {
-                let cy = add_row("서버 주소 / 포트", false, &mut cur_y);
+                let cy = add_row(t("edit.row.host_port"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 444, 28, false);
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
-                let cy = add_row("보안 연결 방식", false, &mut cur_y);
+                let secs = ftp_security_items();
+                let cy = add_row(t("edit.row.ftp_security"), false, &mut cur_y);
                 dropdowns.push(DropdownSpec {
                     spot: HotSpot::DropAuth,
-                    value_text: String::from(FTP_SECURITY_ITEMS[self.sel_auth_idx.min(2)]),
+                    value_text: String::from(secs[self.sel_auth_idx.min(2)]),
                     box_rc: rect_dpi(200, cy, 540, 28, d),
                 });
 
-                let cy = add_row("원격 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
 
-                let cy = add_row("계정 및 비밀번호", false, &mut cur_y);
+                let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_secret, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::WebDav => {
-                let cy = add_row("WebDAV 서버 주소", false, &mut cur_y);
+                let cy = add_row(t("edit.row.webdav_url"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 540, 28, false);
 
-                let cy = add_row("원격 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
 
-                let cy = add_row("계정 및 비밀번호", false, &mut cur_y);
+                let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_secret, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::Smb => {
-                let cy = add_row("서버 주소 / 포트", false, &mut cur_y);
+                let cy = add_row(t("edit.row.host_port"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 444, 28, false);
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
-                let cy = add_row("공유 이름 / 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.smb_share_path"), false, &mut cur_y);
                 set_edit(self.ed_keypath, 200, cy, 264, 28, false);
                 set_edit(self.ed_path_or_root, 474, cy, 266, 28, false);
 
-                let cy = add_row("계정 및 비밀번호", false, &mut cur_y);
+                let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_secret, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::Nfs => {
-                let cy = add_row("NFS 서버 / 포트", false, &mut cur_y);
+                let cy = add_row(t("edit.row.nfs_host_port"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 444, 28, false);
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
-                let cy = add_row("익스포트 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.nfs_export"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
 
-                let cy = add_row("UNIX 권한 (UID/GID)", false, &mut cur_y);
+                let cy = add_row(t("edit.row.nfs_uid_gid"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_keypath, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::HttpDir => {
-                let cy = add_row("웹 폴더 서버 URL", false, &mut cur_y);
+                let cy = add_row(t("edit.row.http_url"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 540, 28, false);
 
-                let cy = add_row("하위 경로 (선택)", false, &mut cur_y);
+                let cy = add_row(t("edit.row.http_subpath"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
 
-                let cy = add_row("인증 계정 (선택)", false, &mut cur_y);
+                let cy = add_row(t("edit.row.http_auth"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_secret, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::S3 => {
-                let cy = add_row("엔드포인트 / 리전", false, &mut cur_y);
+                let cy = add_row(t("edit.row.s3_endpoint_region"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 412, 28, false);
                 set_edit(self.ed_port, 622, cy, 118, 28, false);
 
-                let cy = add_row("버킷 및 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.s3_bucket_path"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
                 set_edit(self.ed_path_or_root, 474, cy, 266, 28, false);
 
-                let cy = add_row("액세스 키", false, &mut cur_y);
+                let cy = add_row(t("edit.row.s3_keys"), false, &mut cur_y);
                 set_edit(self.ed_keypath, 200, cy, 264, 28, false);
                 set_edit(self.ed_secret, 474, cy, 266, 28, false);
             }
             ProfileBackendKind::GoogleDrive => {
-                let cy = add_row("OAuth 클라이언트", false, &mut cur_y);
+                let cy = add_row(t("edit.row.oauth_client"), false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 354, 28, false);
                 set_edit(self.ed_port, 564, cy, 176, 28, false);
 
-                let cy = add_row("클라이언트 보안키", false, &mut cur_y);
+                let cy = add_row(t("edit.row.oauth_secret"), false, &mut cur_y);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnOAuthImportJson,
                     icon: "",
-                    label: String::from("JSON 1클릭 불러오기"),
+                    label: String::from(t("edit.btn.import_google_json")),
                     style: ButtonStyle::Secondary,
                     rc: rect_dpi(200, cy, 148, 28, d),
                     enabled: true,
@@ -1675,31 +1671,31 @@ impl SettingsState {
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnOAuthConsole,
                     icon: "",
-                    label: String::from("Google 콘솔"),
+                    label: String::from(t("edit.btn.google_console")),
                     style: ButtonStyle::Secondary,
-                    rc: rect_dpi(354, cy, 98, 28, d),
+                    rc: rect_dpi(354, cy, 108, 28, d),
                     enabled: true,
                     bold: false,
                 });
-                set_edit(self.ed_keypath, 460, cy, 198, 28, true);
+                set_edit(self.ed_keypath, 470, cy, 188, 28, true);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnBrowseKey,
                     icon: "",
-                    label: String::from("직접입력"),
+                    label: String::from(t("common.manual_input")),
                     style: ButtonStyle::Secondary,
                     rc: rect_dpi(664, cy, 76, 28, d),
                     enabled: true,
                     bold: false,
                 });
 
-                let cy = add_row("브라우저 인증", false, &mut cur_y);
+                let cy = add_row(t("edit.row.browser_auth"), false, &mut cur_y);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnOAuthLogin,
                     icon: ICON_CLOUD,
                     label: String::from(if self.oauth_cancel.is_some() {
-                        "로그인 대기 중 (취소)"
+                        t("edit.btn.oauth_cancel")
                     } else {
-                        "Google 로그인 (자동 갱신)"
+                        t("edit.btn.oauth_google")
                     }),
                     style: ButtonStyle::Accent,
                     rc: rect_dpi(200, cy, 248, 28, d),
@@ -1708,18 +1704,18 @@ impl SettingsState {
                 });
                 set_edit(self.ed_hostkey_val, 458, cy, 282, 28, true);
 
-                let cy = add_row("드라이브 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.drive_start_path"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
             }
             ProfileBackendKind::OneDrive => {
                 let cy = add_row("OAuth Client ID", false, &mut cur_y);
                 set_edit(self.ed_host, 200, cy, 540, 28, false);
 
-                let cy = add_row("클라이언트 설정", false, &mut cur_y);
+                let cy = add_row(t("edit.row.onedrive_client"), false, &mut cur_y);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnOAuthConsole,
                     icon: "",
-                    label: String::from("Azure 앱 등록 열기"),
+                    label: String::from(t("edit.btn.azure_portal")),
                     style: ButtonStyle::Secondary,
                     rc: rect_dpi(200, cy, 148, 28, d),
                     enabled: true,
@@ -1729,21 +1725,21 @@ impl SettingsState {
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnBrowseKey,
                     icon: "",
-                    label: String::from("선택입력"),
+                    label: String::from(t("common.optional_input")),
                     style: ButtonStyle::Secondary,
                     rc: rect_dpi(664, cy, 76, 28, d),
                     enabled: true,
                     bold: false,
                 });
 
-                let cy = add_row("브라우저 인증", false, &mut cur_y);
+                let cy = add_row(t("edit.row.browser_auth"), false, &mut cur_y);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnOAuthLogin,
                     icon: ICON_CLOUD,
                     label: String::from(if self.oauth_cancel.is_some() {
-                        "로그인 대기 중 (취소)"
+                        t("edit.btn.oauth_cancel")
                     } else {
-                        "OneDrive 로그인 (자동 갱신)"
+                        t("edit.btn.oauth_onedrive")
                     }),
                     style: ButtonStyle::Accent,
                     rc: rect_dpi(200, cy, 248, 28, d),
@@ -1752,16 +1748,16 @@ impl SettingsState {
                 });
                 set_edit(self.ed_hostkey_val, 458, cy, 282, 28, true);
 
-                let cy = add_row("드라이브 시작 경로", false, &mut cur_y);
+                let cy = add_row(t("edit.row.drive_start_path"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
             }
             ProfileBackendKind::LocalFolder => {
-                let cy = add_row("로컬 원본 폴더", false, &mut cur_y);
+                let cy = add_row(t("edit.row.local_folder"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
                 buttons.push(ActionBtnSpec {
                     spot: HotSpot::BtnBrowseRoot,
                     icon: "",
-                    label: String::from("폴더 찾기..."),
+                    label: String::from(t("common.browse_folder")),
                     style: ButtonStyle::Secondary,
                     rc: rect_dpi(644, cy, 96, 28, d),
                     enabled: true,
@@ -1772,14 +1768,14 @@ impl SettingsState {
 
         let rc_conn_card = rect_dpi(22, card1_top, 736, cur_y - card1_top, d);
 
-        // Card 2: Mount Options (`자동 연결` | `읽기 전용 보호`)
+        // Card 2: Mount Options (Auto-mount | Read-only protection)
         cur_y += 8;
         let rc_opts_card = rect_dpi(22, cur_y, 736, 42, d);
         let rc_toggle_automount = rect_dpi(330, cur_y + 11, 40, 20, d);
         let rc_toggle_readonly = rect_dpi(700, cur_y + 11, 40, 20, d);
         cur_y += 50;
 
-        // Card 3: Collapsible `고급 옵션` Expander
+        // Card 3: Collapsible Advanced Expander
         let adv_top = cur_y;
         let rc_adv_header = rect_dpi(22, adv_top, 736, 38, d);
         let mut adv_opt_switch = None;
@@ -1790,22 +1786,23 @@ impl SettingsState {
             // Optional Backend Security Row
             match kind {
                 ProfileBackendKind::Sftp => {
-                    let cy = add_row("호스트 키 검증", false, &mut cur_y);
+                    let hk_list = hostkey_items();
+                    let cy = add_row(t("edit.adv.row.host_key"), false, &mut cur_y);
                     dropdowns.push(DropdownSpec {
                         spot: HotSpot::DropHostKey,
-                        value_text: String::from(HOSTKEY_ITEMS[self.sel_hostkey_idx.min(2)]),
+                        value_text: String::from(hk_list[self.sel_hostkey_idx.min(2)]),
                         box_rc: rect_dpi(200, cy, 226, 28, d),
                     });
                     if is_pin {
                         set_edit(self.ed_hostkey_val, 434, cy, 306, 28, false);
                     } else {
-                        set_edit(self.ed_hostkey_val, 434, cy, 232, 28, false);
+                        set_edit(self.ed_hostkey_val, 434, cy, 222, 28, false);
                         buttons.push(ActionBtnSpec {
                             spot: HotSpot::BtnBrowseKh,
                             icon: "",
-                            label: String::from("선택"),
+                            label: String::from(t("common.browse")),
                             style: ButtonStyle::Secondary,
-                            rc: rect_dpi(672, cy, 68, 28, d),
+                            rc: rect_dpi(662, cy, 78, 28, d),
                             enabled: true,
                             bold: false,
                         });
@@ -1818,11 +1815,12 @@ impl SettingsState {
                     let needs_tls_row =
                         !(kind == ProfileBackendKind::Ftp && self.sel_auth_idx == 2);
                     if needs_tls_row {
-                        let cy = add_row("TLS 인증서 검증", false, &mut cur_y);
+                        let tls_list = tls_trust_items();
+                        let cy = add_row(t("edit.adv.row.tls_check"), false, &mut cur_y);
                         let dd_w = if is_pin { 256 } else { 540 };
                         dropdowns.push(DropdownSpec {
                             spot: HotSpot::DropHostKey,
-                            value_text: String::from(TLS_TRUST_ITEMS[self.sel_hostkey_idx.min(2)]),
+                            value_text: String::from(tls_list[self.sel_hostkey_idx.min(2)]),
                             box_rc: rect_dpi(200, cy, dd_w, 28, d),
                         });
                         if is_pin {
@@ -1831,22 +1829,22 @@ impl SettingsState {
                     }
                 }
                 ProfileBackendKind::Smb => {
-                    let cy = add_row("도메인 / 작업 그룹", false, &mut cur_y);
+                    let cy = add_row(t("edit.adv.row.smb_domain"), false, &mut cur_y);
                     set_edit(self.ed_hostkey_val, 200, cy, 540, 28, false);
                 }
                 ProfileBackendKind::Nfs => {
-                    let cy = add_row("MOUNTv3 포트", false, &mut cur_y);
+                    let cy = add_row(t("edit.adv.row.nfs_mount_port"), false, &mut cur_y);
                     set_edit(self.ed_hostkey_val, 200, cy, 540, 28, false);
                 }
                 ProfileBackendKind::GoogleDrive | ProfileBackendKind::OneDrive => {
-                    let cy = add_row("수동 토큰 (선택)", false, &mut cur_y);
-                    set_edit(self.ed_secret, 200, cy, 436, 28, false);
+                    let cy = add_row(t("edit.adv.row.manual_token"), false, &mut cur_y);
+                    set_edit(self.ed_secret, 200, cy, 428, 28, false);
                     buttons.push(ActionBtnSpec {
                         spot: HotSpot::BtnBrowseKh,
                         icon: "",
-                        label: String::from("Refresh 입력"),
+                        label: String::from(t("edit.adv.btn.refresh_token")),
                         style: ButtonStyle::Secondary,
-                        rc: rect_dpi(644, cy, 96, 28, d),
+                        rc: rect_dpi(636, cy, 104, 28, d),
                         enabled: true,
                         bold: false,
                     });
@@ -1855,14 +1853,14 @@ impl SettingsState {
             }
 
             // Volume Label & Backend Optimization Toggle Row
-            let cy = add_row("볼륨 이름 · 최적화", false, &mut cur_y);
+            let cy = add_row(t("edit.adv.row.vol_and_opt"), false, &mut cur_y);
             set_edit(self.ed_label, 200, cy, 152, 28, false);
             let opt_title = match kind {
-                ProfileBackendKind::Sftp => Some("저사양 서버 최적화 모드"),
-                ProfileBackendKind::Ftp => Some("구형 서버 CP949 한글 인코딩 강제"),
-                ProfileBackendKind::WebDav => Some("WebDAV Depth:1 안전 조회"),
-                ProfileBackendKind::S3 => Some("S3 Virtual-Host 주소 스타일"),
-                ProfileBackendKind::LocalFolder => Some("로컬 스테이징 업로드 큐"),
+                ProfileBackendKind::Sftp => Some(t("opt.sftp_low_spec")),
+                ProfileBackendKind::Ftp => Some(t("opt.ftp_cp949")),
+                ProfileBackendKind::WebDav => Some(t("opt.webdav_depth1")),
+                ProfileBackendKind::S3 => Some(t("opt.s3_vhost")),
+                ProfileBackendKind::LocalFolder => Some(t("opt.local_staged")),
                 ProfileBackendKind::Smb
                 | ProfileBackendKind::Nfs
                 | ProfileBackendKind::HttpDir
@@ -1878,12 +1876,12 @@ impl SettingsState {
             }
 
             // Memory Cache Limits Row
-            let cy = add_row("메모리 캐시 한도", false, &mut cur_y);
-            adv_inline_tags.push(("청크(MiB)", rect_dpi(200, cy, 64, 28, d)));
-            set_edit(self.ed_chunk_mib, 266, cy, 74, 28, false);
-            adv_inline_tags.push(("최대 캐시(MiB)", rect_dpi(358, cy, 92, 28, d)));
-            set_edit(self.ed_cache_mib, 452, cy, 88, 28, false);
-            adv_inline_tags.push(("동시 읽기 수", rect_dpi(558, cy, 80, 28, d)));
+            let cy = add_row(t("edit.adv.row.cache_limits"), false, &mut cur_y);
+            adv_inline_tags.push((t("edit.adv.chunk_mib"), rect_dpi(200, cy, 72, 28, d)));
+            set_edit(self.ed_chunk_mib, 274, cy, 68, 28, false);
+            adv_inline_tags.push((t("edit.adv.max_cache_mib"), rect_dpi(354, cy, 96, 28, d)));
+            set_edit(self.ed_cache_mib, 452, cy, 86, 28, false);
+            adv_inline_tags.push((t("edit.adv.concurrency"), rect_dpi(554, cy, 84, 28, d)));
             set_edit(self.ed_concurrency, 640, cy, 100, 28, false);
         }
 
@@ -1895,19 +1893,19 @@ impl SettingsState {
                 spot: HotSpot::EditSaveAndConnect,
                 icon: ICON_PLAY,
                 label: String::from(if is_busy_mount {
-                    "연결 중..."
+                    t("edit.connecting")
                 } else {
-                    "저장 후 연결"
+                    t("edit.save_connect")
                 }),
                 style: ButtonStyle::Accent,
-                rc: rect_dpi(452, 567, 124, 32, d),
+                rc: rect_dpi(424, 567, 152, 32, d),
                 enabled: !is_busy_mount,
                 bold: true,
             });
             footer_buttons.push(ActionBtnSpec {
                 spot: HotSpot::EditSaveOnly,
                 icon: "",
-                label: String::from("저장"),
+                label: String::from(t("common.save")),
                 style: ButtonStyle::Secondary,
                 rc: rect_dpi(584, 567, 84, 32, d),
                 enabled: true,
@@ -1916,7 +1914,7 @@ impl SettingsState {
             footer_buttons.push(ActionBtnSpec {
                 spot: HotSpot::EditCancel,
                 icon: "",
-                label: String::from("취소"),
+                label: String::from(t("common.cancel")),
                 style: ButtonStyle::Secondary,
                 rc: rect_dpi(676, 567, 82, 32, d),
                 enabled: true,
@@ -1926,16 +1924,16 @@ impl SettingsState {
             footer_buttons.push(ActionBtnSpec {
                 spot: HotSpot::EditSaveOnly,
                 icon: "",
-                label: String::from("변경사항 저장"),
+                label: String::from(t("common.save_changes")),
                 style: ButtonStyle::Accent,
-                rc: rect_dpi(548, 567, 120, 32, d),
+                rc: rect_dpi(538, 567, 130, 32, d),
                 enabled: true,
                 bold: true,
             });
             footer_buttons.push(ActionBtnSpec {
                 spot: HotSpot::EditCancel,
                 icon: "",
-                label: String::from("목록으로"),
+                label: String::from(t("common.back")),
                 style: ButtonStyle::Secondary,
                 rc: rect_dpi(676, 567, 82, 32, d),
                 enabled: true,
@@ -2110,6 +2108,9 @@ impl SettingsState {
                     if pt_in_rect(wf_rc, x, y) {
                         return Some(HotSpot::WinFspInstallBtn);
                     }
+                }
+                if pt_in_rect(plan.rc_lang_dropdown, x, y) {
+                    return Some(HotSpot::DashLanguageDropdown);
                 }
                 None
             }
@@ -2314,9 +2315,10 @@ impl SettingsState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         if active_cnt > 0 {
+            let count_s = active_cnt.to_string();
             cv.draw_pill_badge(
-                rect_dpi(134, 11, 88, 20, d),
-                &format!("● {active_cnt}개 연결됨"),
+                rect_dpi(134, 11, 114, 20, d),
+                &tf("dash.connected_pill", &[("count", count_s.as_str())]),
                 p.success_soft_bg,
                 p.success_text,
                 self.fonts.caption_bold,
@@ -2326,7 +2328,7 @@ impl SettingsState {
         cv.draw_icon_text_button(
             plan.rc_btn_add,
             ICON_ADD,
-            "드라이브 추가",
+            t("dash.add_drive"),
             ButtonStyle::Accent,
             self.hovered == Some(HotSpot::DashAddDrive),
             self.pressed == Some(HotSpot::DashAddDrive),
@@ -2339,7 +2341,7 @@ impl SettingsState {
         cv.draw_icon_text_button(
             plan.rc_btn_about,
             ICON_INFO,
-            "정보",
+            t("dash.about"),
             ButtonStyle::Ghost,
             self.hovered == Some(HotSpot::DashOpenAbout),
             self.pressed == Some(HotSpot::DashOpenAbout),
@@ -2380,14 +2382,14 @@ impl SettingsState {
             }
             cv.draw_text(
                 rect_dpi(120, 206, 540, 28, d),
-                "등록된 원격 드라이브가 없습니다",
+                t("dash.empty_title"),
                 self.fonts.hero,
                 p.text_primary,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             cv.draw_text(
-                rect_dpi(100, 240, 580, 36, d),
-                "SFTP 서버, 시놀로지·Nextcloud NAS, AWS S3/R2, OneDrive를 광고 없이 로컬 디스크처럼 연결하세요.",
+                rect_dpi(70, 240, 640, 36, d),
+                t("dash.empty_subtitle"),
                 self.fonts.body,
                 p.text_secondary,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -2396,7 +2398,7 @@ impl SettingsState {
                 cv.draw_icon_text_button(
                     add_rc,
                     ICON_ADD,
-                    "첫 드라이브 추가하기",
+                    t("dash.empty_add"),
                     ButtonStyle::Accent,
                     self.hovered == Some(HotSpot::DashEmptyAddDrive),
                     self.pressed == Some(HotSpot::DashEmptyAddDrive),
@@ -2469,11 +2471,11 @@ impl SettingsState {
                     );
                 }
 
-                // Drive Letter Framed Badge (`Z:` or `자동`) + Profile Name
+                // Drive Letter Framed Badge (`Z:` or Auto) + Profile Name
                 let drv_text = match st.mounted_drive() {
                     Some(drv) => drv.to_string(),
                     None if prof.drive_letter == "*" || prof.drive_letter.is_empty() => {
-                        String::from("자동")
+                        String::from(t("common.auto"))
                     }
                     None => prof.drive_letter.clone(),
                 };
@@ -2508,7 +2510,7 @@ impl SettingsState {
                 }
 
                 let title_str = if prof.read_only {
-                    format!("{}  [읽기 전용]", prof.name)
+                    format!("{}  [{}]", prof.name, t("common.read_only_tag"))
                 } else {
                     prof.name.clone()
                 };
@@ -2516,7 +2518,7 @@ impl SettingsState {
                     rect(
                         row.card_rc.left + scale_dpi(120, d),
                         row.card_rc.top + scale_dpi(11, d),
-                        scale_dpi(366, d),
+                        scale_dpi(348, d),
                         scale_dpi(24, d),
                     ),
                     &title_str,
@@ -2528,23 +2530,35 @@ impl SettingsState {
                 // Second line: Endpoint + Live Status
                 let ep_summary = format_profile_endpoint_summary(prof);
                 let (sub_line, sub_col) = match st {
-                    MountState::Mounted { .. } => {
-                        (format!("● 연결됨   ·   {ep_summary}"), p.text_secondary)
-                    }
-                    MountState::Connecting => {
-                        (format!("● 연결 중...   ·   {ep_summary}"), p.warning_text)
-                    }
-                    MountState::Unmounting => {
-                        (format!("● 해제 중...   ·   {ep_summary}"), p.warning_text)
-                    }
-                    MountState::Error(e) => (format!("● 오류: {e}"), p.danger_text),
+                    MountState::Mounted { .. } => (
+                        tf("dash.status_connected", &[("endpoint", ep_summary.as_str())]),
+                        p.text_secondary,
+                    ),
+                    MountState::Connecting => (
+                        tf(
+                            "dash.status_connecting",
+                            &[("endpoint", ep_summary.as_str())],
+                        ),
+                        p.warning_text,
+                    ),
+                    MountState::Unmounting => (
+                        tf(
+                            "dash.status_unmounting",
+                            &[("endpoint", ep_summary.as_str())],
+                        ),
+                        p.warning_text,
+                    ),
+                    MountState::Error(e) => (
+                        tf("dash.status_error", &[("error", e.as_str())]),
+                        p.danger_text,
+                    ),
                     MountState::Stopped => (ep_summary, p.text_muted),
                 };
                 cv.draw_text(
                     rect(
                         row.card_rc.left + scale_dpi(70, d),
                         row.card_rc.top + scale_dpi(39, d),
-                        scale_dpi(418, d),
+                        scale_dpi(400, d),
                         scale_dpi(20, d),
                     ),
                     &sub_line,
@@ -2553,12 +2567,12 @@ impl SettingsState {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // Right 4 Action Buttons: [연결/끊기] [📁] [⚙] [🗑]
+                // Right 4 Action Buttons: [Connect/Disconnect] [Open] [Edit] [Delete]
                 if is_mounted {
                     cv.draw_icon_text_button(
                         row.btn_mount,
                         ICON_STOP,
-                        "끊기",
+                        t("dash.btn_disconnect"),
                         ButtonStyle::DangerOutline,
                         self.hovered == Some(HotSpot::DashRowMount(row.idx)),
                         self.pressed == Some(HotSpot::DashRowMount(row.idx)),
@@ -2571,7 +2585,7 @@ impl SettingsState {
                 } else if is_busy {
                     cv.draw_button(
                         row.btn_mount,
-                        "처리 중",
+                        t("dash.btn_busy"),
                         ButtonStyle::Secondary,
                         false,
                         false,
@@ -2584,7 +2598,7 @@ impl SettingsState {
                     cv.draw_icon_text_button(
                         row.btn_mount,
                         ICON_PLAY,
-                        "연결",
+                        t("dash.btn_connect"),
                         ButtonStyle::Accent,
                         self.hovered == Some(HotSpot::DashRowMount(row.idx)),
                         self.pressed == Some(HotSpot::DashRowMount(row.idx)),
@@ -2599,7 +2613,7 @@ impl SettingsState {
                 cv.draw_icon_only_button(
                     row.btn_explore,
                     ICON_FOLDER_OPEN,
-                    "열기",
+                    t("dash.btn_open"),
                     ButtonStyle::Secondary,
                     self.hovered == Some(HotSpot::DashRowExplore(row.idx)),
                     self.pressed == Some(HotSpot::DashRowExplore(row.idx)),
@@ -2611,7 +2625,7 @@ impl SettingsState {
                 cv.draw_icon_only_button(
                     row.btn_edit,
                     ICON_SETTINGS,
-                    "설정",
+                    t("dash.btn_edit"),
                     ButtonStyle::Secondary,
                     self.hovered == Some(HotSpot::DashRowEdit(row.idx)),
                     self.pressed == Some(HotSpot::DashRowEdit(row.idx)),
@@ -2623,7 +2637,7 @@ impl SettingsState {
                 cv.draw_icon_only_button(
                     row.btn_delete,
                     ICON_DELETE,
-                    "삭제",
+                    t("dash.btn_delete"),
                     ButtonStyle::DangerOutline,
                     self.hovered == Some(HotSpot::DashRowDelete(row.idx)),
                     self.pressed == Some(HotSpot::DashRowDelete(row.idx)),
@@ -2639,11 +2653,11 @@ impl SettingsState {
             RestoreDC(cv.hdc, saved);
         }
 
-        // 3. Bottom System Preferences Bar
+        // 3. Bottom System Preferences Bar (Startup | Tray Notifications | WinFsp / Language)
         cv.draw_card(plan.rc_bottom_bar, r_card, p.bg_card, p.border_card);
         cv.draw_text(
             rect_dpi(38, 548, 170, 46, d),
-            "Windows 시작 시 자동 실행",
+            t("dash.opt_startup"),
             self.fonts.body,
             p.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2657,14 +2671,14 @@ impl SettingsState {
             d,
         );
         cv.draw_vline(
-            scale_dpi(272, d),
+            scale_dpi(266, d),
             scale_dpi(558, d),
             scale_dpi(584, d),
             p.border_divider,
         );
         cv.draw_text(
-            rect_dpi(290, 548, 150, 46, d),
-            "트레이 알림 풍선 표시",
+            rect_dpi(282, 548, 152, 46, d),
+            t("dash.opt_notifications"),
             self.fonts.body,
             p.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2677,11 +2691,17 @@ impl SettingsState {
             p,
             d,
         );
+        cv.draw_vline(
+            scale_dpi(492, d),
+            scale_dpi(558, d),
+            scale_dpi(584, d),
+            p.border_divider,
+        );
 
         if let Some(wf_rc) = plan.rc_winfsp_btn {
             cv.draw_button(
                 wf_rc,
-                "WinFsp 설치 안내",
+                t("dash.winfsp_setup"),
                 ButtonStyle::Accent,
                 self.hovered == Some(HotSpot::WinFspInstallBtn),
                 self.pressed == Some(HotSpot::WinFspInstallBtn),
@@ -2692,13 +2712,22 @@ impl SettingsState {
             );
         } else {
             cv.draw_text(
-                rect_dpi(520, 548, 222, 46, d),
-                "더블클릭 또는 ⚙ 버튼으로 드라이브 편집",
-                self.fonts.caption,
-                p.text_muted,
+                rect_dpi(504, 548, 114, 46, d),
+                t("lang.label"),
+                self.fonts.body,
+                p.text_secondary,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
         }
+        cv.draw_dropdown_box(
+            plan.rc_lang_dropdown,
+            &current_selector_label(),
+            self.hovered == Some(HotSpot::DashLanguageDropdown),
+            true,
+            self.fonts.body,
+            p,
+            d,
+        );
     }
 
     fn paint_edit_profile(&self, cv: &FluentCanvas, is_new: bool) {
@@ -2716,7 +2745,7 @@ impl SettingsState {
         cv.draw_icon_text_button(
             plan.rc_back,
             ICON_BACK,
-            "목록으로",
+            t("common.back"),
             ButtonStyle::Secondary,
             self.hovered == Some(HotSpot::EditBack),
             self.pressed == Some(HotSpot::EditBack),
@@ -2727,9 +2756,9 @@ impl SettingsState {
             d,
         );
         let header_title = if is_new {
-            "새 원격 드라이브 추가"
+            t("edit.title_new")
         } else {
-            "드라이브 연결 설정"
+            t("edit.title_existing")
         };
         let title_fg = if self.window_active {
             p.text_primary
@@ -2737,7 +2766,7 @@ impl SettingsState {
             p.text_muted
         };
         cv.draw_text(
-            rect_dpi(146, 0, 152, TITLEBAR_H, d),
+            rect_dpi(146, 0, 156, TITLEBAR_H, d),
             header_title,
             self.fonts.section,
             title_fg,
@@ -2745,7 +2774,7 @@ impl SettingsState {
         );
         let (ptag, _, pbg, pfg) = backend_visual_spec(cur_kind, p.is_dark);
         cv.draw_pill_badge(
-            rect_dpi(302, 10, 88, 22, d),
+            rect_dpi(306, 10, 92, 22, d),
             ptag,
             pbg,
             pfg,
@@ -2756,9 +2785,9 @@ impl SettingsState {
             plan.rc_test_conn,
             ICON_SYNC,
             if self.test_conn_busy {
-                "테스트 중..."
+                t("edit.test_busy")
             } else {
-                "연결 테스트"
+                t("edit.test_conn")
             },
             ButtonStyle::Secondary,
             self.hovered == Some(HotSpot::EditTestConn),
@@ -2773,7 +2802,7 @@ impl SettingsState {
             cv.draw_icon_text_button(
                 dup_rc,
                 ICON_COPY,
-                "복제",
+                t("common.duplicate"),
                 ButtonStyle::Secondary,
                 self.hovered == Some(HotSpot::EditDuplicate),
                 self.pressed == Some(HotSpot::EditDuplicate),
@@ -2899,7 +2928,7 @@ impl SettingsState {
         let oh = plan.rc_opts_card.bottom - oy;
         cv.draw_text(
             rect(scale_dpi(40, d), oy, scale_dpi(280, d), oh),
-            "프로그램 시작 시 자동 연결",
+            t("edit.opt.auto_mount"),
             self.fonts.body,
             p.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2920,7 +2949,7 @@ impl SettingsState {
         );
         cv.draw_text(
             rect(scale_dpi(410, d), oy, scale_dpi(280, d), oh),
-            "읽기 전용 보호 (수정 · 삭제 차단)",
+            t("edit.opt.read_only"),
             self.fonts.body,
             p.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2942,7 +2971,7 @@ impl SettingsState {
                 scale_dpi(140, d),
                 plan.rc_adv_header.bottom - plan.rc_adv_header.top,
             ),
-            "고급 옵션",
+            t("edit.adv.title"),
             self.fonts.body_bold,
             p.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2951,10 +2980,10 @@ impl SettingsState {
             rect(
                 scale_dpi(200, d),
                 plan.rc_adv_header.top,
-                scale_dpi(460, d),
+                scale_dpi(456, d),
                 plan.rc_adv_header.bottom - plan.rc_adv_header.top,
             ),
-            "볼륨 이름 · 호스트 키 보안 · 서버 최적화 · 캐시 크기",
+            t("edit.adv.subtitle"),
             self.fonts.caption,
             p.text_secondary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2966,7 +2995,11 @@ impl SettingsState {
                 scale_dpi(48, d),
                 plan.rc_adv_header.bottom - plan.rc_adv_header.top,
             ),
-            if self.advanced_open { "접기" } else { "펼치기" },
+            if self.advanced_open {
+                t("edit.adv.collapse")
+            } else {
+                t("edit.adv.expand")
+            },
             self.fonts.caption_bold,
             p.accent_indicator,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
@@ -2984,9 +3017,9 @@ impl SettingsState {
             if let Some((opt_title, toggle_rc, help_rc)) = plan.adv_opt_switch {
                 cv.draw_text(
                     rect(
-                        scale_dpi(376, d),
+                        scale_dpi(368, d),
                         toggle_rc.top - scale_dpi(4, d),
-                        scale_dpi(282, d),
+                        scale_dpi(290, d),
                         scale_dpi(28, d),
                     ),
                     opt_title,
@@ -3162,12 +3195,12 @@ impl SettingsState {
             }
             HotSpot::DashRowDelete(idx) => {
                 if let Some((prof, _)) = self.rows.get(idx).cloned() {
-                    let prompt = format!("'{}' 드라이브 프로필을 삭제할까요?", prof.name);
-                    if ask_yes_no(hwnd, &prompt, "드라이브 삭제") {
+                    let prompt = tf("modal.delete_body", &[("name", prof.name.as_str())]);
+                    if ask_yes_no(hwnd, &prompt, t("modal.delete_title")) {
                         match self.manager.delete_profile(&prof.id) {
                             Ok(()) => {
                                 self.rows = self.manager.snapshot();
-                                self.set_banner(BannerKind::Info, "드라이브 프로필을 삭제했습니다.", 6);
+                                self.set_banner(BannerKind::Info, t("banner.profile_deleted"), 6);
                             }
                             Err(e) => self.set_banner(BannerKind::Error, e, 10),
                         }
@@ -3191,6 +3224,27 @@ impl SettingsState {
             HotSpot::WinFspInstallBtn => {
                 prompt_winfsp_install_guide(hwnd);
             }
+            HotSpot::DashLanguageDropdown => {
+                let plan = self.compute_dashboard_layout();
+                let options = language_menu_options();
+                let cur_pref = current_preference();
+                let cur_idx = options
+                    .iter()
+                    .position(|(code, _)| *code == cur_pref)
+                    .unwrap_or(0);
+                let labels: Vec<&str> = options.iter().map(|(_, lbl)| lbl.as_str()).collect();
+                if let Some(chosen_idx) =
+                    self.open_dropdown_menu(hwnd, plan.rc_lang_dropdown, &labels, cur_idx)
+                {
+                    let (chosen_code, _) = options[chosen_idx];
+                    if let Err(e) = self.manager.set_language_preference(chosen_code) {
+                        self.set_banner(BannerKind::Error, e, 10);
+                    } else {
+                        self.banner = None;
+                        self.sync_edit_controls();
+                    }
+                }
+            }
 
             // ─── EditProfile Actions ─────────────────────────────────────
             HotSpot::EditBack | HotSpot::EditCancel => {
@@ -3205,11 +3259,7 @@ impl SettingsState {
                     Ok(cloned) => {
                         self.rows = self.manager.snapshot();
                         self.enter_edit_profile(cloned, false);
-                        self.set_banner(
-                            BannerKind::Success,
-                            "프로필을 복제했습니다. 드라이브 문자나 이름을 수정한 뒤 저장하세요.",
-                            8,
-                        );
+                        self.set_banner(BannerKind::Success, t("banner.profile_duplicated"), 8);
                     }
                     Err(e) => self.set_banner(BannerKind::Error, e, 10),
                 }
@@ -3217,11 +3267,7 @@ impl SettingsState {
             HotSpot::EditSaveOnly => match self.collect_and_save(hwnd) {
                 Ok(_) => {
                     self.enter_dashboard();
-                    self.set_banner(
-                        BannerKind::Success,
-                        "드라이브 설정을 저장했습니다.",
-                        6,
-                    );
+                    self.set_banner(BannerKind::Success, t("banner.profile_saved"), 6);
                 }
                 Err(e) => self.set_banner(BannerKind::Error, e, 12),
             },
@@ -3263,8 +3309,9 @@ impl SettingsState {
                 let Some(dd) = plan.dropdowns.iter().find(|d| d.spot == HotSpot::DropBackend) else {
                     return;
                 };
+                let backends = backend_items();
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, BACKEND_ITEMS, self.sel_backend_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &backends, self.sel_backend_idx)
                 {
                     if new_idx != self.sel_backend_idx {
                         let prev_kind = self.current_backend();
@@ -3280,11 +3327,7 @@ impl SettingsState {
                         if prev_kind != ProfileBackendKind::GoogleDrive
                             && new_kind == ProfileBackendKind::GoogleDrive
                         {
-                            self.set_banner(
-                                BannerKind::Info,
-                                "Google 유료 심사(CASA) 정책상 개인 Google Cloud 데스크톱 앱 JSON을 불러와 로그인합니다.",
-                                14,
-                            );
+                            self.set_banner(BannerKind::Info, t("banner.gdrive_note"), 14);
                         }
                     }
                 }
@@ -3302,9 +3345,9 @@ impl SettingsState {
                     .iter()
                     .map(|d| {
                         if d == "*" {
-                            String::from("* (자동 할당)")
+                            String::from(t("common.auto_assign"))
                         } else {
-                            format!("{d} (네트워크 드라이브)")
+                            tf("common.network_drive_full", &[("drive", d.as_str())])
                         }
                     })
                     .collect();
@@ -3324,12 +3367,12 @@ impl SettingsState {
                     return;
                 };
                 let items = if self.current_backend() == ProfileBackendKind::Ftp {
-                    FTP_SECURITY_ITEMS
+                    ftp_security_items()
                 } else {
-                    AUTH_ITEMS
+                    auth_items()
                 };
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, items, self.sel_auth_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_auth_idx)
                 {
                     self.sel_auth_idx = new_idx;
                     if self.current_backend() == ProfileBackendKind::Ftp {
@@ -3343,9 +3386,9 @@ impl SettingsState {
                         set_control_text(
                             self.ed_keypath,
                             if self.editing_profile.has_saved_inline_key() {
-                                "[개인키 저장됨]"
+                                t("hint.inline_key_saved")
                             } else {
-                                "[우측 '키 입력...' 버튼을 눌러 붙여넣기]"
+                                t("hint.inline_key_empty")
                             },
                         );
                     } else if get_control_text(self.ed_keypath).starts_with('[') {
@@ -3365,12 +3408,12 @@ impl SettingsState {
                 };
                 let is_sftp = self.current_backend() == ProfileBackendKind::Sftp;
                 let items = if is_sftp {
-                    HOSTKEY_ITEMS
+                    hostkey_items()
                 } else {
-                    TLS_TRUST_ITEMS
+                    tls_trust_items()
                 };
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, items, self.sel_hostkey_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_hostkey_idx)
                 {
                     self.sel_hostkey_idx = new_idx;
                     if is_sftp {
@@ -3396,28 +3439,19 @@ impl SettingsState {
                         if let Some(pem) = prompt_secret_modal(
                             hwnd,
                             self.app_icon,
-                            "SSH 개인키 직접 붙여넣기",
-                            "-----BEGIN OPENSSH PRIVATE KEY----- 부터 -----END ...----- 까지 전문을 붙여넣으세요.",
+                            t("modal.inline_key_title"),
+                            t("modal.inline_key_hint"),
                             true,
                         ) {
                             match self.editing_profile.set_inline_key_plaintext(&pem) {
                                 Ok(()) => {
-                                    set_control_text(
-                                        self.ed_keypath,
-                                        "[개인키 저장됨]",
-                                    );
-                                    self.set_banner(
-                                        BannerKind::Success,
-                                        "SSH 개인키를 적용했습니다.",
-                                        8,
-                                    );
+                                    set_control_text(self.ed_keypath, t("hint.inline_key_saved"));
+                                    self.set_banner(BannerKind::Success, t("banner.key_applied"), 8);
                                 }
                                 Err(e) => self.set_banner(BannerKind::Error, e, 10),
                             }
                         }
-                    } else if let Some(p) =
-                        pick_open_file(hwnd, "SSH 개인키 파일 선택 (.pem / id_ed25519 등)")
-                    {
+                    } else if let Some(p) = pick_open_file(hwnd, t("modal.pick_key_file")) {
                         set_control_text(self.ed_keypath, &p.to_string_lossy());
                     }
                 }
@@ -3425,17 +3459,17 @@ impl SettingsState {
                     if let Some(secret) = prompt_secret_modal(
                         hwnd,
                         self.app_icon,
-                        "OAuth2 Client Secret 입력",
-                        "OAuth2 앱의 Client Secret 값을 붙여넣으세요. (비워두고 적용하면 삭제)",
+                        t("modal.client_secret_title"),
+                        t("modal.client_secret_hint"),
                         false,
                     ) {
                         match self.editing_profile.set_oauth_client_secret_plaintext(&secret) {
                             Ok(()) => set_control_text(
                                 self.ed_keypath,
                                 if self.editing_profile.has_saved_oauth_client_secret() {
-                                    "Client Secret 저장됨"
+                                    t("hint.client_secret_saved")
                                 } else {
-                                    "비워짐"
+                                    t("hint.cleared")
                                 },
                             ),
                             Err(e) => self.set_banner(BannerKind::Error, e, 10),
@@ -3446,16 +3480,12 @@ impl SettingsState {
             },
             HotSpot::BtnBrowseKh => match self.current_backend() {
                 ProfileBackendKind::Sftp => {
-                    if let Some(p) = pick_open_file(hwnd, "OpenSSH known_hosts 파일 선택") {
+                    if let Some(p) = pick_open_file(hwnd, t("modal.pick_known_hosts")) {
                         if file_looks_like_private_key(&p) {
                             self.sel_auth_idx = 1;
                             set_control_text(self.ed_keypath, &p.to_string_lossy());
                             self.sync_edit_controls();
-                            self.set_banner(
-                                BannerKind::Info,
-                                "선택하신 파일은 SSH 개인키 파일이라 자동으로 'SSH 개인키' 칸으로 옮겼습니다.",
-                                10,
-                            );
+                            self.set_banner(BannerKind::Info, t("banner.key_moved_from_kh"), 10);
                         } else {
                             set_control_text(self.ed_hostkey_val, &p.to_string_lossy());
                         }
@@ -3465,17 +3495,17 @@ impl SettingsState {
                     if let Some(tok) = prompt_secret_modal(
                         hwnd,
                         self.app_icon,
-                        "OAuth2 Refresh Token 수동 입력",
-                        "자동 갱신용 OAuth2 Refresh Token을 붙여넣으세요.",
+                        t("modal.refresh_token_title"),
+                        t("modal.refresh_token_hint"),
                         false,
                     ) {
                         match self.editing_profile.set_oauth_refresh_token_plaintext(&tok) {
                             Ok(()) => set_control_text(
                                 self.ed_hostkey_val,
                                 if self.editing_profile.has_saved_oauth_refresh_token() {
-                                    "로그인 완료 (수동 Refresh Token 저장됨)"
+                                    t("hint.oauth_ready_manual")
                                 } else {
-                                    "아직 로그인되지 않음"
+                                    t("hint.oauth_not_signed_in")
                                 },
                             ),
                             Err(e) => self.set_banner(BannerKind::Error, e, 10),
@@ -3486,7 +3516,7 @@ impl SettingsState {
             },
             HotSpot::BtnBrowseRoot => {
                 if self.current_backend() == ProfileBackendKind::LocalFolder {
-                    if let Some(dir) = pick_folder(hwnd, "마운트할 로컬 원본 폴더를 선택하세요") {
+                    if let Some(dir) = pick_folder(hwnd, t("modal.pick_local_folder")) {
                         set_control_text(self.ed_path_or_root, &dir.to_string_lossy());
                     }
                 }
@@ -3495,11 +3525,7 @@ impl SettingsState {
                 if self.current_backend() == ProfileBackendKind::GoogleDrive
                     && self.import_google_client_json(hwnd)
                 {
-                    self.set_banner(
-                        BannerKind::Success,
-                        "Google JSON을 불러왔습니다. 이제 'Google 로그인' 버튼을 눌러주세요!",
-                        12,
-                    );
+                    self.set_banner(BannerKind::Success, t("banner.google_json_loaded"), 12);
                 }
             }
             HotSpot::BtnOAuthConsole => match self.current_backend() {
@@ -3530,7 +3556,7 @@ impl SettingsState {
         let mut p = self.editing_profile.clone();
         p.name = get_control_text(self.ed_name).trim().to_string();
         if p.name.is_empty() {
-            p.name = String::from("연결 테스트 드라이브");
+            p.name = String::from(t("err.test_drive_placeholder"));
         }
         p.backend_kind = self.current_backend();
         p.drive_letter = self
@@ -3577,14 +3603,14 @@ impl SettingsState {
                 if let Some(pem) = prompt_secret_modal(
                     hwnd,
                     self.app_icon,
-                    "SSH 개인키 직접 붙여넣기",
-                    "-----BEGIN OPENSSH PRIVATE KEY----- 부터 -----END ...----- 까지 전문을 붙여넣으세요.",
+                    t("modal.inline_key_title"),
+                    t("modal.inline_key_hint"),
                     true,
                 ) {
                     p.set_inline_key_plaintext(&pem)?;
                     self.editing_profile.set_inline_key_plaintext(&pem)?;
                 } else {
-                    return Err(String::from("개인키 입력이 취소되었습니다."));
+                    return Err(String::from(t("err.key_input_cancelled")));
                 }
             } else if p.sftp_auth_kind == SftpAuthKind::PrivateKeyFile && p.sftp_key_path.is_empty()
             {
@@ -3620,7 +3646,7 @@ impl SettingsState {
             unsafe {
                 SetFocus(self.ed_name);
             }
-            return Err(String::from("드라이브 표시 이름을 입력해 주세요."));
+            return Err(String::from(t("err.drive_name_required")));
         }
         let p = self.collect_draft_profile(hwnd, true)?;
         let saved_id = p.id.clone();
@@ -3643,11 +3669,7 @@ impl SettingsState {
         };
 
         self.test_conn_busy = true;
-        self.set_banner(
-            BannerKind::Info,
-            "원격 서버 연결 및 인증·시작 폴더를 확인하는 중입니다...",
-            30,
-        );
+        self.set_banner(BannerKind::Info, t("banner.testing_connection"), 30);
 
         let res_slot = self.test_conn_result.clone();
         std::thread::Builder::new()
@@ -3678,27 +3700,36 @@ impl SettingsState {
 
         match outcome {
             Ok(report) => {
-                let clean = report
-                    .status_bar_summary
-                    .trim()
-                    .trim_start_matches("[연결 테스트 성공]")
-                    .trim();
-                self.set_banner(BannerKind::Success, format!("연결 성공! {clean}"), 15);
+                let clean = report.status_bar_summary.trim();
+                self.set_banner(
+                    BannerKind::Success,
+                    tf("banner.test_success", &[("detail", clean)]),
+                    15,
+                );
             }
             Err(err_msg) => {
-                self.set_banner(BannerKind::Error, format!("연결 실패: {err_msg}"), 15);
+                self.set_banner(
+                    BannerKind::Error,
+                    tf("banner.test_failed", &[("error", err_msg.as_str())]),
+                    15,
+                );
             }
         }
     }
 
     fn import_google_client_json(&mut self, hwnd: isize) -> bool {
-        let Some(path) = pick_open_file(hwnd, "Google OAuth client_secret_*.json 파일 선택") else {
+        let Some(path) = pick_open_file(hwnd, t("modal.pick_google_json")) else {
             return false;
         };
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
-                self.set_banner(BannerKind::Error, format!("JSON 파일 읽기 실패: {e}"), 10);
+                let err = e.to_string();
+                self.set_banner(
+                    BannerKind::Error,
+                    tf("banner.json_read_failed", &[("error", err.as_str())]),
+                    10,
+                );
                 return false;
             }
         };
@@ -3713,7 +3744,7 @@ impl SettingsState {
                 }
                 self.editing_profile.cloud_client_id = imported.client_id.clone();
                 set_control_text(self.ed_host, &imported.client_id);
-                set_control_text(self.ed_keypath, "Client Secret 암호화 저장됨");
+                set_control_text(self.ed_keypath, t("hint.client_secret_saved"));
                 true
             }
             Err(e) => {
@@ -3726,7 +3757,7 @@ impl SettingsState {
     fn start_or_cancel_oauth_login(&mut self, hwnd: isize, kind: ProfileBackendKind) {
         if let Some(cancel_flag) = self.oauth_cancel.take() {
             cancel_flag.store(true, Ordering::Release);
-            self.set_banner(BannerKind::Info, "브라우저 로그인을 취소했습니다.", 6);
+            self.set_banner(BannerKind::Info, t("banner.oauth_cancelled"), 6);
             return;
         }
 
@@ -3744,8 +3775,11 @@ impl SettingsState {
             && (self.editing_profile.cloud_client_id.trim().is_empty()
                 || !self.editing_profile.has_saved_oauth_client_secret())
         {
-            let prompt = "Google Drive PKCE 로그인을 위해 Google Cloud 데스크톱 앱 JSON 파일(client_secret_*.json)이 필요합니다.\n\n지금 JSON 파일을 선택해서 바로 불러올까요?";
-            if ask_yes_no_info(hwnd, prompt, "Google OAuth 클라이언트 설정") {
+            if ask_yes_no_info(
+                hwnd,
+                t("modal.gdrive_need_json_body"),
+                t("modal.gdrive_need_json_title"),
+            ) {
                 if !self.import_google_client_json(hwnd) {
                     return;
                 }
@@ -3759,7 +3793,7 @@ impl SettingsState {
             unsafe {
                 SetFocus(self.ed_host);
             }
-            self.set_banner(BannerKind::Warning, "먼저 OAuth Client ID를 입력해 주세요.", 10);
+            self.set_banner(BannerKind::Warning, t("banner.oauth_need_client_id"), 10);
             return;
         }
         let client_secret = match self.editing_profile.decrypt_oauth_client_secret() {
@@ -3774,9 +3808,9 @@ impl SettingsState {
         self.oauth_cancel = Some(cancel.clone());
         self.set_banner(
             BannerKind::Info,
-            format!(
-                "{} 브라우저 창이 열렸습니다. 계정 권한을 허용해 주세요...",
-                provider.display_name()
+            tf(
+                "banner.oauth_browser_opened",
+                &[("provider", provider.display_name())],
             ),
             120,
         );
@@ -3839,21 +3873,27 @@ impl SettingsState {
                     self.set_banner(BannerKind::Error, e, 12);
                     return;
                 }
-                set_control_text(self.ed_hostkey_val, "로그인 완료 (자동 갱신 활성)");
+                set_control_text(self.ed_hostkey_val, t("hint.oauth_ready"));
                 self.set_banner(
                     BannerKind::Success,
-                    format!(
-                        "{} 인증 토큰이 암호화 적용되었습니다. 하단 '저장 후 연결'을 눌러 마운트하세요!",
-                        provider.display_name()
+                    tf(
+                        "banner.oauth_success",
+                        &[("provider", provider.display_name())],
                     ),
                     14,
                 );
             }
             Err(err_msg) => {
-                if !err_msg.contains("취소") {
+                if !err_msg.contains("취소") && !err_msg.to_ascii_lowercase().contains("cancel") {
                     self.set_banner(
                         BannerKind::Error,
-                        format!("{} 로그인 실패: {err_msg}", provider.display_name()),
+                        tf(
+                            "banner.oauth_failed",
+                            &[
+                                ("provider", provider.display_name()),
+                                ("error", err_msg.as_str()),
+                            ],
+                        ),
                         15,
                     );
                 }
@@ -4196,41 +4236,18 @@ fn backend_opt_help_copy(
     kind: ProfileBackendKind,
 ) -> (&'static str, &'static str, &'static str) {
     match kind {
-        ProfileBackendKind::Sftp => (
-            "저사양 서버 최적화 모드 안내",
-            "라즈베리파이 1~4 · 공유기 간이 NAS · 512MB 이하 서버에서만 켜세요.",
-            "일반 NAS · 미니PC(Intel N100/셀러론 포함) · 일반 리눅스 서버는 하드웨어 암호 가속(AES-NI)을 지원하므로 이 스위치를 끄는(기본값) 것이 훨씬 빠릅니다.\n\n\
-             [켜기 권장 대상]\n\
-             • 라즈베리파이 1 ~ 4 / Zero 2W (라즈베리파이 5는 끌 것)\n\
-             • 가정용 공유기 간이 USB NAS (OpenWrt / AsusWRT 등)\n\
-             • 2017년 이전 구형 32비트 ARM NAS 또는 RAM 512MB 이하 초소형 서버\n\n\
-             [동작 변화]\n\
-             • 구형 CPU에 빠른 ChaCha20 암호를 우선 협상합니다.\n\
-             • 데이터 세션을 1개로 줄이고 버퍼를 낮춰 서버 CPU·메모리를 절약합니다.",
-        ),
-        ProfileBackendKind::Ftp => (
-            "CP949(EUC-KR) 한글 인코딩 강제 안내",
-            "구형 공유기 간이 NAS · 구형 Windows FTP 서버에서 한글 파일명이 깨질 때만 켜세요.",
-            "기본값(꺼짐)에서도 VeloMount는 UTF-8 협상을 우선 시도하고 비-UTF-8 목록은 자동으로 CP949로 복원합니다.\n\n\
-             다만 UTF-8을 지원한다고 잘못 응답하면서 실제로는 CP949(EUC-KR) 바이트만 처리하는 일부 구형 공유기·레거시 FTP 서버에서는 이 스위치를 켜면 명령어 전송까지 CP949로 고정됩니다.",
-        ),
+        ProfileBackendKind::Sftp => (t("help.sftp.title"), t("help.sftp.short"), t("help.sftp.body")),
+        ProfileBackendKind::Ftp => (t("help.ftp.title"), t("help.ftp.short"), t("help.ftp.body")),
         ProfileBackendKind::WebDav => (
-            "WebDAV Depth:1 안전 조회 안내",
-            "Nextcloud · 시놀로지 NAS 호환을 위해 켜짐 상태를 권장합니다.",
-            "WebDAV 폴더 목록을 한 단계(Depth: 1)씩만 안전하게 조회합니다.\n\n\
-             Nextcloud, ownCloud, 시놀로지/QNAP NAS 등 대부분의 WebDAV 서버는 보안·성능상 전체 트리(Depth:infinity) 조회를 거부하므로 켜진 상태를 유지하는 것을 권장합니다.",
+            t("help.webdav.title"),
+            t("help.webdav.short"),
+            t("help.webdav.body"),
         ),
-        ProfileBackendKind::S3 => (
-            "S3 Virtual-Hosted 스타일 안내",
-            "AWS S3 · R2 · B2는 켜고, 로컬 IP 기반 MinIO는 끄세요.",
-            "S3 요청 URL 형식을 선택합니다.\n\n\
-             • 켜짐(Virtual-Hosted 스타일): https://버킷이름.s3.amazonaws.com/... (AWS S3, Cloudflare R2, Backblaze B2 권장)\n\
-             • 꺼짐(Path 스타일): http://192.168.0.10:9000/버킷이름/... (로컬 IP 기반 MinIO 등 자체 호스팅 스토리지 권장)",
-        ),
+        ProfileBackendKind::S3 => (t("help.s3.title"), t("help.s3.short"), t("help.s3.body")),
         ProfileBackendKind::LocalFolder => (
-            "로컬 스테이징 업로드 큐 안내",
-            "클라우드 백엔드용 스테이징 업로드 엔진을 검증합니다.",
-            "켜면 로컬 폴더에 직접 랜덤 쓰기를 수행하는 대신, 클라우드 백엔드와 동일한 로컬 임시 스테이징 파일 + 백그라운드 업로드 워커 큐 경로로 동작합니다.",
+            t("help.local.title"),
+            t("help.local.short"),
+            t("help.local.body"),
         ),
         ProfileBackendKind::Smb
         | ProfileBackendKind::Nfs
@@ -4503,7 +4520,7 @@ unsafe extern "system" fn secret_modal_proc(
 
                             cv.draw_button(
                                 st.btn_ok_rc,
-                                "적용",
+                                t("common.apply"),
                                 ButtonStyle::Accent,
                                 st.hovered == Some(ModalHot::ApplyOk),
                                 st.pressed == Some(ModalHot::ApplyOk),
@@ -4514,7 +4531,7 @@ unsafe extern "system" fn secret_modal_proc(
                             );
                             cv.draw_button(
                                 st.btn_cancel_rc,
-                                "취소",
+                                t("common.cancel"),
                                 ButtonStyle::Secondary,
                                 st.hovered == Some(ModalHot::Cancel),
                                 st.pressed == Some(ModalHot::Cancel),
@@ -4606,9 +4623,8 @@ unsafe extern "system" fn secret_modal_proc(
                                     && (!trimmed.starts_with("-----BEGIN ")
                                         || !trimmed.contains("PRIVATE KEY"))
                                 {
-                                    st.error_hint = Some(String::from(
-                                        "-----BEGIN ... PRIVATE KEY----- 헤더가 필요합니다.",
-                                    ));
+                                    st.error_hint =
+                                        Some(String::from(t("modal.inline_key_need_header")));
                                     unsafe {
                                         InvalidateRect(hwnd, core::ptr::null(), 0);
                                     }
@@ -4667,6 +4683,7 @@ mod tests {
 
     #[test]
     fn dashboard_and_edit_view_align_cleanly_across_all_backends_banner_and_accordion_states() {
+        let prev_lang = crate::i18n::current_preference();
         init_modern_visual_styles_and_dpi();
         let manager = MountManager::new(AppConfig::default());
         let hwnd = create_settings_window_inner(manager, 0, false);
@@ -4687,65 +4704,75 @@ mod tests {
         assert_eq!(crc.bottom, scale_dpi(CLIENT_H, d));
         assert_eq!(st.hit_test_nc_zone(scale_dpi(20, d), scale_dpi(20, d)), HTSYSMENU);
         assert_eq!(st.hit_test_nc_zone(scale_dpi(320, d), scale_dpi(20, d)), HTCAPTION);
-        assert_eq!(st.hit_test_nc_zone(scale_dpi(520, d), scale_dpi(20, d)), HTCLIENT); // + 드라이브 추가
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(520, d), scale_dpi(20, d)), HTCLIENT); // + Add Drive
         assert_eq!(st.hit_test_nc_zone(scale_dpi(710, d), scale_dpi(20, d)), HTCLIENT); // Minimize `—`
         assert_eq!(st.hit_test_nc_zone(scale_dpi(756, d), scale_dpi(20, d)), HTCLIENT); // Close `✕`
 
-        // 1. Dashboard view initially hides ALL child EDIT boxes
+        // 1. Dashboard view initially hides ALL child EDIT boxes & bottom bar controls never overlap
         assert_eq!(st.view, ViewMode::Dashboard);
         assert!(!is_ctrl_visible(st.ed_name));
         assert!(!is_ctrl_visible(st.ed_host));
+        let dash = st.compute_dashboard_layout();
+        assert!(!rects_overlap(dash.rc_btn_add, dash.rc_btn_about));
+        assert!(!rects_overlap(dash.rc_toggle_startup, dash.rc_toggle_notifs));
+        assert!(!rects_overlap(dash.rc_toggle_notifs, dash.rc_lang_dropdown));
+        if let Some(wf) = dash.rc_winfsp_btn {
+            assert!(!rects_overlap(wf, dash.rc_lang_dropdown));
+        }
 
-        // 2. Switch to EditProfile view and test every backend × banner × accordion state
+        // 2. Switch to EditProfile view and test every locale × backend × banner × accordion state
         st.enter_edit_profile(DriveProfile::default(), true);
-        for with_banner in [false, true] {
-            if with_banner {
-                st.set_banner(BannerKind::Info, "테스트 알림 배너", 30);
-            } else {
-                st.banner = None;
-            }
-            for advanced in [false, true] {
-                st.advanced_open = advanced;
-                for kind in [
-                    ProfileBackendKind::Sftp,
-                    ProfileBackendKind::Ftp,
-                    ProfileBackendKind::WebDav,
-                    ProfileBackendKind::Smb,
-                    ProfileBackendKind::Nfs,
-                    ProfileBackendKind::HttpDir,
-                    ProfileBackendKind::S3,
-                    ProfileBackendKind::OneDrive,
-                    ProfileBackendKind::GoogleDrive,
-                    ProfileBackendKind::LocalFolder,
-                ] {
-                    st.sel_backend_idx = backend_kind_to_index(kind);
-                    st.editing_profile.backend_kind = kind;
-                    st.sel_auth_idx = 1; // Exercise SFTP key-file row too
-                    st.populate_backend_fields();
-                    st.sync_edit_controls();
+        for lang_code in ["en", "ko"] {
+            crate::i18n::set_language_preference(lang_code);
+            for with_banner in [false, true] {
+                if with_banner {
+                    st.set_banner(BannerKind::Info, t("banner.testing_connection"), 30);
+                } else {
+                    st.banner = None;
+                }
+                for advanced in [false, true] {
+                    st.advanced_open = advanced;
+                    for kind in [
+                        ProfileBackendKind::Sftp,
+                        ProfileBackendKind::Ftp,
+                        ProfileBackendKind::WebDav,
+                        ProfileBackendKind::Smb,
+                        ProfileBackendKind::Nfs,
+                        ProfileBackendKind::HttpDir,
+                        ProfileBackendKind::S3,
+                        ProfileBackendKind::OneDrive,
+                        ProfileBackendKind::GoogleDrive,
+                        ProfileBackendKind::LocalFolder,
+                    ] {
+                        st.sel_backend_idx = backend_kind_to_index(kind);
+                        st.editing_profile.backend_kind = kind;
+                        st.sel_auth_idx = 1; // Exercise SFTP key-file row too
+                        st.populate_backend_fields();
+                        st.sync_edit_controls();
 
-                    let plan = st.compute_edit_layout(true);
-                    let footer_top = scale_dpi(558, st.effective_dpi());
-                    assert!(
-                        plan.rc_adv_card.bottom <= footer_top,
-                        "Advanced card overflowed footer on {kind:?} (banner={with_banner}, adv={advanced}): {} > {footer_top}",
-                        plan.rc_adv_card.bottom
-                    );
+                        let plan = st.compute_edit_layout(true);
+                        let footer_top = scale_dpi(558, st.effective_dpi());
+                        assert!(
+                            plan.rc_adv_card.bottom <= footer_top,
+                            "Advanced card overflowed footer on {kind:?} (lang={lang_code}, banner={with_banner}, adv={advanced}): {} > {footer_top}",
+                            plan.rc_adv_card.bottom
+                        );
 
-                    let mut active_boxes: Vec<RECT> = Vec::new();
-                    for ep in &plan.edits {
-                        assert_eq!(is_ctrl_visible(ep.hwnd), ep.visible);
-                        if ep.visible {
-                            for prev in &active_boxes {
-                                assert!(
-                                    !rects_overlap(*prev, ep.box_rc),
-                                    "Overlapping EDIT boxes on {kind:?} (banner={with_banner}, adv={advanced})"
-                                );
+                        let mut active_boxes: Vec<RECT> = Vec::new();
+                        for ep in &plan.edits {
+                            assert_eq!(is_ctrl_visible(ep.hwnd), ep.visible);
+                            if ep.visible {
+                                for prev in &active_boxes {
+                                    assert!(
+                                        !rects_overlap(*prev, ep.box_rc),
+                                        "Overlapping EDIT boxes on {kind:?} (lang={lang_code}, banner={with_banner}, adv={advanced})"
+                                    );
+                                }
+                                active_boxes.push(ep.box_rc);
                             }
-                            active_boxes.push(ep.box_rc);
                         }
+                        assert_eq!(is_ctrl_visible(st.ed_cache_mib), advanced);
                     }
-                    assert_eq!(is_ctrl_visible(st.ed_cache_mib), advanced);
                 }
             }
         }
@@ -4754,9 +4781,164 @@ mod tests {
         st.enter_dashboard();
         assert!(!is_ctrl_visible(st.ed_name));
 
+        crate::i18n::set_language_preference(&prev_lang);
         unsafe {
             DestroyWindow(hwnd);
         }
         assert_eq!(settings_window_hwnd(), 0);
+    }
+
+    #[test]
+    fn all_localized_buttons_and_labels_fit_without_clipping() {
+        let prev_lang = crate::i18n::current_preference();
+        init_modern_visual_styles_and_dpi();
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager, 0, false);
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+        let d = st.effective_dpi();
+        let cv = FluentCanvas::new(0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d))
+            .expect("offscreen canvas must initialize");
+
+        let f_body = st.fonts.body;
+        let f_body_bold = st.fonts.body_bold;
+        let failures = std::cell::RefCell::new(Vec::<String>::new());
+        let check_icon_btn_fits = |ctx: &str, rc: RECT, label: &str, bold: bool| {
+            let font = if bold { f_body_bold } else { f_body };
+            let text_w = cv.measure_text_width(label, font);
+            let need = scale_dpi(6 + 16 + 5 + 6, d) + text_w;
+            let have = rc.right - rc.left;
+            if need > have {
+                failures.borrow_mut().push(format!(
+                    "[{ctx}] icon+text button '{label}' clips: need {need}px > box {have}px"
+                ));
+            }
+        };
+        let check_text_fits = |ctx: &str, rc: RECT, label: &str, font: isize, pad_px: i32| {
+            let text_w = cv.measure_text_width(label, font);
+            let need = scale_dpi(pad_px, d) + text_w;
+            let have = rc.right - rc.left;
+            if need > have {
+                failures.borrow_mut().push(format!(
+                    "[{ctx}] text '{label}' clips: need {need}px > box {have}px"
+                ));
+            }
+        };
+
+        for loc in crate::i18n::SUPPORTED_LOCALES {
+            crate::i18n::set_language_preference(loc.code);
+            let dash = st.compute_dashboard_layout();
+
+            // Dashboard header & empty state
+            check_icon_btn_fits(loc.code, dash.rc_btn_add, t("dash.add_drive"), true);
+            check_icon_btn_fits(loc.code, dash.rc_btn_about, t("dash.about"), false);
+            check_text_fits(
+                loc.code,
+                rect_dpi(134, 11, 114, 20, d),
+                &tf("dash.connected_pill", &[("count", "10")]),
+                st.fonts.caption_bold,
+                8,
+            );
+            if let Some(empty_rc) = dash.rc_empty_add {
+                check_icon_btn_fits(loc.code, empty_rc, t("dash.empty_add"), true);
+            }
+
+            // Dashboard drive row action button
+            let row_mount_rc = rect_dpi(500, 0, 112, 34, d);
+            check_icon_btn_fits(loc.code, row_mount_rc, t("dash.btn_connect"), true);
+            check_icon_btn_fits(loc.code, row_mount_rc, t("dash.btn_disconnect"), true);
+            check_text_fits(loc.code, row_mount_rc, t("dash.btn_busy"), st.fonts.caption_bold, 8);
+
+            // Dashboard bottom bar labels & WinFsp / Language controls
+            check_text_fits(loc.code, rect_dpi(38, 548, 170, 46, d), t("dash.opt_startup"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(282, 548, 152, 46, d), t("dash.opt_notifications"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(504, 557, 116, 28, d), t("dash.winfsp_setup"), st.fonts.caption_bold, 8);
+            check_text_fits(loc.code, dash.rc_lang_dropdown, &current_selector_label(), st.fonts.body, 36);
+
+            // EditProfile titlebar, cards, buttons, labels, and footer across all 10 backends
+            st.enter_edit_profile(DriveProfile::default(), false);
+            st.advanced_open = true;
+            for kind in [
+                ProfileBackendKind::Sftp,
+                ProfileBackendKind::Ftp,
+                ProfileBackendKind::WebDav,
+                ProfileBackendKind::Smb,
+                ProfileBackendKind::Nfs,
+                ProfileBackendKind::HttpDir,
+                ProfileBackendKind::S3,
+                ProfileBackendKind::OneDrive,
+                ProfileBackendKind::GoogleDrive,
+                ProfileBackendKind::LocalFolder,
+            ] {
+                st.sel_backend_idx = backend_kind_to_index(kind);
+                st.editing_profile.backend_kind = kind;
+                st.sel_auth_idx = if kind == ProfileBackendKind::Sftp { 2 } else { 1 };
+                st.populate_backend_fields();
+                let plan = st.compute_edit_layout(false);
+                let tag = format!("{}:{kind:?}", loc.code);
+
+                check_icon_btn_fits(&tag, plan.rc_back, t("common.back"), false);
+                check_icon_btn_fits(&tag, plan.rc_test_conn, t("edit.test_conn"), false);
+                check_icon_btn_fits(&tag, plan.rc_test_conn, t("edit.test_busy"), false);
+                if let Some(dup_rc) = plan.rc_duplicate {
+                    check_icon_btn_fits(&tag, dup_rc, t("common.duplicate"), false);
+                }
+                check_text_fits(&tag, rect_dpi(146, 0, 156, TITLEBAR_H, d), t("edit.title_new"), st.fonts.section, 2);
+                check_text_fits(&tag, rect_dpi(146, 0, 156, TITLEBAR_H, d), t("edit.title_existing"), st.fonts.section, 2);
+                let (ptag, _, _, _) = backend_visual_spec(kind, false);
+                check_text_fits(&tag, rect_dpi(306, 10, 92, 22, d), ptag, st.fonts.caption_bold, 6);
+
+                for lbl in &plan.row_labels {
+                    check_text_fits(&tag, lbl.rc, lbl.text, st.fonts.body, 4);
+                }
+                for btn in &plan.buttons {
+                    if !btn.icon.is_empty() {
+                        check_icon_btn_fits(&tag, btn.rc, &btn.label, btn.bold);
+                    } else {
+                        let f = if btn.bold { st.fonts.body_bold } else { st.fonts.body };
+                        check_text_fits(&tag, btn.rc, &btn.label, f, 8);
+                    }
+                }
+                if let Some((opt_title, _, _)) = plan.adv_opt_switch {
+                    check_text_fits(&tag, rect_dpi(368, 0, 290, 28, d), opt_title, st.fonts.body, 4);
+                }
+                for &(inline_tag, tag_rc) in &plan.adv_inline_tags {
+                    check_text_fits(&tag, tag_rc, inline_tag, st.fonts.caption, 2);
+                }
+                for btn in &plan.footer_buttons {
+                    if !btn.icon.is_empty() {
+                        check_icon_btn_fits(&tag, btn.rc, &btn.label, btn.bold);
+                    } else {
+                        let f = if btn.bold { st.fonts.body_bold } else { st.fonts.body };
+                        check_text_fits(&tag, btn.rc, &btn.label, f, 8);
+                    }
+                }
+            }
+
+            // Mounted footer buttons, OAuth cancel button, Card 2 option labels & About buttons
+            check_text_fits(loc.code, rect_dpi(538, 567, 130, 32, d), t("common.save_changes"), st.fonts.body_bold, 8);
+            check_text_fits(loc.code, rect_dpi(676, 567, 82, 32, d), t("common.back"), st.fonts.body, 8);
+            check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
+            check_text_fits(loc.code, rect_dpi(40, 0, 280, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(410, 0, 280, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(18, 292, 162, 34, d), t("about.btn_github"), st.fonts.body, 8);
+            check_text_fits(loc.code, rect_dpi(392, 292, 110, 34, d), t("common.ok"), st.fonts.body_bold, 8);
+
+            st.enter_dashboard();
+        }
+
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(settings_window_hwnd(), 0);
+        let failures = failures.into_inner();
+        assert!(
+            failures.is_empty(),
+            "Clipped UI text found:\n{}",
+            failures.join("\n")
+        );
     }
 }

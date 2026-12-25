@@ -13,13 +13,14 @@ use crate::fluent_ui::{
     apply_win11_window_theme, pt_in_rect, rect, rect_dpi, ButtonStyle, FluentBrushes,
     FluentCanvas, FluentFonts, FluentPalette,
 };
+use crate::i18n::{t, tf};
 use crate::win32_ui::{
     catch_wndproc, current_working_set_mib, scale_dpi, shell_open, to_wide, trim_working_set,
     AdjustWindowRectEx, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint,
     GetClientRect, GetDpiForSystem, GetDpiForWindow, GetModuleHandleW, GetSystemMetrics,
     GetWindowLongPtrW, InvalidateRect, IsWindow, LoadCursorW, RegisterClassExW, SendMessageW,
-    SetBkColor, SetCursor, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, ShowWindow,
-    TrackMouseEvent, UpdateWindow, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    SetBkColor, SetCursor, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TrackMouseEvent, UpdateWindow, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDC_HAND, PAINTSTRUCT,
     RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCDESTROY,
@@ -138,7 +139,7 @@ pub fn show_about_window(parent_hwnd: isize, app_icon: isize) -> isize {
     let x = ((screen_w - w) / 2).max(40);
     let y = ((screen_h - h) / 2).max(40);
 
-    let title_w = to_wide("VeloMount 정보");
+    let title_w = to_wide(t("about.window_title"));
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -220,6 +221,17 @@ pub fn close_about_if_open() {
     }
 }
 
+pub fn refresh_about_if_open() {
+    let h = about_window_hwnd();
+    if h != 0 {
+        let title_w = to_wide(t("about.window_title"));
+        unsafe {
+            SetWindowTextW(h, title_w.as_ptr());
+            InvalidateRect(h, core::ptr::null(), 0);
+        }
+    }
+}
+
 impl AboutState {
     fn btn_github_rc(&self) -> RECT {
         rect_dpi(18, 292, 162, 34, self.dpi)
@@ -261,7 +273,7 @@ impl AboutState {
             cv.draw_brand_badge(scale_dpi(32, d), scale_dpi(31, d), scale_dpi(42, d), false);
             cv.draw_text(
                 rect_dpi(86, 26, 270, 24, d),
-                "VeloMount v0.1.0",
+                concat!("VeloMount v", env!("CARGO_PKG_VERSION")),
                 self.fonts.hero,
                 p.text_primary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -275,7 +287,7 @@ impl AboutState {
             );
             cv.draw_text(
                 rect_dpi(86, 52, 402, 20, d),
-                "초경량 오픈소스 원격 스토리지 네트워크 드라이브 마운터",
+                t("about.subtitle"),
                 self.fonts.body,
                 p.text_secondary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -284,14 +296,24 @@ impl AboutState {
             // 2. Runtime & Architecture Info Card
             cv.draw_card(rect_dpi(18, 98, 484, 86, d), r_card, p.bg_card, p.border_card);
             let (wf_ok, wf_text) = match winfsp_dl::winfsp_api() {
-                Ok(api) => match api.runtime_version() {
-                    Ok((maj, min)) => (
-                        true,
-                        format!("WinFsp v{maj}.{min} 동적 로드됨 ({})", api.dll_path().display()),
-                    ),
-                    Err(_) => (true, format!("WinFsp 로드됨 ({})", api.dll_path().display())),
-                },
-                Err(_) => (false, String::from("WinFsp 미설치 (마운트 전 설치 필요)")),
+                Ok(api) => {
+                    let path_s = api.dll_path().display().to_string();
+                    match api.runtime_version() {
+                        Ok((maj, min)) => (
+                            true,
+                            tf(
+                                "about.winfsp_loaded_ver",
+                                &[
+                                    ("maj", &maj.to_string()),
+                                    ("min", &min.to_string()),
+                                    ("path", &path_s),
+                                ],
+                            ),
+                        ),
+                        Err(_) => (true, tf("about.winfsp_loaded", &[("path", &path_s)])),
+                    }
+                }
+                Err(_) => (false, String::from(t("about.winfsp_missing"))),
             };
             cv.fill_circle(
                 scale_dpi(36, d) as f32,
@@ -306,10 +328,8 @@ impl AboutState {
                 p.text_primary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
-            let engine_info = format!(
-                "스토리지 코어: WinFsp Native UTF-16 · russh 0.67 SFTP · Apache OpenDAL 0.60\n현재 프로세스 상주 메모리(Working Set): {:.1} MiB (창 닫기 시 UI 메모리 즉시 해제)",
-                current_working_set_mib()
-            );
+            let mib_s = format!("{:.1}", current_working_set_mib());
+            let engine_info = tf("about.engine_info", &[("mib", &mib_s)]);
             cv.draw_text(
                 rect_dpi(32, 134, 456, 40, d),
                 &engine_info,
@@ -327,7 +347,7 @@ impl AboutState {
             );
             cv.draw_text(
                 rect_dpi(30, 201, 460, 18, d),
-                "제3자 오픈소스 고지 (WinFsp GPLv3 FLOSS Special Exception)",
+                t("about.floss_header"),
                 self.fonts.caption_bold,
                 p.text_secondary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -336,7 +356,7 @@ impl AboutState {
             // 4. Footer Buttons
             cv.draw_button(
                 self.btn_github_rc(),
-                "WinFsp GitHub 열기",
+                t("about.btn_github"),
                 ButtonStyle::Secondary,
                 self.hovered == Some(AboutHot::WinFspGithub),
                 self.pressed == Some(AboutHot::WinFspGithub),
@@ -347,7 +367,7 @@ impl AboutState {
             );
             cv.draw_button(
                 self.btn_close_rc(),
-                "확인",
+                t("common.ok"),
                 ButtonStyle::Accent,
                 self.hovered == Some(AboutHot::CloseOk),
                 self.pressed == Some(AboutHot::CloseOk),

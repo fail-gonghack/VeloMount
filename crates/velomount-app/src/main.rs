@@ -13,6 +13,7 @@
 mod about_wnd;
 mod config;
 mod fluent_ui;
+mod i18n;
 mod manager;
 mod settings_wnd;
 mod tray;
@@ -80,6 +81,7 @@ fn run_self_test() -> Result<(), String> {
     AppConfig {
         profiles: vec![sftp_prof],
         notifications_enabled: true,
+        ..AppConfig::default()
     }
     .save_to(&cfg_path)?;
     let raw_json = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
@@ -119,6 +121,7 @@ fn run_self_test() -> Result<(), String> {
     let manager = MountManager::new(AppConfig {
         profiles: vec![live_prof.clone(), ro_prof.clone()],
         notifications_enabled: true,
+        ..AppConfig::default()
     });
     let tray = TrayHost::create(manager.clone(), true)?;
     pump_pending_messages();
@@ -156,9 +159,22 @@ fn run_self_test() -> Result<(), String> {
         );
         println!("[3/6] Verified on-demand Settings & About windows + mandatory WinFsp FLOSS copyright notice");
 
-        // 4. Connection test + Mount drive through MountManager + Cache Refresh check
-        let conn_report = test_profile_connection(&live_prof)?;
-        assert!(conn_report.dialog_body.contains("연결 성공!"));
+        // 4. Live i18n switching + Connection test + Mount drive + Cache Refresh check
+        i18n::set_language_preference("en");
+        about_wnd::refresh_about_if_open();
+        settings_wnd::refresh_settings_if_open();
+        pump_pending_messages();
+        let conn_en = test_profile_connection(&live_prof)?;
+        assert!(conn_en.dialog_body.contains("Connected!"));
+        assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
+
+        i18n::set_language_preference("ko");
+        about_wnd::refresh_about_if_open();
+        settings_wnd::refresh_settings_if_open();
+        pump_pending_messages();
+        let conn_ko = test_profile_connection(&live_prof)?;
+        assert!(conn_ko.dialog_body.contains("연결 성공!"));
+        assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
 
         let drive = manager.mount_blocking(&live_prof.id)?;
         pump_pending_messages();
@@ -282,6 +298,7 @@ fn main() {
 
     let open_settings = args.iter().any(|a| a == "--settings");
     let cfg = AppConfig::load_default();
+    i18n::set_language_preference(&cfg.language);
     let manager = MountManager::new(cfg);
 
     match TrayHost::create(manager, true) {
