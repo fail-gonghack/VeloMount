@@ -1,0 +1,72 @@
+[package]
+name = "velomount-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Safe virtual filesystem and caching engine for VeloMount"
+
+[features]
+default = ["sftp", "cloud", "lan"]
+sftp = ["dep:russh", "dep:russh-sftp", "dep:tokio"]
+cloud = [
+    "dep:opendal",
+    "dep:opendal-http-transport-reqwest",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-native-certs",
+    "dep:reqwest",
+    "dep:http",
+    "dep:bytes",
+    "dep:percent-encoding",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:md-5",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:url",
+    "dep:tokio",
+]
+lan = [
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-native-certs",
+    "dep:encoding_rs",
+    "dep:sha2",
+    "dep:md-5",
+    "dep:hmac",
+    "dep:aes",
+    "dep:base64",
+    "dep:getrandom",
+]
+
+[dependencies]
+winfsp-dl.workspace = true
+zeroize.workspace = true
+russh = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
+opendal = { workspace = true, optional = true }
+opendal-http-transport-reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+encoding_rs = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

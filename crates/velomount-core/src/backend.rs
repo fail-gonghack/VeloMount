@@ -1,0 +1,624 @@
+// Copyright 2026 VeloMount Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Storage backend abstraction supporting both direct random-offset I/O (SFTP, Local)
+//! and staged whole-object uploads (Cloud / WebDAV / OpenDAL).
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use winfsp_dl::{
+    now_filetime, NtStatus, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_READONLY,
+};
+
+/// Difference between 1601-01-01 (Windows FILETIME epoch) and 1970-01-01 (Unix epoch)
+/// in 100-nanosecond intervals.
+const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+/// Converts a `SystemTime` into a Windows `FILETIME` (`u64`).
+pub fn system_time_to_filetime(time: SystemTime) -> u64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => {
+            let ticks = dur
+                .as_secs()
+                .saturating_mul(10_000_000)
+                .saturating_add(u64::from(dur.subsec_nanos()) / 100);
+            EPOCH_DIFF_100NS.saturating_add(ticks)
+        }
+        Err(_) => now_filetime(),
+    }
+}
+
+/// Write execution model supported by a `StorageBackend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStrategy {
+    /// Backend natively supports random-offset writes and truncation (e.g., SFTP via `russh-sftp`).
+    DirectRandomWrite,
+    /// Backend requires whole-file / stream uploads; writes are staged locally and uploaded
+    /// asynchronously on handle cleanup/flush (e.g., Google Drive, WebDAV, S3 via OpenDAL).
+    StageAndUpload,
+}
+
+/// Kind of remote entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+}
+
+/// Normalized metadata returned by a `StorageBackend`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMetadata {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub read_only: bool,
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+}
+
+impl RemoteMetadata {
+    #[inline]
+    pub const fn is_dir(&self) -> bool {
+        matches!(self.kind, EntryKind::Directory)
+    }
+
+    /// Maps backend metadata to standard Windows file attribute bits.
+    #[inline]
+    pub const fn to_file_attributes(&self) -> u32 {
+        let mut attrs = match self.kind {
+            EntryKind::Directory => FILE_ATTRIBUTE_DIRECTORY,
+            EntryKind::File => FILE_ATTRIBUTE_ARCHIVE,
+        };
+        if self.read_only {
+            attrs |= FILE_ATTRIBUTE_READONLY;
+        }
+        attrs
+    }
+}
+
+/// A named directory child entry returned by `StorageBackend::list_dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEntry {
+    /// Exact case-preserved single-component entry name on the remote server (never `"."` or `".."`).
+    pub name: String,
+    pub metadata: RemoteMetadata,
+}
+
+/// Volume capacity reported by a `StorageBackend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackendSpace {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+impl Default for BackendSpace {
+    fn default() -> Self {
+        // Default virtual quota (1 TiB total, 512 GiB free) for remotes that do not report space.
+        Self {
+            total_bytes: 1024 * 1024 * 1024 * 1024,
+            free_bytes: 512 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Categorized error returned by a `StorageBackend`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    NotFound,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    PermissionDenied,
+    ReadOnly,
+    DiskFull,
+    InvalidPath,
+    Timeout,
+    Unsupported,
+    Io(String),
+}
+
+impl BackendError {
+    /// Maps a backend error into the exact Windows `NtStatus` expected by WinFsp & Explorer.
+    pub const fn to_ntstatus(&self) -> NtStatus {
+        match self {
+            Self::NotFound => NtStatus::OBJECT_NAME_NOT_FOUND,
+            Self::AlreadyExists => NtStatus::OBJECT_NAME_COLLISION,
+            Self::NotADirectory => NtStatus::NOT_A_DIRECTORY,
+            Self::IsADirectory => NtStatus::FILE_IS_A_DIRECTORY,
+            Self::DirectoryNotEmpty => NtStatus::DIRECTORY_NOT_EMPTY,
+            Self::PermissionDenied => NtStatus::ACCESS_DENIED,
+            Self::ReadOnly => NtStatus::MEDIA_WRITE_PROTECTED,
+            Self::DiskFull => NtStatus::DISK_FULL,
+            Self::InvalidPath => NtStatus::OBJECT_NAME_INVALID,
+            Self::Timeout => NtStatus::IO_TIMEOUT,
+            Self::Unsupported => NtStatus::NOT_SUPPORTED,
+            Self::Io(_) => NtStatus::UNSUCCESSFUL,
+        }
+    }
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "backend I/O error: {msg}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+pub type BackendResult<T> = Result<T, BackendError>;
+
+/// Unified synchronous remote storage interface invoked by `VeloVfs` worker threads.
+///
+/// All `rel_path` arguments are normalized forward-slash paths starting with `"/"`
+/// (e.g. `"/"` for root, `"/Docs/Readme.txt"` for nested entries) with the remote server's
+/// case-preserved component names whenever resolved through `MetadataCache`.
+pub trait StorageBackend: Send + Sync + 'static {
+    /// Selects whether writes go directly to random offsets or through local staging + upload queue.
+    fn write_strategy(&self) -> WriteStrategy;
+
+    /// Queries volume capacity and available space.
+    fn space_info(&self) -> BackendResult<BackendSpace> {
+        Ok(BackendSpace::default())
+    }
+
+    /// Queries metadata for a single path (`"/"` for root).
+    fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata>;
+
+    /// Lists all immediate children of a directory (`rel_path`), excluding `"."` and `".."`.
+    fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>>;
+
+    /// Reads up to `buf.len()` bytes starting at `offset` (range read).
+    /// Returns `Ok(0)` at or past EOF.
+    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize>;
+
+    /// Creates a new empty directory at `rel_path`.
+    fn create_dir(&self, rel_path: &str) -> BackendResult<RemoteMetadata>;
+
+    /// Removes a file at `rel_path`.
+    fn remove_file(&self, rel_path: &str) -> BackendResult<()>;
+
+    /// Removes an empty directory at `rel_path`.
+    fn remove_dir(&self, rel_path: &str) -> BackendResult<()>;
+
+    /// Atomically renames or moves `src_path` to `dst_path`.
+    fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()>;
+
+    // ─── DirectRandomWrite Operations (SFTP / Local) ─────────────────────
+    fn create_file(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Writes `data` at `offset` and returns updated `RemoteMetadata`.
+    fn write_at(
+        &self,
+        _rel_path: &str,
+        _offset: u64,
+        _data: &[u8],
+    ) -> BackendResult<RemoteMetadata> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Truncates or extends `rel_path` to `new_size` and returns updated `RemoteMetadata`.
+    fn set_len(&self, _rel_path: &str, _new_size: u64) -> BackendResult<RemoteMetadata> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Flushes any buffered or pipelined in-flight writes for `rel_path` on a
+    /// `DirectRandomWrite` backend (e.g. awaiting pending SFTP `SSH_FXP_WRITE` ACKs).
+    /// Returns `Ok(Some(metadata))` if the backend has fresher metadata after flush.
+    fn flush_file(&self, _rel_path: &str) -> BackendResult<Option<RemoteMetadata>> {
+        Ok(None)
+    }
+
+    /// Flushes and releases any retained remote write handle for `rel_path` when the
+    /// foreground VFS handle closes (`Cleanup` / `Close`).
+    fn close_file(&self, _rel_path: &str) -> BackendResult<()> {
+        Ok(())
+    }
+
+    // ─── StageAndUpload Operations (OpenDAL Cloud / WebDAV) ──────────────
+    /// Uploads the local file at `staged_path` (`expected_size` bytes) to `rel_path`,
+    /// atomically replacing any previous object at `rel_path`.
+    fn put_staged_file(
+        &self,
+        _rel_path: &str,
+        _staged_path: &Path,
+        _expected_size: u64,
+    ) -> BackendResult<RemoteMetadata> {
+        Err(BackendError::Unsupported)
+    }
+}
+
+// ─── Built-in Local Directory Passthrough Backend (supports BOTH WriteStrategies!) ───
+
+/// Local filesystem-backed `StorageBackend` useful for local folder testing, benchmarking,
+/// and exercising both `DirectRandomWrite` and `StageAndUpload` VFS pipelines end-to-end.
+pub struct LocalBackend {
+    root: PathBuf,
+    strategy: WriteStrategy,
+}
+
+impl LocalBackend {
+    pub fn new(root: impl Into<PathBuf>, strategy: WriteStrategy) -> std::io::Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        Ok(Self { root, strategy })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn map_path(&self, rel_path: &str) -> BackendResult<PathBuf> {
+        if rel_path.is_empty() || !rel_path.starts_with('/') {
+            return Err(BackendError::InvalidPath);
+        }
+        let mut full = self.root.clone();
+        for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+            if seg == "." || seg == ".." || seg.contains('\\') || seg.contains(':') {
+                return Err(BackendError::InvalidPath);
+            }
+            full.push(seg);
+        }
+        Ok(full)
+    }
+
+    fn map_io_err(err: std::io::Error) -> BackendError {
+        if let Some(code) = err.raw_os_error() {
+            match code {
+                2 | 3 => return BackendError::NotFound,
+                5 => return BackendError::PermissionDenied,
+                19 => return BackendError::ReadOnly,
+                80 | 183 => return BackendError::AlreadyExists,
+                112 => return BackendError::DiskFull,
+                123 => return BackendError::InvalidPath,
+                145 => return BackendError::DirectoryNotEmpty,
+                267 => return BackendError::NotADirectory,
+                _ => {}
+            }
+        }
+        use std::io::ErrorKind;
+        match err.kind() {
+            ErrorKind::NotFound => BackendError::NotFound,
+            ErrorKind::AlreadyExists => BackendError::AlreadyExists,
+            ErrorKind::PermissionDenied => BackendError::PermissionDenied,
+            ErrorKind::InvalidInput => BackendError::InvalidPath,
+            ErrorKind::TimedOut => BackendError::Timeout,
+            _ => BackendError::Io(err.to_string()),
+        }
+    }
+
+    fn meta_from_std(md: &fs::Metadata) -> RemoteMetadata {
+        let kind = if md.is_dir() {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        };
+        RemoteMetadata {
+            kind,
+            size: if md.is_dir() { 0 } else { md.file_size() },
+            read_only: md.permissions().readonly(),
+            creation_time: md.creation_time(),
+            last_access_time: md.last_access_time(),
+            last_write_time: md.last_write_time(),
+        }
+    }
+}
+
+impl StorageBackend for LocalBackend {
+    fn write_strategy(&self) -> WriteStrategy {
+        self.strategy
+    }
+
+    fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        let p = self.map_path(rel_path)?;
+        let md = fs::metadata(&p).map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+
+    fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
+        let p = self.map_path(rel_path)?;
+        let md = fs::metadata(&p).map_err(Self::map_io_err)?;
+        if !md.is_dir() {
+            return Err(BackendError::NotADirectory);
+        }
+
+        let mut out = Vec::new();
+        for item in fs::read_dir(&p).map_err(Self::map_io_err)? {
+            let entry = item.map_err(Self::map_io_err)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let child_md = entry.metadata().map_err(Self::map_io_err)?;
+            out.push(RemoteEntry {
+                name,
+                metadata: Self::meta_from_std(&child_md),
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
+        let p = self.map_path(rel_path)?;
+        let mut f = File::open(&p).map_err(Self::map_io_err)?;
+        let md = f.metadata().map_err(Self::map_io_err)?;
+        if md.is_dir() {
+            return Err(BackendError::IsADirectory);
+        }
+        if offset >= md.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        f.seek(SeekFrom::Start(offset)).map_err(Self::map_io_err)?;
+        let mut total = 0usize;
+        while total < buf.len() {
+            match f.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Self::map_io_err(e)),
+            }
+        }
+        Ok(total)
+    }
+
+    fn create_dir(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        let p = self.map_path(rel_path)?;
+        fs::create_dir(&p).map_err(Self::map_io_err)?;
+        let md = fs::metadata(&p).map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+
+    fn remove_file(&self, rel_path: &str) -> BackendResult<()> {
+        let p = self.map_path(rel_path)?;
+        let md = fs::metadata(&p).map_err(Self::map_io_err)?;
+        if md.is_dir() {
+            return Err(BackendError::IsADirectory);
+        }
+        fs::remove_file(&p).map_err(Self::map_io_err)
+    }
+
+    fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
+        let p = self.map_path(rel_path)?;
+        let md = fs::metadata(&p).map_err(Self::map_io_err)?;
+        if !md.is_dir() {
+            return Err(BackendError::NotADirectory);
+        }
+        fs::remove_dir(&p).map_err(Self::map_io_err)
+    }
+
+    fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
+        let src = self.map_path(src_path)?;
+        let dst = self.map_path(dst_path)?;
+        if !src.exists() {
+            return Err(BackendError::NotFound);
+        }
+        // Handle case-only rename on Windows (`foo.txt` -> `FOO.TXT` in same parent)
+        let same_ci = src_path.eq_ignore_ascii_case(dst_path) || src_path.to_uppercase() == dst_path.to_uppercase();
+        if !same_ci && dst.exists() {
+            if !overwrite {
+                return Err(BackendError::AlreadyExists);
+            }
+            let src_md = fs::metadata(&src).map_err(Self::map_io_err)?;
+            let dst_md = fs::metadata(&dst).map_err(Self::map_io_err)?;
+            if src_md.is_dir() || dst_md.is_dir() || dst_md.permissions().readonly() {
+                return Err(BackendError::PermissionDenied);
+            }
+            fs::remove_file(&dst).map_err(Self::map_io_err)?;
+        }
+        fs::rename(&src, &dst).map_err(Self::map_io_err)
+    }
+
+    fn create_file(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        let p = self.map_path(rel_path)?;
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .map_err(Self::map_io_err)?;
+        let md = f.metadata().map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+
+    fn write_at(
+        &self,
+        rel_path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> BackendResult<RemoteMetadata> {
+        let p = self.map_path(rel_path)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .map_err(Self::map_io_err)?;
+        f.seek(SeekFrom::Start(offset)).map_err(Self::map_io_err)?;
+        f.write_all(data).map_err(Self::map_io_err)?;
+        let md = f.metadata().map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+
+    fn set_len(&self, rel_path: &str, new_size: u64) -> BackendResult<RemoteMetadata> {
+        let p = self.map_path(rel_path)?;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .map_err(Self::map_io_err)?;
+        f.set_len(new_size).map_err(Self::map_io_err)?;
+        let md = f.metadata().map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+
+    fn put_staged_file(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+    ) -> BackendResult<RemoteMetadata> {
+        let dst = self.map_path(rel_path)?;
+        if let Some(parent) = dst.parent() {
+            if !parent.exists() {
+                return Err(BackendError::NotFound);
+            }
+        }
+        let copied = fs::copy(staged_path, &dst).map_err(Self::map_io_err)?;
+        if copied != expected_size {
+            return Err(BackendError::Io(format!(
+                "staged copy size mismatch: expected {expected_size}, copied {copied}"
+            )));
+        }
+        let md = fs::metadata(&dst).map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
+}
+
+/// Telemetry & artificial-latency wrapper around any `StorageBackend` for testing
+/// cache hit rates, concurrency limits, and background upload queuing.
+pub struct InstrumentedBackend<B: StorageBackend> {
+    inner: B,
+    read_delay: Duration,
+    upload_delay: Duration,
+    pub stat_calls: AtomicUsize,
+    pub list_calls: AtomicUsize,
+    pub read_calls: AtomicUsize,
+    pub read_bytes: AtomicU64,
+    pub upload_calls: AtomicUsize,
+    active_reads: AtomicUsize,
+    pub peak_active_reads: AtomicUsize,
+}
+
+impl<B: StorageBackend> InstrumentedBackend<B> {
+    pub fn new(inner: B, read_delay: Duration, upload_delay: Duration) -> Self {
+        Self {
+            inner,
+            read_delay,
+            upload_delay,
+            stat_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+            read_bytes: AtomicU64::new(0),
+            upload_calls: AtomicUsize::new(0),
+            active_reads: AtomicUsize::new(0),
+            peak_active_reads: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn inner(&self) -> &B {
+        &self.inner
+    }
+
+    pub fn reset_counters(&self) {
+        self.stat_calls.store(0, Ordering::SeqCst);
+        self.list_calls.store(0, Ordering::SeqCst);
+        self.read_calls.store(0, Ordering::SeqCst);
+        self.read_bytes.store(0, Ordering::SeqCst);
+        self.upload_calls.store(0, Ordering::SeqCst);
+        self.peak_active_reads.store(0, Ordering::SeqCst);
+    }
+}
+
+impl<B: StorageBackend> StorageBackend for InstrumentedBackend<B> {
+    fn write_strategy(&self) -> WriteStrategy {
+        self.inner.write_strategy()
+    }
+
+    fn space_info(&self) -> BackendResult<BackendSpace> {
+        self.inner.space_info()
+    }
+
+    fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        self.stat_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stat(rel_path)
+    }
+
+    fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_dir(rel_path)
+    }
+
+    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        let cur = self.active_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_active_reads.fetch_max(cur, Ordering::SeqCst);
+
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = ActiveGuard(&self.active_reads);
+
+        if !self.read_delay.is_zero() {
+            std::thread::sleep(self.read_delay);
+        }
+        let res = self.inner.read_at(rel_path, offset, buf);
+        if let Ok(n) = res {
+            self.read_bytes.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        res
+    }
+
+    fn create_dir(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        self.inner.create_dir(rel_path)
+    }
+
+    fn remove_file(&self, rel_path: &str) -> BackendResult<()> {
+        self.inner.remove_file(rel_path)
+    }
+
+    fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
+        self.inner.remove_dir(rel_path)
+    }
+
+    fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
+        self.inner.rename(src_path, dst_path, overwrite)
+    }
+
+    fn create_file(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        self.inner.create_file(rel_path)
+    }
+
+    fn write_at(
+        &self,
+        rel_path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> BackendResult<RemoteMetadata> {
+        self.inner.write_at(rel_path, offset, data)
+    }
+
+    fn set_len(&self, rel_path: &str, new_size: u64) -> BackendResult<RemoteMetadata> {
+        self.inner.set_len(rel_path, new_size)
+    }
+
+    fn flush_file(&self, rel_path: &str) -> BackendResult<Option<RemoteMetadata>> {
+        self.inner.flush_file(rel_path)
+    }
+
+    fn close_file(&self, rel_path: &str) -> BackendResult<()> {
+        self.inner.close_file(rel_path)
+    }
+
+    fn put_staged_file(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+    ) -> BackendResult<RemoteMetadata> {
+        self.upload_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.upload_delay.is_zero() {
+            std::thread::sleep(self.upload_delay);
+        }
+        self.inner.put_staged_file(rel_path, staged_path, expected_size)
+    }
+}

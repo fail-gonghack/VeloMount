@@ -1,0 +1,1474 @@
+// Copyright 2026 VeloMount Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adaptive two-tier byte-bounded LRU chunk cache with Singleflight in-flight request
+//! coalescing, asynchronous sequential Read-ahead prefetching, and post-flush small-file
+//! Write-Through caching.
+//!
+//! - **Cold non-sequential / random seeks:** fetches an aligned sub-chunk (default `256 KiB`)
+//!   instead of a full `4 MiB` chunk, cutting random seek bandwidth up to `16x` and slashing
+//!   media scrubbing / thumbnail sniffing latency.
+//! - **Sequential stream promotion:** once consecutive reads establish a sequential stream,
+//!   promotes to full `chunk_size` (`4 MiB ~ 8 MiB`) fetches, evicts overlapping sub-chunks
+//!   atomically with zero byte-accounting drift, and drives background Read-ahead workers.
+//! - **Small-file Write-Through:** accepts verified post-flush small-file payloads directly
+//!   into chunk 0 under strict generation guards so immediate post-write reads hit RAM with
+//!   zero remote round-trips.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::backend::{BackendError, BackendResult, StorageBackend};
+use crate::concurrency::IoSemaphore;
+
+/// Configuration for `ChunkCache`.
+#[derive(Clone, Debug)]
+pub struct ChunkCacheConfig {
+    /// Fixed full-chunk block size in bytes (default: 4 MiB; recommended 4 MiB ~ 8 MiB).
+    pub chunk_size: usize,
+    /// Adaptive sub-chunk block size in bytes for cold non-sequential / random seeks
+    /// (default: 256 KiB). Automatically disabled when `0` or `>= chunk_size`.
+    pub sub_chunk_size: usize,
+    /// Maximum complete small-file size eligible for post-flush Write-Through caching
+    /// (default: 1 MiB; clamped to `chunk_size` and `max_cache_bytes`; `0` disables).
+    pub max_write_through_bytes: usize,
+    /// Hard upper limit on total cached bytes in RAM (default: 256 MiB).
+    pub max_cache_bytes: usize,
+    /// Number of upcoming sequential chunks to prefetch ahead (default: 2).
+    pub read_ahead_chunks: usize,
+    /// Background prefetch worker thread count (default: 2).
+    pub prefetch_workers: usize,
+    /// Maximum time a foreground read waits for an I/O concurrency permit (default: 30s).
+    pub read_permit_timeout: Duration,
+}
+
+impl Default for ChunkCacheConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: 4 * 1024 * 1024,          // 4 MiB full blocks
+            sub_chunk_size: 256 * 1024,           // 256 KiB adaptive sub-chunks for cold seeks
+            max_write_through_bytes: 1024 * 1024, // 1 MiB small-file write-through cap
+            max_cache_bytes: 256 * 1024 * 1024,   // 256 MiB hard ceiling
+            read_ahead_chunks: 2,                 // up to 8 MiB read-ahead per sequential stream
+            prefetch_workers: 2,
+            read_permit_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CacheBlockKey {
+    file_id: u64,
+    generation: u64,
+    /// Exact starting byte offset of this cached block (`chunk_index * chunk_size` for full
+    /// chunks; `chunk_start + sub_idx * sub_chunk_size` for sub-chunks).
+    start_offset: u64,
+    /// `true` for full `chunk_size` blocks (or small files / tail chunks <= `sub_chunk_size`);
+    /// `false` for adaptive sub-chunks strictly smaller than the parent full chunk.
+    is_full: bool,
+}
+
+struct CachedBlock {
+    lru_tick: u64,
+    /// Zero-copy `Arc<Vec<u8>>` avoiding extra allocation + memcpy of `Arc::<[u8]>::from(Vec)`.
+    bytes: Arc<Vec<u8>>,
+}
+
+struct LruStore {
+    chunk_size: u64,
+    next_tick: u64,
+    current_bytes: usize,
+    max_bytes: usize,
+    blocks: HashMap<CacheBlockKey, CachedBlock>,
+    lru_order: BTreeMap<u64, CacheBlockKey>,
+    /// Per-file count of currently cached blocks enabling `O(1)` fast-path `invalidate_file`.
+    file_chunk_counts: HashMap<u64, usize>,
+    /// Tracks active sub-chunk `start_offset`s under `(file_id, generation, chunk_index)` so
+    /// full-chunk promotion evicts overlapping sub-chunks in `O(1)` without byte-accounting drift.
+    sub_chunks_by_parent: HashMap<(u64, u64, u64), Vec<u64>>,
+    /// Global generation floor bumped on `clear_all` so all stale in-flight fetches are rejected.
+    epoch_floor: u64,
+    /// Monotonic per-file version counter bumped whenever a file is mutated or truncated.
+    generations: HashMap<u64, u64>,
+}
+
+impl LruStore {
+    fn new(chunk_size: usize, max_bytes: usize) -> Self {
+        Self {
+            chunk_size: chunk_size.max(4096) as u64,
+            next_tick: 1,
+            current_bytes: 0,
+            max_bytes,
+            blocks: HashMap::new(),
+            lru_order: BTreeMap::new(),
+            file_chunk_counts: HashMap::new(),
+            sub_chunks_by_parent: HashMap::new(),
+            epoch_floor: 0,
+            generations: HashMap::new(),
+        }
+    }
+
+    fn current_generation(&self, file_id: u64) -> u64 {
+        self.generations
+            .get(&file_id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.epoch_floor)
+    }
+
+    fn dec_file_count(&mut self, file_id: u64) {
+        if let Some(cnt) = self.file_chunk_counts.get_mut(&file_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.file_chunk_counts.remove(&file_id);
+            }
+        }
+    }
+
+    /// Removes `key` from all internal structures in lockstep (`blocks`, `lru_order`,
+    /// `current_bytes`, `file_chunk_counts`, and `sub_chunks_by_parent`).
+    fn remove_key(&mut self, key: &CacheBlockKey) -> Option<CachedBlock> {
+        let removed = self.blocks.remove(key)?;
+        self.lru_order.remove(&removed.lru_tick);
+        self.current_bytes = self.current_bytes.saturating_sub(removed.bytes.len());
+        self.dec_file_count(key.file_id);
+        if !key.is_full {
+            let parent = (key.file_id, key.generation, key.start_offset / self.chunk_size);
+            if let Some(subs) = self.sub_chunks_by_parent.get_mut(&parent) {
+                if let Some(pos) = subs.iter().position(|&off| off == key.start_offset) {
+                    subs.swap_remove(pos);
+                }
+                if subs.is_empty() {
+                    self.sub_chunks_by_parent.remove(&parent);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn get(&mut self, key: &CacheBlockKey) -> Option<Arc<Vec<u8>>> {
+        let block = self.blocks.get_mut(key)?;
+        self.lru_order.remove(&block.lru_tick);
+        let tick = self.next_tick;
+        self.next_tick += 1;
+        block.lru_tick = tick;
+        let data = block.bytes.clone();
+        self.lru_order.insert(tick, *key);
+        Some(data)
+    }
+
+    fn contains(&self, key: &CacheBlockKey) -> bool {
+        self.blocks.contains_key(key)
+    }
+
+    fn insert(&mut self, key: CacheBlockKey, bytes: Arc<Vec<u8>>) -> bool {
+        if bytes.is_empty() || bytes.len() > self.max_bytes {
+            return false;
+        }
+        // Only cache if generation is still current for `file_id`
+        if self.current_generation(key.file_id) != key.generation {
+            return false;
+        }
+
+        let chunk_index = key.start_offset / self.chunk_size;
+        if key.is_full {
+            // Promoting to a full chunk: drop any overlapping sub-chunks under this chunk FIRST
+            // so their bytes are freed before running the `max_bytes` LRU eviction loop.
+            if let Some(sub_offsets) = self
+                .sub_chunks_by_parent
+                .remove(&(key.file_id, key.generation, chunk_index))
+            {
+                for sub_off in sub_offsets {
+                    let sub_key = CacheBlockKey {
+                        file_id: key.file_id,
+                        generation: key.generation,
+                        start_offset: sub_off,
+                        is_full: false,
+                    };
+                    if let Some(removed) = self.blocks.remove(&sub_key) {
+                        self.lru_order.remove(&removed.lru_tick);
+                        self.current_bytes =
+                            self.current_bytes.saturating_sub(removed.bytes.len());
+                        self.dec_file_count(sub_key.file_id);
+                    }
+                }
+            }
+        } else {
+            // Sub-chunk insert raced with a full-chunk promotion: ignore to avoid redundant RAM.
+            let full_key = CacheBlockKey {
+                file_id: key.file_id,
+                generation: key.generation,
+                start_offset: chunk_index * self.chunk_size,
+                is_full: true,
+            };
+            if self.blocks.contains_key(&full_key) {
+                return false;
+            }
+        }
+
+        let _ = self.remove_key(&key);
+
+        while self.current_bytes + bytes.len() > self.max_bytes {
+            let Some((_oldest_tick, oldest_key)) = self.lru_order.pop_first() else {
+                break;
+            };
+            let _ = self.remove_key(&oldest_key);
+        }
+
+        let tick = self.next_tick;
+        self.next_tick += 1;
+        self.current_bytes += bytes.len();
+        self.lru_order.insert(tick, key);
+        *self.file_chunk_counts.entry(key.file_id).or_insert(0) += 1;
+        if !key.is_full {
+            self.sub_chunks_by_parent
+                .entry((key.file_id, key.generation, chunk_index))
+                .or_default()
+                .push(key.start_offset);
+        }
+        self.blocks.insert(
+            key,
+            CachedBlock {
+                lru_tick: tick,
+                bytes,
+            },
+        );
+        true
+    }
+
+    fn invalidate_file(&mut self, file_id: u64) -> u64 {
+        let next_gen = self.current_generation(file_id) + 1;
+        self.generations.insert(file_id, next_gen);
+
+        // O(1) fast path: if `file_id` has zero cached blocks in RAM (e.g. sequential upload of a
+        // new file), skip scanning `self.blocks` and skip `Vec` heap allocation entirely!
+        if self.file_chunk_counts.get(&file_id).copied().unwrap_or(0) == 0 {
+            return next_gen;
+        }
+
+        let stale_keys: Vec<CacheBlockKey> = self
+            .blocks
+            .keys()
+            .filter(|k| k.file_id == file_id)
+            .copied()
+            .collect();
+        for k in stale_keys {
+            let _ = self.remove_key(&k);
+        }
+        next_gen
+    }
+
+    /// Atomically verifies `expected_generation`, advances the file generation (invalidating any
+    /// pre-flush in-flight reads), and caches `bytes` as complete full chunk 0.
+    fn put_complete_small_file(
+        &mut self,
+        file_id: u64,
+        expected_generation: u64,
+        bytes: Arc<Vec<u8>>,
+    ) -> Option<u64> {
+        if bytes.is_empty() || bytes.len() > self.max_bytes {
+            return None;
+        }
+        if self.current_generation(file_id) != expected_generation {
+            return None;
+        }
+        let new_gen = self.invalidate_file(file_id);
+        let key = CacheBlockKey {
+            file_id,
+            generation: new_gen,
+            start_offset: 0,
+            is_full: true,
+        };
+        if self.insert(key, bytes) {
+            Some(new_gen)
+        } else {
+            None
+        }
+    }
+
+    fn clear_all(&mut self) {
+        let max_gen = self
+            .generations
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.epoch_floor);
+        self.epoch_floor = max_gen + 1;
+        self.generations.clear();
+        self.blocks.clear();
+        self.lru_order.clear();
+        self.file_chunk_counts.clear();
+        self.sub_chunks_by_parent.clear();
+        self.current_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        assert_eq!(
+            self.blocks.len(),
+            self.lru_order.len(),
+            "blocks vs lru_order length mismatch"
+        );
+        let sum_bytes: usize = self.blocks.values().map(|b| b.bytes.len()).sum();
+        assert_eq!(
+            self.current_bytes, sum_bytes,
+            "current_bytes accounting drift"
+        );
+        assert!(
+            self.current_bytes <= self.max_bytes,
+            "current_bytes {} exceeded max_bytes {}",
+            self.current_bytes,
+            self.max_bytes
+        );
+
+        let mut recomputed_counts: HashMap<u64, usize> = HashMap::new();
+        let mut recomputed_subs: HashMap<(u64, u64, u64), usize> = HashMap::new();
+        for (k, blk) in &self.blocks {
+            assert_eq!(
+                self.lru_order.get(&blk.lru_tick),
+                Some(k),
+                "lru_order reverse link broken for {k:?}"
+            );
+            *recomputed_counts.entry(k.file_id).or_insert(0) += 1;
+            let parent = (k.file_id, k.generation, k.start_offset / self.chunk_size);
+            if k.is_full {
+                assert!(
+                    !self.sub_chunks_by_parent.contains_key(&parent),
+                    "full chunk coexists with sub-chunks for {parent:?}"
+                );
+            } else {
+                *recomputed_subs.entry(parent).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            self.file_chunk_counts, recomputed_counts,
+            "file_chunk_counts accounting drift"
+        );
+        assert_eq!(
+            self.sub_chunks_by_parent.len(),
+            recomputed_subs.len(),
+            "sub_chunks_by_parent parent map drift"
+        );
+        for (parent, offsets) in &self.sub_chunks_by_parent {
+            assert!(!offsets.is_empty(), "empty sub_chunks vec for {parent:?}");
+            assert_eq!(
+                offsets.len(),
+                recomputed_subs.get(parent).copied().unwrap_or(0),
+                "sub_chunks count mismatch for {parent:?}"
+            );
+            for &off in offsets {
+                let sub_key = CacheBlockKey {
+                    file_id: parent.0,
+                    generation: parent.1,
+                    start_offset: off,
+                    is_full: false,
+                };
+                assert!(
+                    self.blocks.contains_key(&sub_key),
+                    "dangling sub-chunk offset {off} for {parent:?}"
+                );
+            }
+        }
+    }
+}
+
+struct InFlightSlot {
+    result: Mutex<Option<BackendResult<Arc<Vec<u8>>>>>,
+    cvar: Condvar,
+}
+
+struct PrefetchJob {
+    remote_path: String,
+    file_id: u64,
+    generation: u64,
+    chunk_index: u64,
+    known_file_size: u64,
+}
+
+struct BlockReadResult {
+    bytes: Arc<Vec<u8>>,
+    block_start: u64,
+    block_max_len: usize,
+    is_full: bool,
+}
+
+struct CacheCore<B: StorageBackend> {
+    backend: Arc<B>,
+    semaphore: Arc<IoSemaphore>,
+    chunk_size: usize,
+    sub_chunk_size: usize,
+    permit_timeout: Duration,
+    store: Mutex<LruStore>,
+    inflight: Mutex<HashMap<CacheBlockKey, Arc<InFlightSlot>>>,
+    pub cache_hits: AtomicUsize,
+    pub cache_misses: AtomicUsize,
+    pub coalesced_waits: AtomicUsize,
+    pub prefetched_chunks: AtomicUsize,
+    pub sub_chunk_fetches: AtomicUsize,
+    pub full_chunk_fetches: AtomicUsize,
+}
+
+impl<B: StorageBackend> CacheCore<B> {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_or_get_block(
+        &self,
+        remote_path: &str,
+        file_id: u64,
+        generation: u64,
+        cur_offset: u64,
+        known_file_size: u64,
+        prefer_sub_chunk: bool,
+        is_prefetch: bool,
+    ) -> BackendResult<BlockReadResult> {
+        let chunk_sz = self.chunk_size as u64;
+        let chunk_index = cur_offset / chunk_sz;
+        let chunk_start = chunk_index
+            .checked_mul(chunk_sz)
+            .ok_or(BackendError::InvalidPath)?;
+        let full_key = CacheBlockKey {
+            file_id,
+            generation,
+            start_offset: chunk_start,
+            is_full: true,
+        };
+        let full_max_len = self.chunk_size;
+
+        let sub_candidate: Option<(CacheBlockKey, usize)> = if !is_prefetch
+            && self.sub_chunk_size < self.chunk_size
+        {
+            let within_chunk = (cur_offset - chunk_start) as usize;
+            let sub_idx = within_chunk / self.sub_chunk_size;
+            let sub_rel = sub_idx * self.sub_chunk_size;
+            let sub_start = chunk_start + sub_rel as u64;
+            let sub_max_len = self.sub_chunk_size.min(self.chunk_size - sub_rel);
+            Some((
+                CacheBlockKey {
+                    file_id,
+                    generation,
+                    start_offset: sub_start,
+                    is_full: false,
+                },
+                sub_max_len,
+            ))
+        } else {
+            None
+        };
+
+        // 1. Check LRU cache first: prefer full chunk, then cached sub-chunk (for foreground reads).
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = store.get(&full_key) {
+                if !is_prefetch {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(BlockReadResult {
+                    bytes: hit,
+                    block_start: full_key.start_offset,
+                    block_max_len: full_max_len,
+                    is_full: true,
+                });
+            }
+            if let Some((sub_key, sub_max_len)) = sub_candidate {
+                if let Some(hit) = store.get(&sub_key) {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(BlockReadResult {
+                        bytes: hit,
+                        block_start: sub_key.start_offset,
+                        block_max_len: sub_max_len,
+                        is_full: false,
+                    });
+                }
+            }
+        }
+
+        // Only use sub-chunk fetch on a cold miss if the parent full chunk is strictly larger
+        // than `sub_chunk_size` (small files and small EOF tail chunks fetch identically as full).
+        let full_remaining = known_file_size.saturating_sub(chunk_start);
+        let use_sub_fetch = prefer_sub_chunk
+            && !is_prefetch
+            && sub_candidate.is_some()
+            && full_remaining > self.sub_chunk_size as u64;
+
+        // 2. Singleflight registration: coalesce concurrent requests for the same block (and also
+        // coalesce foreground sub-chunk reads onto an already in-flight covering full chunk!).
+        let (fetch_key, fetch_max_len, slot, is_leader) = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check store under inflight lock to close the insert race window
+            {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = store.get(&full_key) {
+                    if !is_prefetch {
+                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(BlockReadResult {
+                        bytes: hit,
+                        block_start: full_key.start_offset,
+                        block_max_len: full_max_len,
+                        is_full: true,
+                    });
+                }
+                if let Some((sub_key, sub_max_len)) = sub_candidate {
+                    if let Some(hit) = store.get(&sub_key) {
+                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(BlockReadResult {
+                            bytes: hit,
+                            block_start: sub_key.start_offset,
+                            block_max_len: sub_max_len,
+                            is_full: false,
+                        });
+                    }
+                }
+            }
+
+            if let Some(existing_full) = inflight.get(&full_key) {
+                (full_key, full_max_len, existing_full.clone(), false)
+            } else if use_sub_fetch {
+                let (sub_key, sub_max_len) = sub_candidate.unwrap();
+                if let Some(existing_sub) = inflight.get(&sub_key) {
+                    (sub_key, sub_max_len, existing_sub.clone(), false)
+                } else {
+                    let new_slot = Arc::new(InFlightSlot {
+                        result: Mutex::new(None),
+                        cvar: Condvar::new(),
+                    });
+                    inflight.insert(sub_key, new_slot.clone());
+                    (sub_key, sub_max_len, new_slot, true)
+                }
+            } else {
+                let new_slot = Arc::new(InFlightSlot {
+                    result: Mutex::new(None),
+                    cvar: Condvar::new(),
+                });
+                inflight.insert(full_key, new_slot.clone());
+                (full_key, full_max_len, new_slot, true)
+            }
+        };
+
+        if !is_leader {
+            if is_prefetch {
+                return Ok(BlockReadResult {
+                    bytes: Arc::new(Vec::new()),
+                    block_start: fetch_key.start_offset,
+                    block_max_len: fetch_max_len,
+                    is_full: fetch_key.is_full,
+                });
+            }
+            self.coalesced_waits.fetch_add(1, Ordering::Relaxed);
+            let mut res_guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            while res_guard.is_none() {
+                res_guard = slot
+                    .cvar
+                    .wait(res_guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            let bytes = res_guard.as_ref().unwrap().clone()?;
+            return Ok(BlockReadResult {
+                bytes,
+                block_start: fetch_key.start_offset,
+                block_max_len: fetch_max_len,
+                is_full: fetch_key.is_full,
+            });
+        }
+
+        if !is_prefetch {
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        if fetch_key.is_full {
+            self.full_chunk_fetches.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.sub_chunk_fetches.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // RAII guard guaranteeing follower threads are ALWAYS woken and inflight slot is cleaned up
+        struct LeaderFinishGuard<'a, B: StorageBackend> {
+            core: &'a CacheCore<B>,
+            key: CacheBlockKey,
+            slot: Arc<InFlightSlot>,
+            completed: bool,
+        }
+        impl<B: StorageBackend> Drop for LeaderFinishGuard<'_, B> {
+            fn drop(&mut self) {
+                self.core
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.key);
+                if !self.completed {
+                    let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(Err(BackendError::Io(String::from(
+                        "chunk fetch aborted unexpectedly",
+                    ))));
+                    self.slot.cvar.notify_all();
+                }
+            }
+        }
+        let mut finish_guard = LeaderFinishGuard {
+            core: self,
+            key: fetch_key,
+            slot: slot.clone(),
+            completed: false,
+        };
+
+        // 3. Acquire concurrency semaphore permit and read exact bounded byte slice
+        let fetch_result: BackendResult<Arc<Vec<u8>>> = (|| {
+            let _permit = if is_prefetch {
+                // Low-priority prefetch waits briefly rather than blocking forever
+                self.semaphore
+                    .acquire_timeout(Duration::from_millis(500))?
+            } else {
+                self.semaphore.acquire_timeout(self.permit_timeout)?
+            };
+
+            let target_len = if known_file_size > fetch_key.start_offset {
+                fetch_max_len.min(
+                    (known_file_size - fetch_key.start_offset).min(usize::MAX as u64) as usize,
+                )
+            } else {
+                0
+            };
+            if target_len == 0 {
+                return Ok(Arc::new(Vec::new()));
+            }
+            let mut raw = vec![0u8; target_len];
+            let n = self
+                .backend
+                .read_at(remote_path, fetch_key.start_offset, &mut raw)?;
+            raw.truncate(n);
+            if raw.capacity() > n.saturating_add(64 * 1024) {
+                raw.shrink_to_fit();
+            }
+            let arc = Arc::new(raw);
+
+            if !arc.is_empty() {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let inserted = store.insert(fetch_key, arc.clone());
+                if is_prefetch && inserted {
+                    self.prefetched_chunks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(arc)
+        })();
+
+        {
+            let mut res_guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            *res_guard = Some(fetch_result.clone());
+            finish_guard.completed = true;
+            slot.cvar.notify_all();
+        }
+
+        let bytes = fetch_result?;
+        Ok(BlockReadResult {
+            bytes,
+            block_start: fetch_key.start_offset,
+            block_max_len: fetch_max_len,
+            is_full: fetch_key.is_full,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SeqState {
+    last_end_offset: u64,
+    seq_streak: usize,
+    seq_bytes: u64,
+    /// Stores `highest_prefetched_chunk + 1` (`0` means no chunk has been prefetched in this run).
+    highest_prefetched_plus_one: u64,
+}
+
+impl SeqState {
+    const fn new() -> Self {
+        Self {
+            last_end_offset: u64::MAX,
+            seq_streak: 0,
+            seq_bytes: 0,
+            highest_prefetched_plus_one: 0,
+        }
+    }
+}
+
+/// Per-handle sequential read detector embedded inside open file contexts.
+///
+/// Distinguishes cold random seeks / tiny header probes from true sequential streaming so
+/// `ChunkCache` serves cold seeks via lightweight sub-chunks while seamlessly promoting
+/// sequential streams to full chunks + background Read-ahead.
+pub struct SeqReadTracker {
+    state: Mutex<SeqState>,
+}
+
+impl Default for SeqReadTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SeqReadTracker {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(SeqState::new()),
+        }
+    }
+
+    #[inline]
+    fn classify(
+        is_continuation: bool,
+        is_first_at_zero: bool,
+        next_streak: usize,
+        next_bytes: u64,
+        len: usize,
+        chunk_size: usize,
+        sub_chunk_size: usize,
+    ) -> bool {
+        let promote_bytes = ((sub_chunk_size / 2).max(4096)) as u64;
+        let large_step = (chunk_size / 4).max(4096);
+        (is_continuation && next_streak >= 2 && next_bytes >= promote_bytes)
+            || ((is_continuation || is_first_at_zero) && len >= large_step)
+    }
+
+    /// Inspects whether an incoming read at `(offset, want_len)` should be treated as part of
+    /// an established sequential stream (full-chunk mode) vs a cold/random seek (sub-chunk mode).
+    fn is_sequential_hint(
+        &self,
+        offset: u64,
+        want_len: usize,
+        chunk_size: usize,
+        sub_chunk_size: usize,
+    ) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_continuation = st.last_end_offset == offset;
+        let is_first_at_zero = offset == 0 && st.last_end_offset == u64::MAX;
+        let next_streak = if is_continuation {
+            st.seq_streak.saturating_add(1)
+        } else {
+            1
+        };
+        let next_bytes = if is_continuation {
+            st.seq_bytes.saturating_add(want_len as u64)
+        } else {
+            want_len as u64
+        };
+        Self::classify(
+            is_continuation,
+            is_first_at_zero,
+            next_streak,
+            next_bytes,
+            want_len,
+            chunk_size,
+            sub_chunk_size,
+        )
+    }
+
+    /// Commits a completed read of `actual_len` bytes at `offset` and returns `true` if
+    /// sequential Read-ahead prefetching should fire.
+    fn commit_read(
+        &self,
+        offset: u64,
+        actual_len: usize,
+        chunk_size: usize,
+        sub_chunk_size: usize,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_end = st.last_end_offset;
+        let is_continuation = prev_end == offset;
+        let is_first_at_zero = offset == 0 && prev_end == u64::MAX;
+
+        st.last_end_offset = offset.saturating_add(actual_len as u64);
+        if is_continuation {
+            st.seq_streak = st.seq_streak.saturating_add(1);
+            st.seq_bytes = st.seq_bytes.saturating_add(actual_len as u64);
+        } else {
+            st.seq_streak = 1;
+            st.seq_bytes = actual_len as u64;
+            // Reset prefetch high-water mark on random/backward seeks so subsequent
+            // sequential playback from the new position triggers Read-ahead cleanly.
+            st.highest_prefetched_plus_one = 0;
+        }
+
+        Self::classify(
+            is_continuation,
+            is_first_at_zero,
+            st.seq_streak,
+            st.seq_bytes,
+            actual_len,
+            chunk_size,
+            sub_chunk_size,
+        )
+    }
+
+    /// Claims `chunk_index` for background prefetching if it exceeds the run's high-water mark.
+    fn claim_prefetch_chunk(&self, chunk_index: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needed = chunk_index.saturating_add(1);
+        if needed > st.highest_prefetched_plus_one {
+            st.highest_prefetched_plus_one = needed;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bounded adaptive two-tier LRU chunk cache with Singleflight and background Read-ahead workers.
+pub struct ChunkCache<B: StorageBackend> {
+    config: ChunkCacheConfig,
+    core: Arc<CacheCore<B>>,
+    prefetch_tx: Option<SyncSender<PrefetchJob>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl<B: StorageBackend> ChunkCache<B> {
+    pub fn new(backend: Arc<B>, semaphore: Arc<IoSemaphore>, mut config: ChunkCacheConfig) -> Self {
+        config.chunk_size = config.chunk_size.max(4096);
+        config.max_cache_bytes = config.max_cache_bytes.max(config.chunk_size);
+        if config.sub_chunk_size == 0 || config.sub_chunk_size >= config.chunk_size {
+            config.sub_chunk_size = config.chunk_size;
+        } else {
+            config.sub_chunk_size = config.sub_chunk_size.max(4096);
+        }
+        if config.max_write_through_bytes > 0 {
+            config.max_write_through_bytes = config
+                .max_write_through_bytes
+                .min(config.chunk_size)
+                .min(config.max_cache_bytes);
+        }
+
+        let core = Arc::new(CacheCore {
+            backend,
+            semaphore,
+            chunk_size: config.chunk_size,
+            sub_chunk_size: config.sub_chunk_size,
+            permit_timeout: config.read_permit_timeout,
+            store: Mutex::new(LruStore::new(config.chunk_size, config.max_cache_bytes)),
+            inflight: Mutex::new(HashMap::new()),
+            cache_hits: AtomicUsize::new(0),
+            cache_misses: AtomicUsize::new(0),
+            coalesced_waits: AtomicUsize::new(0),
+            prefetched_chunks: AtomicUsize::new(0),
+            sub_chunk_fetches: AtomicUsize::new(0),
+            full_chunk_fetches: AtomicUsize::new(0),
+        });
+
+        let mut workers = Vec::new();
+        let prefetch_tx = if config.read_ahead_chunks > 0 && config.prefetch_workers > 0 {
+            let (tx, rx) = mpsc::sync_channel::<PrefetchJob>(64);
+            let shared_rx = Arc::new(Mutex::new(rx));
+            for idx in 0..config.prefetch_workers {
+                let worker_rx = shared_rx.clone();
+                let worker_core = core.clone();
+                let handle = std::thread::Builder::new()
+                    .name(format!("velomount-prefetch-{idx}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let guard = worker_rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let Some(chunk_start) = job
+                            .chunk_index
+                            .checked_mul(worker_core.chunk_size as u64)
+                        else {
+                            continue;
+                        };
+                        let key = CacheBlockKey {
+                            file_id: job.file_id,
+                            generation: job.generation,
+                            start_offset: chunk_start,
+                            is_full: true,
+                        };
+                        let already_cached = worker_core
+                            .store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&key);
+                        if !already_cached {
+                            let _ = worker_core.fetch_or_get_block(
+                                &job.remote_path,
+                                job.file_id,
+                                job.generation,
+                                chunk_start,
+                                job.known_file_size,
+                                false,
+                                true,
+                            );
+                        }
+                    })
+                    .expect("failed to spawn velomount prefetch worker");
+                workers.push(handle);
+            }
+            Some(tx)
+        } else {
+            None
+        };
+
+        Self {
+            config,
+            core,
+            prefetch_tx,
+            workers,
+        }
+    }
+
+    pub fn current_cached_bytes(&self) -> usize {
+        self.core
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes
+    }
+
+    pub fn max_cache_bytes(&self) -> usize {
+        self.config.max_cache_bytes
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.config.chunk_size
+    }
+
+    pub fn sub_chunk_size(&self) -> usize {
+        self.config.sub_chunk_size
+    }
+
+    pub fn effective_write_through_limit(&self) -> usize {
+        self.config.max_write_through_bytes
+    }
+
+    pub fn stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.core.cache_hits.load(Ordering::Relaxed),
+            self.core.cache_misses.load(Ordering::Relaxed),
+            self.core.coalesced_waits.load(Ordering::Relaxed),
+            self.core.prefetched_chunks.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns `(sub_chunk_fetches, full_chunk_fetches)` for adaptive fetch telemetry.
+    pub fn adaptive_stats(&self) -> (usize, usize) {
+        (
+            self.core.sub_chunk_fetches.load(Ordering::Relaxed),
+            self.core.full_chunk_fetches.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Invalidates all cached blocks (both full chunks and sub-chunks) for `file_id` and bumps
+    /// its generation so any in-flight prefetches for older generations cannot re-insert stale data.
+    /// Returns the newly assigned generation counter.
+    pub fn invalidate_file(&self, file_id: u64) -> u64 {
+        self.core
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_file(file_id)
+    }
+
+    /// Populates chunk 0 of `file_id` with a complete small-file payload immediately after a
+    /// verified remote flush/close (Write-Through), guarded by `expected_generation`.
+    ///
+    /// Atomically verifies `expected_generation`, advances the file generation (blocking any
+    /// racing pre-flush remote reads from overwriting this data), and inserts `bytes` into the
+    /// bounded LRU store. Returns `Some(new_generation)` on insert, or `None` if rejected.
+    pub fn put_complete_small_file(
+        &self,
+        file_id: u64,
+        expected_generation: u64,
+        bytes: Arc<Vec<u8>>,
+    ) -> Option<u64> {
+        let limit = self.effective_write_through_limit();
+        if limit == 0 || bytes.is_empty() || bytes.len() > limit {
+            return None;
+        }
+        self.core
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put_complete_small_file(file_id, expected_generation, bytes)
+    }
+
+    /// Evicts all cached read blocks across all files and advances the global generation floor
+    /// so any pre-refresh in-flight prefetches cannot re-insert stale data.
+    pub fn clear_all(&self) {
+        self.core
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
+    }
+
+    /// Reads `dst.len()` bytes starting at `offset` for `(file_id, remote_path, known_file_size)`,
+    /// adaptively fetching sub-chunks for cold random seeks and promoting to full chunks with
+    /// background Read-ahead once sequential streaming is detected.
+    pub fn read_at(
+        &self,
+        file_id: u64,
+        remote_path: &str,
+        known_file_size: u64,
+        offset: u64,
+        dst: &mut [u8],
+        tracker: &SeqReadTracker,
+    ) -> BackendResult<usize> {
+        if dst.is_empty() || offset >= known_file_size {
+            return Ok(0);
+        }
+
+        let generation = self
+            .core
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_generation(file_id);
+
+        let chunk_sz = self.config.chunk_size as u64;
+        let max_readable = (known_file_size - offset).min(dst.len() as u64) as usize;
+        let is_seq_hint = tracker.is_sequential_hint(
+            offset,
+            max_readable,
+            self.config.chunk_size,
+            self.config.sub_chunk_size,
+        );
+        let prefer_sub_chunk = !is_seq_hint
+            && self.config.sub_chunk_size < self.config.chunk_size
+            && max_readable <= self.config.sub_chunk_size;
+
+        let mut total_copied = 0usize;
+        let mut last_served_from_sub = false;
+
+        while total_copied < max_readable {
+            let cur_offset = offset + total_copied as u64;
+            let fetched = self.core.fetch_or_get_block(
+                remote_path,
+                file_id,
+                generation,
+                cur_offset,
+                known_file_size,
+                prefer_sub_chunk,
+                false,
+            )?;
+            let within_block = (cur_offset - fetched.block_start) as usize;
+            if within_block >= fetched.bytes.len() {
+                break; // Reached actual remote EOF earlier than cached size
+            }
+
+            let avail = fetched.bytes.len() - within_block;
+            let to_copy = avail.min(max_readable - total_copied);
+            dst[total_copied..total_copied + to_copy]
+                .copy_from_slice(&fetched.bytes[within_block..within_block + to_copy]);
+            total_copied += to_copy;
+            last_served_from_sub = !fetched.is_full;
+
+            // If the backend returned fewer bytes than this block's capacity, we hit actual EOF.
+            if fetched.bytes.len() < fetched.block_max_len {
+                break;
+            }
+        }
+
+        // Commit sequential stream state and trigger non-blocking Read-ahead prefetching if eligible.
+        if total_copied > 0
+            && tracker.commit_read(
+                offset,
+                total_copied,
+                self.config.chunk_size,
+                self.config.sub_chunk_size,
+            )
+            && self.config.read_ahead_chunks > 0
+        {
+            if let Some(tx) = &self.prefetch_tx {
+                let read_end = offset + total_copied as u64;
+                let cur_chunk = (read_end - 1) / chunk_sz;
+                let total_chunks = known_file_size.div_ceil(chunk_sz);
+
+                // If the stream just transitioned to sequential while still consuming a sub-chunk
+                // inside `cur_chunk`, eagerly promote `cur_chunk` in the background so the upcoming
+                // sub-chunk boundary crossing coalesces onto an in-flight full chunk!
+                if last_served_from_sub
+                    && read_end < cur_chunk.saturating_add(1).saturating_mul(chunk_sz)
+                    && known_file_size.saturating_sub(cur_chunk.saturating_mul(chunk_sz))
+                        > self.config.sub_chunk_size as u64
+                    && tracker.claim_prefetch_chunk(cur_chunk)
+                {
+                    let _ = tx.try_send(PrefetchJob {
+                        remote_path: remote_path.to_string(),
+                        file_id,
+                        generation,
+                        chunk_index: cur_chunk,
+                        known_file_size,
+                    });
+                }
+
+                for delta in 1..=(self.config.read_ahead_chunks as u64) {
+                    let target_chunk = cur_chunk.saturating_add(delta);
+                    if target_chunk >= total_chunks {
+                        continue;
+                    }
+                    if tracker.claim_prefetch_chunk(target_chunk) {
+                        let _ = tx.try_send(PrefetchJob {
+                            remote_path: remote_path.to_string(),
+                            file_id,
+                            generation,
+                            chunk_index: target_chunk,
+                            known_file_size,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(total_copied)
+    }
+}
+
+impl<B: StorageBackend> Drop for ChunkCache<B> {
+    fn drop(&mut self) {
+        // Drop sender first to signal worker threads to exit cleanly.
+        drop(self.prefetch_tx.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{InstrumentedBackend, LocalBackend, WriteStrategy};
+    use std::fs;
+
+    #[test]
+    fn enforces_strict_byte_ceiling_singleflight_and_read_ahead() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_chunk_test_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create a 1 MiB test file (16 chunks of 64 KiB each)
+        let chunk_sz = 64 * 1024;
+        let file_len = 16 * chunk_sz;
+        let payload: Vec<u8> = (0..file_len).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        fs::write(tmp.join("movie.mkv"), &payload).unwrap();
+
+        let local = LocalBackend::new(&tmp, WriteStrategy::DirectRandomWrite).unwrap();
+        let backend = Arc::new(InstrumentedBackend::new(
+            local,
+            Duration::from_millis(15),
+            Duration::ZERO,
+        ));
+        let sem = Arc::new(IoSemaphore::new(4));
+
+        // Strict ceiling: at most 4 chunks (256 KiB) in RAM at once!
+        let cache = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig {
+                chunk_size: chunk_sz,
+                sub_chunk_size: chunk_sz, // disabled when == chunk_size
+                max_cache_bytes: 4 * chunk_sz,
+                read_ahead_chunks: 2,
+                prefetch_workers: 2,
+                read_permit_timeout: Duration::from_secs(5),
+                ..ChunkCacheConfig::default()
+            },
+        ));
+
+        // 1. Singleflight test: 8 threads simultaneously read chunk 0
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let c = cache.clone();
+            threads.push(std::thread::spawn(move || {
+                let tracker = SeqReadTracker::new();
+                let mut buf = vec![0u8; 4096];
+                let n = c
+                    .read_at(42, "/movie.mkv", file_len as u64, 0, &mut buf, &tracker)
+                    .unwrap();
+                assert_eq!(n, 4096);
+                buf
+            }));
+        }
+        for t in threads {
+            let out = t.join().unwrap();
+            assert_eq!(&out[..], &payload[..4096]);
+        }
+        // Only ONE remote read_at call should have fired for all 8 concurrent readers!
+        assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Sequential read across all 16 chunks (1 MiB) through a 256 KiB max ceiling
+        let tracker = SeqReadTracker::new();
+        let mut reconstructed = Vec::with_capacity(file_len);
+        let mut pos = 0usize;
+        while pos < file_len {
+            let mut step = vec![0u8; 32 * 1024]; // 32 KiB reads (2 reads per chunk)
+            let n = cache
+                .read_at(
+                    42,
+                    "/movie.mkv",
+                    file_len as u64,
+                    pos as u64,
+                    &mut step,
+                    &tracker,
+                )
+                .unwrap();
+            assert!(n > 0);
+            reconstructed.extend_from_slice(&step[..n]);
+            pos += n;
+            // Hard byte-budget invariant check at every step!
+            assert!(
+                cache.current_cached_bytes() <= 4 * chunk_sz,
+                "cache exceeded ceiling: {} > {}",
+                cache.current_cached_bytes(),
+                4 * chunk_sz
+            );
+            // Brief pause allowing background prefetch workers to run ahead
+            std::thread::sleep(Duration::from_millis(4));
+        }
+
+        assert_eq!(reconstructed, payload);
+        assert!(cache.current_cached_bytes() <= 4 * chunk_sz);
+        let (_hits, _misses, coalesced, prefetched) = cache.stats();
+        assert!(coalesced >= 1, "expected singleflight coalescing");
+        assert!(prefetched >= 1, "expected background read-ahead prefetches");
+        cache.core.store.lock().unwrap().assert_invariants();
+
+        drop(cache);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn adaptive_sub_chunk_cuts_random_seek_bandwidth_and_promotes_on_sequential_stream() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_adaptive_subchunk_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 4 MiB file, 512 KiB full chunks, 32 KiB sub-chunks (16x smaller per random seek!)
+        let chunk_sz = 512 * 1024;
+        let sub_sz = 32 * 1024;
+        let file_len = 8 * chunk_sz; // 4 MiB (8 full chunks)
+        let payload: Vec<u8> = (0..file_len)
+            .map(|i: usize| ((i.wrapping_mul(29) + 11) % 251) as u8)
+            .collect();
+        fs::write(tmp.join("video.mp4"), &payload).unwrap();
+
+        let local = LocalBackend::new(&tmp, WriteStrategy::DirectRandomWrite).unwrap();
+        let backend = Arc::new(InstrumentedBackend::new(local, Duration::ZERO, Duration::ZERO));
+        let sem = Arc::new(IoSemaphore::new(4));
+
+        // Tight 2-full-chunk ceiling (1 MiB) to exercise eviction + promotion under pressure
+        let cache = ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig {
+                chunk_size: chunk_sz,
+                sub_chunk_size: sub_sz,
+                max_cache_bytes: 2 * chunk_sz,
+                read_ahead_chunks: 2,
+                prefetch_workers: 2,
+                read_permit_timeout: Duration::from_secs(5),
+                ..ChunkCacheConfig::default()
+            },
+        );
+
+        // 1. 8 cold random seeks of 8 KiB each across all 8 distinct full chunks (including a
+        //    sub-chunk-straddling seek at +30 KiB..+38 KiB!)
+        let tracker = SeqReadTracker::new();
+        let seek_offsets = [
+            7 * chunk_sz + 100_000, // tail moov atom
+            2 * chunk_sz + 4096,
+            5 * chunk_sz + 30 * 1024, // straddles 32 KiB sub-chunk boundary!
+            0,                        // header sniff
+            6 * chunk_sz + 200_000,
+            chunk_sz + 16_384,
+            4 * chunk_sz + 300_000,
+            3 * chunk_sz + 8192,
+        ];
+        for &off in &seek_offsets {
+            let mut buf = vec![0u8; 8 * 1024];
+            let n = cache
+                .read_at(99, "/video.mp4", file_len as u64, off as u64, &mut buf, &tracker)
+                .unwrap();
+            assert_eq!(n, buf.len());
+            assert_eq!(&buf[..], &payload[off..off + buf.len()]);
+            cache.core.store.lock().unwrap().assert_invariants();
+        }
+
+        let (sub_fetches, full_fetches) = cache.adaptive_stats();
+        let wire_bytes = backend.read_bytes.load(Ordering::SeqCst);
+        // 7 single-sub-chunk seeks + 1 boundary-straddling seek (2 sub-chunks) = 9 * 32 KiB = 288 KiB
+        // vs 8 * 512 KiB = 4 MiB without sub-chunking (14x reduction!)
+        assert_eq!(sub_fetches, 9, "expected 9 sub-chunk fetches");
+        assert_eq!(full_fetches, 0, "cold random seeks must not fetch full chunks");
+        assert_eq!(wire_bytes, (9 * sub_sz) as u64);
+        assert_eq!(cache.stats().3, 0, "cold random seeks must trigger 0 prefetches");
+
+        // 2. Now switch to sequential streaming from offset 0 in 16 KiB steps -> must promote
+        //    to full chunks, evict overlapping sub-chunks with 0 byte drift, and engage Read-ahead!
+        let seq_tracker = SeqReadTracker::new();
+        let mut reconstructed = Vec::with_capacity(file_len);
+        let mut pos = 0usize;
+        while pos < file_len {
+            let mut step = vec![0u8; 16 * 1024];
+            let n = cache
+                .read_at(
+                    99,
+                    "/video.mp4",
+                    file_len as u64,
+                    pos as u64,
+                    &mut step,
+                    &seq_tracker,
+                )
+                .unwrap();
+            assert!(n > 0);
+            reconstructed.extend_from_slice(&step[..n]);
+            pos += n;
+            assert!(cache.current_cached_bytes() <= 2 * chunk_sz);
+            cache.core.store.lock().unwrap().assert_invariants();
+        }
+        assert_eq!(reconstructed, payload);
+
+        let (_sub_after, full_after) = cache.adaptive_stats();
+        assert!(
+            full_after >= 7,
+            "sequential stream must promote to full chunks (got full_fetches={full_after})"
+        );
+
+        drop(cache);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lru_store_sub_chunk_promotion_eviction_and_write_through_invariants() {
+        let chunk_sz = 256 * 1024;
+        let max_bytes = 512 * 1024; // exactly 2 full chunks
+        let mut store = LruStore::new(chunk_sz, max_bytes);
+        let g0 = store.current_generation(1);
+
+        // Insert 3 sub-chunks inside chunk 0 of file 1 (3 * 32 KiB = 96 KiB)
+        for idx in 0..3u64 {
+            assert!(store.insert(
+                CacheBlockKey {
+                    file_id: 1,
+                    generation: g0,
+                    start_offset: idx * 32 * 1024,
+                    is_full: false,
+                },
+                Arc::new(vec![idx as u8; 32 * 1024]),
+            ));
+            store.assert_invariants();
+        }
+        assert_eq!(store.current_bytes, 96 * 1024);
+
+        // Also fill file 2 with a full chunk (256 KiB); total = 352 KiB <= 512 KiB
+        let g2 = store.current_generation(2);
+        assert!(store.insert(
+            CacheBlockKey {
+                file_id: 2,
+                generation: g2,
+                start_offset: 0,
+                is_full: true,
+            },
+            Arc::new(vec![0xBB; chunk_sz]),
+        ));
+        store.assert_invariants();
+        assert_eq!(store.current_bytes, 96 * 1024 + chunk_sz);
+
+        // Promote file 1 chunk 0 to full chunk (256 KiB):
+        // MUST drop all 3 overlapping sub-chunks BEFORE LRU eviction so file 2 is NOT evicted!
+        assert!(store.insert(
+            CacheBlockKey {
+                file_id: 1,
+                generation: g0,
+                start_offset: 0,
+                is_full: true,
+            },
+            Arc::new(vec![0xAA; chunk_sz]),
+        ));
+        store.assert_invariants();
+        assert_eq!(store.current_bytes, 2 * chunk_sz);
+        assert!(
+            store.contains(&CacheBlockKey {
+                file_id: 2,
+                generation: g2,
+                start_offset: 0,
+                is_full: true,
+            }),
+            "promoting overlapping sub-chunks must not unnecessarily evict unrelated chunks"
+        );
+
+        // Late-arriving sub-chunk under an already-cached full chunk must be ignored
+        assert!(!store.insert(
+            CacheBlockKey {
+                file_id: 1,
+                generation: g0,
+                start_offset: 64 * 1024,
+                is_full: false,
+            },
+            Arc::new(vec![0xCC; 32 * 1024]),
+        ));
+        store.assert_invariants();
+
+        // Small-file Write-Through advances generation and blocks stale pre-flush reads
+        let g_small = store.invalidate_file(7);
+        let post_wt_gen = store
+            .put_complete_small_file(7, g_small, Arc::new(vec![0x55; 16 * 1024]))
+            .expect("write-through insert should succeed on matching generation");
+        assert!(post_wt_gen > g_small);
+        store.assert_invariants();
+
+        // Pre-flush stale read at `g_small` must be rejected
+        assert!(!store.insert(
+            CacheBlockKey {
+                file_id: 7,
+                generation: g_small,
+                start_offset: 0,
+                is_full: true,
+            },
+            Arc::new(vec![0x00; 16 * 1024]),
+        ));
+        // Wrong expected_generation write-through must be rejected
+        assert!(store
+            .put_complete_small_file(7, g_small, Arc::new(vec![0x99; 16 * 1024]))
+            .is_none());
+        store.assert_invariants();
+    }
+
+    #[test]
+    fn clear_all_resets_bytes_and_rejects_stale_generations() {
+        let mut store = LruStore::new(256 * 1024, 1024 * 1024);
+        let g0 = store.current_generation(7);
+        store.insert(
+            CacheBlockKey {
+                file_id: 7,
+                generation: g0,
+                start_offset: 0,
+                is_full: true,
+            },
+            Arc::new(vec![1u8; 4096]),
+        );
+        assert_eq!(store.current_bytes, 4096);
+        store.assert_invariants();
+
+        store.clear_all();
+        assert_eq!(store.current_bytes, 0);
+        assert!(store.current_generation(7) > g0);
+        store.assert_invariants();
+
+        // Stale pre-clear generation insert must be ignored
+        store.insert(
+            CacheBlockKey {
+                file_id: 7,
+                generation: g0,
+                start_offset: 0,
+                is_full: true,
+            },
+            Arc::new(vec![2u8; 4096]),
+        );
+        assert_eq!(store.current_bytes, 0);
+        store.assert_invariants();
+    }
+}

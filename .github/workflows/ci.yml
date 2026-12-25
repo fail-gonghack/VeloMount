@@ -1,0 +1,63 @@
+# Copyright 2026 VeloMount Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-windows:
+    name: Build, Test, Clippy, Audit & Package (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC developer environment (for rc.exe resource embedding)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install stable Rust toolchain + clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify permissive-only licenses, #![forbid(unsafe_code)], and WinFsp FLOSS notices
+        shell: pwsh
+        run: ./scripts/check-licenses-and-safety.ps1
+
+      - name: Run Clippy across all workspace targets (-D warnings)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release velomount.exe
+        shell: pwsh
+        run: cargo build --release --locked -p velomount-app
+
+      - name: Package dry-run (Portable ZIP + Inno Setup EXE + SHA256SUMS)
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -SkipBuild -RequireInstaller
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: velomount-windows-x64-ci
+          path: dist/*
+          retention-days: 7

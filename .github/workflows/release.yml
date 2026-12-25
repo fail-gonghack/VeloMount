@@ -1,0 +1,120 @@
+# Copyright 2026 VeloMount Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to dry-run package (e.g. v0.1.0; does not publish a GitHub Release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC developer environment (for rc.exe resource embedding)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install stable Rust toolchain + clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate release version
+        id: ver
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Path Cargo.toml -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $crateVer = $Matches[1]
+          $rawTag = if ("${{ github.event_name }}" -eq "push") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$crateVer"
+          }
+          $tagVer = $rawTag.TrimStart('v')
+          if ("${{ github.event_name }}" -eq "push" -and $tagVer -ne $crateVer) {
+            throw "Git tag '$rawTag' does not match workspace Cargo.toml version '$crateVer'"
+          }
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$crateVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version: $crateVer (tag: $rawTag)"
+
+      - name: Verify permissive-only licenses, #![forbid(unsafe_code)], and WinFsp FLOSS notices
+        shell: pwsh
+        run: ./scripts/check-licenses-and-safety.ps1
+
+      - name: Run Clippy across all workspace targets (-D warnings)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release velomount.exe
+        shell: pwsh
+        run: cargo build --release --locked -p velomount-app
+
+      - name: Package Portable ZIP, Inno Setup Installer, and SHA256SUMS.txt
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -Version "${{ steps.ver.outputs.version }}" -SkipBuild -RequireInstaller
+
+      - name: Upload release artifacts for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: velomount-v${{ steps.ver.outputs.version }}-windows-x64
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: VeloMount ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/velomount-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/velomount-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            dist/SHA256SUMS.txt
+          body: |
+            ## VeloMount ${{ steps.ver.outputs.tag }} (Windows x64)
+
+            Ultra-lightweight, ad-free, open-source (`Apache-2.0`) Windows remote storage mounter with ~3.4 MiB tray-resident memory and anti-freeze Explorer caching.
+
+            ### Prerequisite: WinFsp Runtime
+            VeloMount dynamically loads the user-installed [WinFsp](https://winfsp.dev/rel/) runtime at run time and does not bundle WinFsp binaries.
+            ```powershell
+            winget install -e --id WinFsp.WinFsp
+            ```
+
+            ### Downloads
+            - **`velomount-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip`** — Portable archive (extract and run `velomount.exe`, no installation required)
+            - **`velomount-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe`** — Standard Windows installer (per-user by default, no admin UAC required)
+            - **`SHA256SUMS.txt`** — SHA-256 checksums (`Get-FileHash <file> -Algorithm SHA256`)
+
+            > **Windows SmartScreen Note:** Early open-source builds are not EV code-signed yet. Verify the downloaded file against `SHA256SUMS.txt`, then select **More info → Run anyway** if SmartScreen prompts.
+
+            ### Acknowledgments
+            > WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)

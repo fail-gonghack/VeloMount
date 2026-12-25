@@ -1,0 +1,17 @@
+[package]
+name = "velomount-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Lightweight Win32 system tray and on-demand settings GUI for VeloMount"
+
+[[bin]]
+name = "velomount"
+path = "src/main.rs"
+
+[dependencies]
+velomount-core = { path = "../velomount-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

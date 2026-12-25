@@ -1,0 +1,716 @@
+// Copyright 2026 VeloMount Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Profile configuration storage (`%APPDATA%\VeloMount\profiles.json`) with
+//! Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) secret encryption.
+
+use core::ffi::c_void;
+use core::ptr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use velomount_core::SecretString;
+
+static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_profile_id() -> String {
+    let ts = velomount_core::winfsp_dl::now_filetime();
+    let seq = PROFILE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("prof-{ts}-{seq}")
+}
+
+use crate::win32_ui::{
+    CryptProtectData, CryptUnprotectData, LocalFree, CRYPTPROTECT_UI_FORBIDDEN, DATA_BLOB,
+};
+
+const DPAPI_ENTROPY: &[u8] = b"VeloMount::DPAPI::Credential::v1";
+
+/// Backend protocol choice for a drive profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfileBackendKind {
+    Sftp,
+    Ftp,
+    WebDav,
+    Smb,
+    Nfs,
+    HttpDir,
+    S3,
+    GoogleDrive,
+    OneDrive,
+    LocalFolder,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_s3_region() -> String {
+    String::from("us-east-1")
+}
+
+fn default_ftp_port() -> u16 {
+    21
+}
+
+fn default_smb_port() -> u16 {
+    445
+}
+
+fn default_nfs_port() -> u16 {
+    2049
+}
+
+fn default_uid_gid() -> u32 {
+    1000
+}
+
+/// TLS certificate verification mode for HTTPS / WebDAVS / FTPS / S3 / HTTP-Dir remotes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TlsTrustKind {
+    /// OpenSSH `accept-new` style TOFU: trusts standard WebPKI roots, and for LAN self-signed
+    /// certificates pins `SHA256:<base64>` in `%APPDATA%\VeloMount\known_tls_certs` on first connect.
+    #[default]
+    TrustOnFirstUse,
+    /// Strict OS root CA store validation only (rejects self-signed LAN certificates).
+    SystemRoots,
+    /// Explicit pinned server leaf certificate SHA-256 fingerprint (`SHA256:<base64>` or hex).
+    PinSha256,
+}
+
+/// FTP transport security mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FtpSecurityKind {
+    /// Explicit FTPS (`AUTH TLS` + `PROT P` on port 21, recommended).
+    #[default]
+    ExplicitTls,
+    /// Implicit FTPS (immediate TLS on port 990).
+    ImplicitTls,
+    /// Unencrypted FTP (port 21, legacy LAN routers/devices only).
+    Plain,
+}
+
+/// SFTP authentication mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SftpAuthKind {
+    Password,
+    PrivateKeyFile,
+    /// Multi-line PEM / OpenSSH private key pasted directly and encrypted via Windows DPAPI.
+    InlinePrivateKey,
+}
+
+/// SFTP host-key verification mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostKeyMode {
+    /// OpenSSH `accept-new` style TOFU stored in `%APPDATA%\VeloMount\known_hosts`.
+    TrustOnFirstUse,
+    /// Strict `known_hosts` verification (rejects unknown hosts & changed keys).
+    StrictKnownHosts,
+    /// Explicit pinned `"SHA256:..."` fingerprint.
+    PinSha256,
+}
+
+/// Persisted remote drive profile.
+///
+/// Plaintext passwords/passphrases are NEVER serialized; only `encrypted_secret_hex`
+/// encrypted under the current Windows user's DPAPI logon key is written to disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DriveProfile {
+    pub id: String,
+    pub name: String,
+    pub backend_kind: ProfileBackendKind,
+    /// `"*"` for automatic drive letter assignment, or `"X:"` .. `"Z:"`.
+    pub drive_letter: String,
+    pub volume_label: String,
+    pub auto_mount: bool,
+    /// Mount volume strictly read-only (`FSP_VOL_READ_ONLY_VOLUME` + `VeloVfsConfig::read_only`).
+    #[serde(default)]
+    pub read_only: bool,
+
+    // SFTP settings
+    pub sftp_host: String,
+    pub sftp_port: u16,
+    pub sftp_user: String,
+    pub sftp_auth_kind: SftpAuthKind,
+    pub sftp_key_path: String,
+    /// Hex-encoded Windows DPAPI ciphertext for an inline pasted SSH private key (PEM/OpenSSH).
+    #[serde(default)]
+    pub encrypted_inline_key_hex: String,
+    /// Hex-encoded Windows DPAPI ciphertext for the password, private-key passphrase,
+    /// S3 Secret Access Key, WebDAV password, or Cloud OAuth2 Access Token.
+    pub encrypted_secret_hex: String,
+    pub host_key_mode: HostKeyMode,
+    pub host_key_value: String,
+    pub remote_root: String,
+    /// Low-spec remote SFTP server mode (`ChaCha20-Poly1305` priority + 1 Data TCP session + 2 MiB window).
+    #[serde(default)]
+    pub sftp_low_spec_server: bool,
+
+    // WebDAV settings (Nextcloud, ownCloud, Synology/QNAP NAS)
+    #[serde(default)]
+    pub webdav_endpoint: String,
+    #[serde(default)]
+    pub webdav_user: String,
+    #[serde(default = "default_true")]
+    pub webdav_disable_depth_infinity: bool,
+
+    // Shared LAN / HTTPS TLS certificate trust policy (WebDAVS, FTPS, S3, HTTP-Dir)
+    #[serde(default)]
+    pub tls_trust_mode: TlsTrustKind,
+    #[serde(default)]
+    pub tls_pin_sha256: String,
+
+    // FTP / FTPS settings
+    #[serde(default)]
+    pub ftp_host: String,
+    #[serde(default = "default_ftp_port")]
+    pub ftp_port: u16,
+    #[serde(default)]
+    pub ftp_user: String,
+    #[serde(default)]
+    pub ftp_security: FtpSecurityKind,
+    #[serde(default)]
+    pub ftp_force_cp949: bool,
+
+    // SMB2 / SMB3 user-space settings (supports custom non-445 ports & isolated accounts)
+    #[serde(default)]
+    pub smb_host: String,
+    #[serde(default = "default_smb_port")]
+    pub smb_port: u16,
+    #[serde(default)]
+    pub smb_share: String,
+    #[serde(default)]
+    pub smb_user: String,
+    #[serde(default)]
+    pub smb_domain: String,
+
+    // NFS v3 user-space settings
+    #[serde(default)]
+    pub nfs_host: String,
+    #[serde(default = "default_nfs_port")]
+    pub nfs_port: u16,
+    #[serde(default)]
+    pub nfs_mount_port: u16,
+    #[serde(default = "default_uid_gid")]
+    pub nfs_uid: u32,
+    #[serde(default = "default_uid_gid")]
+    pub nfs_gid: u32,
+
+    // HTTP / HTTPS Read-Only Autoindex Web Directory settings
+    #[serde(default)]
+    pub http_endpoint: String,
+    #[serde(default)]
+    pub http_user: String,
+
+    // S3-compatible settings (AWS S3, Cloudflare R2, MinIO, Backblaze B2)
+    #[serde(default)]
+    pub s3_endpoint: String,
+    #[serde(default)]
+    pub s3_bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default)]
+    pub s3_access_key_id: String,
+    #[serde(default)]
+    pub s3_virtual_host_style: bool,
+
+    // Cloud Drive OAuth2 settings (Google Drive, Microsoft OneDrive)
+    #[serde(default)]
+    pub cloud_client_id: String,
+    /// Optional Google Shared Drive ID (empty for My Drive).
+    #[serde(default)]
+    pub cloud_drive_id: String,
+    /// Hex-encoded Windows DPAPI ciphertext for OAuth2 refresh_token.
+    #[serde(default)]
+    pub encrypted_oauth_refresh_token_hex: String,
+    /// Hex-encoded Windows DPAPI ciphertext for OAuth2 client_secret.
+    #[serde(default)]
+    pub encrypted_oauth_client_secret_hex: String,
+
+    // Local folder settings (for testing / local staged caching)
+    pub local_backing_path: String,
+    pub local_staged_mode: bool,
+
+    // Cache & anti-freezing limits
+    pub chunk_size_mib: usize,
+    pub max_cache_mib: usize,
+    pub max_concurrent_reads: usize,
+}
+
+impl Default for DriveProfile {
+    fn default() -> Self {
+        let detected_key = default_ssh_key_path();
+        let default_auth = if detected_key.is_empty() {
+            SftpAuthKind::Password
+        } else {
+            SftpAuthKind::PrivateKeyFile
+        };
+        Self {
+            id: next_profile_id(),
+            name: String::from("새 원격 드라이브"),
+            backend_kind: ProfileBackendKind::Sftp,
+            drive_letter: String::from("*"),
+            volume_label: String::from("VeloDrive"),
+            auto_mount: false,
+            read_only: false,
+            sftp_host: String::new(),
+            sftp_port: 22,
+            sftp_user: String::new(),
+            sftp_auth_kind: default_auth,
+            sftp_key_path: detected_key,
+            encrypted_inline_key_hex: String::new(),
+            encrypted_secret_hex: String::new(),
+            host_key_mode: HostKeyMode::TrustOnFirstUse,
+            host_key_value: default_known_hosts_path().to_string_lossy().into_owned(),
+            remote_root: String::from("/"),
+            sftp_low_spec_server: false,
+            webdav_endpoint: String::new(),
+            webdav_user: String::new(),
+            webdav_disable_depth_infinity: true,
+            tls_trust_mode: TlsTrustKind::TrustOnFirstUse,
+            tls_pin_sha256: String::new(),
+            ftp_host: String::new(),
+            ftp_port: default_ftp_port(),
+            ftp_user: String::new(),
+            ftp_security: FtpSecurityKind::ExplicitTls,
+            ftp_force_cp949: false,
+            smb_host: String::new(),
+            smb_port: default_smb_port(),
+            smb_share: String::new(),
+            smb_user: String::new(),
+            smb_domain: String::new(),
+            nfs_host: String::new(),
+            nfs_port: default_nfs_port(),
+            nfs_mount_port: 0,
+            nfs_uid: default_uid_gid(),
+            nfs_gid: default_uid_gid(),
+            http_endpoint: String::new(),
+            http_user: String::new(),
+            s3_endpoint: String::new(),
+            s3_bucket: String::new(),
+            s3_region: default_s3_region(),
+            s3_access_key_id: String::new(),
+            s3_virtual_host_style: false,
+            cloud_client_id: String::new(),
+            cloud_drive_id: String::new(),
+            encrypted_oauth_refresh_token_hex: String::new(),
+            encrypted_oauth_client_secret_hex: String::new(),
+            local_backing_path: String::new(),
+            local_staged_mode: false,
+            chunk_size_mib: 4,
+            max_cache_mib: 256,
+            max_concurrent_reads: 8,
+        }
+    }
+}
+
+impl DriveProfile {
+    /// Encrypts `plaintext` with Windows DPAPI and updates `encrypted_secret_hex`.
+    pub fn set_secret_plaintext(&mut self, plaintext: &str) -> Result<(), String> {
+        if plaintext.is_empty() {
+            self.encrypted_secret_hex.clear();
+            return Ok(());
+        }
+        let cipher = dpapi_encrypt(plaintext.as_bytes())?;
+        self.encrypted_secret_hex = hex_encode(&cipher);
+        Ok(())
+    }
+
+    /// Decrypts `encrypted_secret_hex` into a memory-zeroizing `SecretString`.
+    pub fn decrypt_secret(&self) -> Result<Option<SecretString>, String> {
+        if self.encrypted_secret_hex.trim().is_empty() {
+            return Ok(None);
+        }
+        let bytes = hex_decode(self.encrypted_secret_hex.trim())?;
+        dpapi_decrypt(&bytes).map(Some)
+    }
+
+    pub fn has_saved_secret(&self) -> bool {
+        !self.encrypted_secret_hex.trim().is_empty()
+    }
+
+    /// Encrypts a pasted PEM / OpenSSH private key with Windows DPAPI.
+    pub fn set_inline_key_plaintext(&mut self, pem: &str) -> Result<(), String> {
+        let trimmed = pem.trim();
+        if trimmed.is_empty() {
+            self.encrypted_inline_key_hex.clear();
+            return Ok(());
+        }
+        let cipher = dpapi_encrypt(trimmed.as_bytes())?;
+        self.encrypted_inline_key_hex = hex_encode(&cipher);
+        Ok(())
+    }
+
+    /// Decrypts `encrypted_inline_key_hex` into a memory-zeroizing `SecretString`.
+    pub fn decrypt_inline_key(&self) -> Result<Option<SecretString>, String> {
+        if self.encrypted_inline_key_hex.trim().is_empty() {
+            return Ok(None);
+        }
+        let bytes = hex_decode(self.encrypted_inline_key_hex.trim())?;
+        dpapi_decrypt(&bytes).map(Some)
+    }
+
+    pub fn has_saved_inline_key(&self) -> bool {
+        !self.encrypted_inline_key_hex.trim().is_empty()
+    }
+
+    /// Encrypts an OAuth2 refresh token with Windows DPAPI.
+    pub fn set_oauth_refresh_token_plaintext(&mut self, token: &str) -> Result<(), String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            self.encrypted_oauth_refresh_token_hex.clear();
+            return Ok(());
+        }
+        let cipher = dpapi_encrypt(trimmed.as_bytes())?;
+        self.encrypted_oauth_refresh_token_hex = hex_encode(&cipher);
+        Ok(())
+    }
+
+    /// Decrypts `encrypted_oauth_refresh_token_hex` into a memory-zeroizing `SecretString`.
+    pub fn decrypt_oauth_refresh_token(&self) -> Result<Option<SecretString>, String> {
+        if self.encrypted_oauth_refresh_token_hex.trim().is_empty() {
+            return Ok(None);
+        }
+        let bytes = hex_decode(self.encrypted_oauth_refresh_token_hex.trim())?;
+        dpapi_decrypt(&bytes).map(Some)
+    }
+
+    pub fn has_saved_oauth_refresh_token(&self) -> bool {
+        !self.encrypted_oauth_refresh_token_hex.trim().is_empty()
+    }
+
+    /// Encrypts an OAuth2 client secret with Windows DPAPI.
+    pub fn set_oauth_client_secret_plaintext(&mut self, secret: &str) -> Result<(), String> {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            self.encrypted_oauth_client_secret_hex.clear();
+            return Ok(());
+        }
+        let cipher = dpapi_encrypt(trimmed.as_bytes())?;
+        self.encrypted_oauth_client_secret_hex = hex_encode(&cipher);
+        Ok(())
+    }
+
+    /// Decrypts `encrypted_oauth_client_secret_hex` into a memory-zeroizing `SecretString`.
+    pub fn decrypt_oauth_client_secret(&self) -> Result<Option<SecretString>, String> {
+        if self.encrypted_oauth_client_secret_hex.trim().is_empty() {
+            return Ok(None);
+        }
+        let bytes = hex_decode(self.encrypted_oauth_client_secret_hex.trim())?;
+        dpapi_decrypt(&bytes).map(Some)
+    }
+
+    pub fn has_saved_oauth_client_secret(&self) -> bool {
+        !self.encrypted_oauth_client_secret_hex.trim().is_empty()
+    }
+
+    /// Clones this profile with a fresh unique ID, `"(복사본)"` name suffix, and `"*"` auto drive letter
+    /// while preserving all DPAPI-encrypted credentials and backend settings.
+    pub fn duplicate_with_new_id(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = next_profile_id();
+        copy.name = format!("{} (복사본)", self.name.trim());
+        copy.drive_letter = String::from("*");
+        copy.auto_mount = false;
+        copy
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub profiles: Vec<DriveProfile>,
+    /// Show tray balloon notifications (`NIF_INFO`) on mount events and background upload failures.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            notifications_enabled: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load_default() -> Self {
+        let p = default_config_path();
+        Self::load_from(&p).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let txt = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&txt).map_err(|e| e.to_string())
+    }
+
+    pub fn save_default(&self) -> Result<(), String> {
+        let p = default_config_path();
+        self.save_to(&p)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(path, json).map_err(|e| e.to_string())
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("VeloMount")
+}
+
+pub fn default_config_path() -> PathBuf {
+    app_data_dir().join("profiles.json")
+}
+
+pub fn default_known_hosts_path() -> PathBuf {
+    app_data_dir().join("known_hosts")
+}
+
+pub fn default_known_tls_certs_path() -> PathBuf {
+    app_data_dir().join("known_tls_certs")
+}
+
+fn default_ssh_key_path() -> String {
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let ssh_dir = PathBuf::from(&home).join(".ssh");
+        for candidate in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let p = ssh_dir.join(candidate);
+            if p.is_file() {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+// ─── Windows DPAPI Encryption & Zeroizing Decryption ─────────────────────────
+
+pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let in_blob = DATA_BLOB {
+        cb_data: plaintext.len() as u32,
+        pb_data: plaintext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = DATA_BLOB {
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DATA_BLOB {
+        cb_data: 0,
+        pb_data: ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            ptr::null(),
+            &entropy_blob,
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err(String::from("Windows DPAPI CryptProtectData failed"));
+    }
+
+    let result = unsafe {
+        core::slice::from_raw_parts(out_blob.pb_data as *const u8, out_blob.cb_data as usize)
+            .to_vec()
+    };
+    unsafe {
+        LocalFree(out_blob.pb_data as *mut c_void);
+    }
+    Ok(result)
+}
+
+pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<SecretString, String> {
+    let in_blob = DATA_BLOB {
+        cb_data: ciphertext.len() as u32,
+        pb_data: ciphertext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = DATA_BLOB {
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DATA_BLOB {
+        cb_data: 0,
+        pb_data: ptr::null_mut(),
+    };
+
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            ptr::null_mut(),
+            &entropy_blob,
+            ptr::null_mut(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err(String::from("Windows DPAPI CryptUnprotectData failed"));
+    }
+
+    let len = out_blob.cb_data as usize;
+    let slice = unsafe { core::slice::from_raw_parts_mut(out_blob.pb_data, len) };
+    let utf8_res = core::str::from_utf8(slice).map(SecretString::new);
+
+    // Volatile zero-fill the Win32 LocalAlloc plaintext buffer BEFORE calling LocalFree!
+    for byte in slice.iter_mut() {
+        unsafe {
+            ptr::write_volatile(byte, 0);
+        }
+    }
+    unsafe {
+        LocalFree(out_blob.pb_data as *mut c_void);
+    }
+
+    utf8_res.map_err(|_| String::from("decrypted DPAPI secret is not valid UTF-8"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(String::from("invalid odd-length hex secret"));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = from_hex_nibble(pair[0]).ok_or_else(|| String::from("invalid hex digit"))?;
+        let lo = from_hex_nibble(pair[1]).ok_or_else(|| String::from("invalid hex digit"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+const fn from_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_encrypts_secret_and_never_persists_plaintext_in_json() {
+        let mut prof = DriveProfile {
+            name: String::from("Prod SFTP"),
+            ..DriveProfile::default()
+        };
+        prof.set_secret_plaintext("TopSecret!Sftp#2026").unwrap();
+
+        assert!(!prof.encrypted_secret_hex.is_empty());
+        assert!(!prof.encrypted_secret_hex.contains("TopSecret"));
+
+        let cfg = AppConfig {
+            profiles: vec![prof],
+            notifications_enabled: true,
+        };
+        let tmp_json = std::env::temp_dir().join(format!(
+            "velomount_dpapi_test_{}.json",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+        cfg.save_to(&tmp_json).unwrap();
+
+        let disk_raw = fs::read_to_string(&tmp_json).unwrap();
+        assert!(
+            !disk_raw.contains("TopSecret"),
+            "plaintext password must NEVER appear on disk"
+        );
+
+        let loaded = AppConfig::load_from(&tmp_json).unwrap();
+        let dec = loaded.profiles[0].decrypt_secret().unwrap().unwrap();
+        assert_eq!(dec.expose(), "TopSecret!Sftp#2026");
+
+        // Verify OAuth2 tokens DPAPI roundtrip & zero-plaintext + profile duplication
+        let mut gdrive = DriveProfile {
+            name: String::from("내 구글 드라이브"),
+            backend_kind: ProfileBackendKind::GoogleDrive,
+            drive_letter: String::from("G:"),
+            ..DriveProfile::default()
+        };
+        gdrive.set_secret_plaintext("ya29.access_secret_val").unwrap();
+        gdrive
+            .set_oauth_refresh_token_plaintext("1//refresh_secret_val")
+            .unwrap();
+        gdrive
+            .set_oauth_client_secret_plaintext("GOCSPX-client_secret_val")
+            .unwrap();
+
+        let dup = gdrive.duplicate_with_new_id();
+        assert_ne!(dup.id, gdrive.id);
+        assert_eq!(dup.name, "내 구글 드라이브 (복사본)");
+        assert_eq!(dup.drive_letter, "*");
+        assert_eq!(
+            dup.decrypt_oauth_refresh_token().unwrap().unwrap().expose(),
+            "1//refresh_secret_val"
+        );
+        assert_eq!(
+            dup.decrypt_oauth_client_secret().unwrap().unwrap().expose(),
+            "GOCSPX-client_secret_val"
+        );
+
+        let gjson = serde_json::to_string(&dup).unwrap();
+        assert!(!gjson.contains("access_secret_val"));
+        assert!(!gjson.contains("refresh_secret_val"));
+        assert!(!gjson.contains("client_secret_val"));
+
+        // Verify backward compatibility when legacy JSON omits `read_only`
+        let legacy_json = r#"{
+            "profiles": [{
+                "id": "legacy-1",
+                "name": "Legacy SFTP",
+                "backend_kind": "Sftp",
+                "drive_letter": "*",
+                "volume_label": "VeloDrive",
+                "auto_mount": false,
+                "sftp_host": "example.com",
+                "sftp_port": 22,
+                "sftp_user": "alice",
+                "sftp_auth_kind": "Password",
+                "sftp_key_path": "",
+                "encrypted_secret_hex": "",
+                "host_key_mode": "TrustOnFirstUse",
+                "host_key_value": "",
+                "remote_root": "/",
+                "local_backing_path": "",
+                "local_staged_mode": false,
+                "chunk_size_mib": 4,
+                "max_cache_mib": 256,
+                "max_concurrent_reads": 8
+            }]
+        }"#;
+        let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy_cfg.profiles[0].read_only);
+
+        let _ = fs::remove_file(&tmp_json);
+    }
+}

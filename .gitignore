@@ -1,0 +1,7 @@
+/target
+/dist
+/AGENTS.md
+/docs/internal/
+*.pdb
+Thumbs.db
+desktop.ini

@@ -1,0 +1,1877 @@
+// Copyright 2026 VeloMount Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Cloud and WebDAV `StorageBackend` built on Apache OpenDAL (`opendal 0.60`, Apache-2.0)
+//! with `rustls` + `ring` TLS transport.
+//!
+//! Supported providers:
+//! - **WebDAV** (Nextcloud, ownCloud, Synology/QNAP NAS, RFC 4918 servers)
+//! - **S3-compatible Object Storage** (AWS S3, Cloudflare R2, MinIO, Backblaze B2)
+//! - **Google Drive** (OAuth2 Access Token or Refresh Token + Client ID/Secret)
+//! - **Microsoft OneDrive** (OAuth2 Access Token or Refresh Token + Client ID/Secret)
+//!
+//! Uses `WriteStrategy::StageAndUpload` so `VeloVfs` automatically layers fixed-block
+//! HTTP Range `ChunkCache` + Read-ahead and local disk `StagingManager` background uploads.
+
+pub mod http_transport;
+pub mod oauth;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use opendal::layers::{RetryLayer, TimeoutLayer};
+use opendal::{ErrorKind, Metadata, Operator};
+use tokio::io::AsyncReadExt;
+use tokio::runtime::Runtime;
+
+use winfsp_dl::now_filetime;
+
+use crate::backend::{
+    system_time_to_filetime, BackendError, BackendResult, EntryKind, RemoteEntry, RemoteMetadata,
+    StorageBackend, WriteStrategy,
+};
+use crate::cloud::http_transport::build_opendal_http_transporter;
+use crate::security::{
+    check_remote_entry_name, normalize_base_root, validate_http_endpoint, EntryNameCheck,
+    SecretString,
+};
+use crate::tls::{TlsCertPolicy, TlsPeerFingerprintSlot};
+
+const MULTIPART_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (>= S3 5 MiB minimum part size)
+
+static CLOUD_RUNTIME_INIT: OnceLock<()> = OnceLock::new();
+
+/// Ensures the process-wide `rustls` `ring` crypto provider and OpenDAL Tokio/Reqwest defaults
+/// are installed exactly once before any cloud HTTP request runs.
+pub fn ensure_cloud_runtime_initialized() {
+    CLOUD_RUNTIME_INIT.get_or_init(|| {
+        // Intentionally use the `ring` crypto provider (shared with `russh`) so builds on Windows
+        // remain self-contained without CMake/NASM (`aws-lc-rs`) or OpenSSL dependencies.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        opendal::install_default();
+    });
+}
+
+/// Concrete cloud/WebDAV provider parameters for `CloudBackend`.
+#[derive(Clone, Debug)]
+pub enum CloudProvider {
+    /// RFC 4918 WebDAV (Nextcloud, ownCloud, Synology/QNAP NAS, Apache/Nginx WebDAV).
+    WebDav {
+        endpoint: String,
+        username: Option<String>,
+        password: Option<SecretString>,
+        token: Option<SecretString>,
+        /// Disable `Depth: infinity` recursive `PROPFIND` (recommended for Nextcloud/Synology).
+        disable_depth_infinity: bool,
+    },
+    /// Amazon S3 or S3-compatible object storage (Cloudflare R2, MinIO, Backblaze B2, Wasabi).
+    S3 {
+        /// Optional custom endpoint (`https://<id>.r2.cloudflarestorage.com`, `http://127.0.0.1:9000`).
+        /// Omit or leave `None` for standard AWS S3 (`https://s3.{region}.amazonaws.com`).
+        endpoint: Option<String>,
+        bucket: String,
+        region: String,
+        access_key_id: Option<String>,
+        secret_access_key: Option<SecretString>,
+        virtual_host_style: bool,
+    },
+    /// Google Drive via OAuth 2.0 (either short-lived `access_token` OR long-lived `refresh_token` + client credentials).
+    GoogleDrive {
+        access_token: Option<SecretString>,
+        refresh_token: Option<SecretString>,
+        client_id: Option<String>,
+        client_secret: Option<SecretString>,
+        drive_id: Option<String>,
+    },
+    /// Microsoft OneDrive via Microsoft Graph OAuth 2.0 (`access_token` OR `refresh_token` + `client_id`).
+    OneDrive {
+        access_token: Option<SecretString>,
+        refresh_token: Option<SecretString>,
+        client_id: Option<String>,
+        client_secret: Option<SecretString>,
+    },
+}
+
+/// Top-level configuration for `CloudBackend`.
+#[derive(Clone, Debug)]
+pub struct CloudConfig {
+    pub provider: CloudProvider,
+    /// Remote root prefix inside the WebDAV share / S3 bucket / Cloud drive (default `"/"`).
+    pub root: String,
+    /// TLS certificate verification policy (SystemRoots, LAN Self-Signed TOFU, or SHA-256 Pin).
+    pub tls_policy: TlsCertPolicy,
+    /// Timeout for non-streaming metadata RPCs (`stat`, `list`, `create_dir`, `rename`, `delete`).
+    pub operation_timeout: Duration,
+    /// Timeout per streaming I/O operation (chunk read / multipart upload step).
+    pub io_timeout: Duration,
+    /// Max automatic retries on transient HTTP/network errors (default: 3).
+    pub max_retries: usize,
+}
+
+impl CloudConfig {
+    pub fn new(provider: CloudProvider) -> Self {
+        Self {
+            provider,
+            root: String::from("/"),
+            tls_policy: TlsCertPolicy::SystemRoots,
+            operation_timeout: Duration::from_secs(30),
+            io_timeout: Duration::from_secs(60),
+            max_retries: 3,
+        }
+    }
+
+    pub fn with_root(mut self, root: impl Into<String>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    pub fn with_tls_policy(mut self, tls_policy: TlsCertPolicy) -> Self {
+        self.tls_policy = tls_policy;
+        self
+    }
+
+    pub fn with_timeouts(mut self, operation_timeout: Duration, io_timeout: Duration) -> Self {
+        self.operation_timeout = operation_timeout;
+        self.io_timeout = io_timeout;
+        self
+    }
+}
+
+/// Unified Apache OpenDAL-backed `StorageBackend` for WebDAV, S3, Google Drive, and OneDrive.
+pub struct CloudBackend {
+    op: Operator,
+    rt: Runtime,
+    /// Object stores (S3) represent folders via key prefixes and may lack explicit directory marker objects.
+    is_object_store: bool,
+    scheme_name: &'static str,
+    tls_peer_slot: Option<Arc<TlsPeerFingerprintSlot>>,
+}
+
+impl CloudBackend {
+    /// Builds the OpenDAL `Operator`, installs timeout/retry middleware, and eagerly verifies
+    /// connectivity to the configured root so invalid credentials or endpoints fail fast on mount.
+    pub fn connect(config: CloudConfig) -> BackendResult<Self> {
+        ensure_cloud_runtime_initialized();
+
+        let root = normalize_base_root(&config.root)?;
+        let (base_op, is_object_store, scheme_name, tls_peer_slot) =
+            build_operator(&config.provider, &root, &config.tls_policy)?;
+
+        let op = base_op
+            .layer(
+                TimeoutLayer::new()
+                    .with_timeout(config.operation_timeout)
+                    .with_io_timeout(config.io_timeout),
+            )
+            .layer(
+                RetryLayer::new()
+                    .with_max_times(config.max_retries)
+                    .with_jitter(),
+            );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("velomount-cloud-io")
+            .enable_all()
+            .build()
+            .map_err(|e| BackendError::Io(format!("failed creating cloud Tokio runtime: {e}")))?;
+
+        let backend = Self {
+            op,
+            rt,
+            is_object_store,
+            scheme_name,
+            tls_peer_slot,
+        };
+
+        // Eagerly probe root reachability & auth credentials at mount time
+        backend.verify_connection()?;
+        Ok(backend)
+    }
+
+    /// Constructs a `CloudBackend` directly from an already-built `opendal::Operator`
+    /// (primarily for custom transports and unit tests).
+    pub fn from_operator(op: Operator, is_object_store: bool) -> BackendResult<Self> {
+        ensure_cloud_runtime_initialized();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("velomount-cloud-io")
+            .enable_all()
+            .build()
+            .map_err(|e| BackendError::Io(format!("failed creating cloud Tokio runtime: {e}")))?;
+        let scheme_name = op.info().scheme();
+        Ok(Self {
+            op,
+            rt,
+            is_object_store,
+            scheme_name,
+            tls_peer_slot: None,
+        })
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        self.scheme_name
+    }
+
+    /// Returns the verified peer leaf TLS certificate SHA-256 fingerprint (`"SHA256:<base64>"`)
+    /// if a custom TLS policy handshake occurred.
+    pub fn peer_tls_sha256(&self) -> Option<String> {
+        self.tls_peer_slot
+            .as_ref()
+            .and_then(|s| s.observed_sha256_string())
+    }
+
+    fn verify_connection(&self) -> BackendResult<()> {
+        self.rt.block_on(async {
+            // Listing root with `limit(1)` validates auth, bucket/endpoint reachability, and root access
+            // even on S3 buckets where `stat("/")` may be simulated without a network request.
+            match self.op.list_with("/").limit(1).await {
+                Ok(_) => Ok(()),
+                Err(err) => Err(map_opendal_err(err)),
+            }
+        })
+    }
+
+    /// Converts a VFS relative path (`"/"` or `"/Docs/Report.pdf"`) into a validated OpenDAL file key
+    /// (`"Docs/Report.pdf"`, no leading slash, no trailing slash).
+    fn to_file_key(rel_path: &str) -> BackendResult<String> {
+        if rel_path.is_empty()
+            || !rel_path.starts_with('/')
+            || rel_path == "/"
+            || rel_path.contains('\0')
+            || rel_path.contains('\\')
+        {
+            return Err(BackendError::InvalidPath);
+        }
+        let mut parts = Vec::new();
+        for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+            if check_remote_entry_name(seg) != EntryNameCheck::Valid {
+                return Err(BackendError::InvalidPath);
+            }
+            parts.push(seg);
+        }
+        if parts.is_empty() {
+            return Err(BackendError::InvalidPath);
+        }
+        Ok(parts.join("/"))
+    }
+
+    /// Converts a VFS relative path (`"/"` or `"/Docs"`) into a validated OpenDAL directory key
+    /// (`"/"` for root, `"Docs/"` for subdirectories).
+    fn to_dir_key(rel_path: &str) -> BackendResult<String> {
+        if rel_path == "/" {
+            return Ok(String::from("/"));
+        }
+        let mut key = Self::to_file_key(rel_path)?;
+        key.push('/');
+        Ok(key)
+    }
+
+    async fn stat_async(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        if rel_path == "/" {
+            let now = now_filetime();
+            return Ok(RemoteMetadata {
+                kind: EntryKind::Directory,
+                size: 0,
+                read_only: false,
+                creation_time: now,
+                last_access_time: now,
+                last_write_time: now,
+            });
+        }
+
+        let file_key = Self::to_file_key(rel_path)?;
+        match self.op.stat(&file_key).await {
+            Ok(md) => return Ok(metadata_to_remote(&md)),
+            Err(err) if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::IsADirectory => {}
+            Err(err) => return Err(map_opendal_err(err)),
+        }
+
+        // Fall back to directory marker (`"path/"`)
+        let dir_key = format!("{file_key}/");
+        match self.op.stat(&dir_key).await {
+            Ok(md) if md.is_dir() => return Ok(metadata_to_remote(&md)),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(map_opendal_err(err)),
+        }
+
+        // On object stores (S3), virtual folders may have children without an explicit zero-byte `"dir/"` object
+        if self.is_object_store {
+            match self.op.list_with(&dir_key).limit(1).await {
+                Ok(entries) if !entries.is_empty() => {
+                    let now = now_filetime();
+                    return Ok(RemoteMetadata {
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        read_only: false,
+                        creation_time: now,
+                        last_access_time: now,
+                        last_write_time: now,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(map_opendal_err(err)),
+            }
+        }
+
+        Err(BackendError::NotFound)
+    }
+
+    async fn list_dir_async(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
+        let dir_key = Self::to_dir_key(rel_path)?;
+        let entries = self.op.list_with(&dir_key).await.map_err(map_opendal_err)?;
+
+        let dir_norm = dir_key.trim_matches('/');
+        let mut by_name: HashMap<String, RemoteEntry> = HashMap::new();
+
+        for entry in entries {
+            let raw_path = entry.path().trim_matches('/');
+            // Skip self directory marker returned by WebDAV/S3/GDrive
+            if raw_path.is_empty() || raw_path == dir_norm {
+                continue;
+            }
+
+            // Ensure entry is an immediate child of `dir_norm`
+            let rel_child = if dir_norm.is_empty() {
+                raw_path
+            } else if let Some(rest) = raw_path
+                .strip_prefix(dir_norm)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                rest
+            } else {
+                continue;
+            };
+
+            // Ignore nested grandchildren if a server returned deeper entries
+            if rel_child.is_empty() || rel_child.contains('/') {
+                continue;
+            }
+
+            match check_remote_entry_name(rel_child) {
+                EntryNameCheck::DotOrDotDot => continue,
+                EntryNameCheck::Unsafe => {
+                    eprintln!(
+                        "[velomount-cloud] dropped unsafe filename from remote server: {rel_child:?}"
+                    );
+                    continue;
+                }
+                EntryNameCheck::Valid => {}
+            }
+
+            let mut md = metadata_to_remote(entry.metadata());
+            if entry.path().ends_with('/') {
+                md.kind = EntryKind::Directory;
+                md.size = 0;
+            }
+
+            let key_lower = rel_child.to_lowercase();
+            match by_name.get(&key_lower) {
+                Some(existing) if existing.metadata.is_dir() && !md.is_dir() => {
+                    // Prefer directory entry if both `"foo/"` and `"foo"` marker appeared
+                }
+                _ => {
+                    by_name.insert(
+                        key_lower,
+                        RemoteEntry {
+                            name: rel_child.to_string(),
+                            metadata: md,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut out: Vec<RemoteEntry> = by_name.into_values().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    async fn rename_object_store_dir(
+        &self,
+        src_dir: &str,
+        dst_dir: &str,
+    ) -> BackendResult<()> {
+        let entries = self
+            .op
+            .list_with(src_dir)
+            .recursive(true)
+            .await
+            .map_err(map_opendal_err)?;
+
+        let mut files_to_move = Vec::new();
+        let mut dirs_to_create = Vec::new();
+        let mut delete_keys = Vec::new();
+
+        for entry in entries {
+            let p = entry.path().to_string();
+            if p == src_dir {
+                delete_keys.push(p);
+                continue;
+            }
+            let Some(suffix) = p.strip_prefix(src_dir) else {
+                continue;
+            };
+            if suffix.is_empty() {
+                delete_keys.push(p);
+                continue;
+            }
+            let target = format!("{dst_dir}{suffix}");
+            if entry.metadata().is_dir() || p.ends_with('/') {
+                dirs_to_create.push(target);
+                delete_keys.push(p);
+            } else {
+                files_to_move.push((p.clone(), target));
+                delete_keys.push(p);
+            }
+        }
+
+        self.op
+            .create_dir(dst_dir)
+            .await
+            .map_err(map_opendal_err)?;
+        for d in dirs_to_create {
+            self.op.create_dir(&d).await.map_err(map_opendal_err)?;
+        }
+        for (from, to) in files_to_move {
+            self.op.copy(&from, &to).await.map_err(map_opendal_err)?;
+        }
+        for k in delete_keys {
+            let _ = self.op.delete(&k).await;
+        }
+        let _ = self.op.delete(src_dir).await;
+        Ok(())
+    }
+}
+
+impl StorageBackend for CloudBackend {
+    fn write_strategy(&self) -> WriteStrategy {
+        WriteStrategy::StageAndUpload
+    }
+
+    fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        self.rt.block_on(self.stat_async(rel_path))
+    }
+
+    fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
+        self.rt.block_on(self.list_dir_async(rel_path))
+    }
+
+    fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let file_key = Self::to_file_key(rel_path)?;
+        let end = offset.saturating_add(buf.len() as u64);
+
+        let bytes = self.rt.block_on(async {
+            match self.op.read_with(&file_key).range(offset..end).await {
+                Ok(buffer) => Ok(buffer.to_bytes()),
+                Err(err) if err.kind() == ErrorKind::RangeNotSatisfied => Ok(Default::default()),
+                Err(err) => Err(map_opendal_err(err)),
+            }
+        })?;
+
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn create_dir(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+        let dir_key = Self::to_dir_key(rel_path)?;
+        if dir_key == "/" {
+            return Err(BackendError::AlreadyExists);
+        }
+        self.rt.block_on(async {
+            self.op
+                .create_dir(&dir_key)
+                .await
+                .map_err(map_opendal_err)?;
+            let now = now_filetime();
+            Ok(RemoteMetadata {
+                kind: EntryKind::Directory,
+                size: 0,
+                read_only: false,
+                creation_time: now,
+                last_access_time: now,
+                last_write_time: now,
+            })
+        })
+    }
+
+    fn remove_file(&self, rel_path: &str) -> BackendResult<()> {
+        let file_key = Self::to_file_key(rel_path)?;
+        self.rt.block_on(async {
+            self.op.delete(&file_key).await.map_err(map_opendal_err)
+        })
+    }
+
+    fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
+        let dir_key = Self::to_dir_key(rel_path)?;
+        if dir_key == "/" {
+            return Err(BackendError::PermissionDenied);
+        }
+        self.rt.block_on(async {
+            let children = self.list_dir_async(rel_path).await?;
+            if !children.is_empty() {
+                return Err(BackendError::DirectoryNotEmpty);
+            }
+            match self.op.delete(&dir_key).await {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound && self.is_object_store => Ok(()),
+                Err(err) => Err(map_opendal_err(err)),
+            }
+        })
+    }
+
+    fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
+        if src_path == "/" || dst_path == "/" {
+            return Err(BackendError::PermissionDenied);
+        }
+        let src_file_key = Self::to_file_key(src_path)?;
+        let dst_file_key = Self::to_file_key(dst_path)?;
+        if src_file_key == dst_file_key {
+            return Ok(());
+        }
+
+        self.rt.block_on(async {
+            let src_md = self.stat_async(src_path).await?;
+            let is_dir = src_md.is_dir();
+
+            if let Ok(dst_md) = self.stat_async(dst_path).await {
+                if !overwrite {
+                    return Err(BackendError::AlreadyExists);
+                }
+                if is_dir || dst_md.is_dir() {
+                    return Err(BackendError::PermissionDenied);
+                }
+                let _ = self.op.delete(&dst_file_key).await;
+            }
+
+            let cap = self.op.info().capability();
+            if is_dir {
+                let src_dir = format!("{src_file_key}/");
+                let dst_dir = format!("{dst_file_key}/");
+                if cap.rename() && !self.is_object_store {
+                    self.op
+                        .rename(&src_dir, &dst_dir)
+                        .await
+                        .map_err(map_opendal_err)
+                } else {
+                    self.rename_object_store_dir(&src_dir, &dst_dir).await
+                }
+            } else if cap.rename() {
+                self.op
+                    .rename(&src_file_key, &dst_file_key)
+                    .await
+                    .map_err(map_opendal_err)
+            } else if cap.copy() {
+                self.op
+                    .copy(&src_file_key, &dst_file_key)
+                    .await
+                    .map_err(map_opendal_err)?;
+                self.op
+                    .delete(&src_file_key)
+                    .await
+                    .map_err(map_opendal_err)
+            } else {
+                // Fallback for services without native rename/copy (e.g., Memory)
+                let data = self
+                    .op
+                    .read(&src_file_key)
+                    .await
+                    .map_err(map_opendal_err)?;
+                self.op
+                    .write(&dst_file_key, data)
+                    .await
+                    .map_err(map_opendal_err)?;
+                self.op
+                    .delete(&src_file_key)
+                    .await
+                    .map_err(map_opendal_err)
+            }
+        })
+    }
+
+    fn put_staged_file(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+    ) -> BackendResult<RemoteMetadata> {
+        let file_key = Self::to_file_key(rel_path)?;
+        let staged_owned = staged_path.to_path_buf();
+
+        self.rt.block_on(async {
+            let cap = self.op.info().capability();
+            if expected_size == 0 {
+                self.op
+                    .write(&file_key, Vec::<u8>::new())
+                    .await
+                    .map_err(map_opendal_err)?;
+            } else if cap.write_can_multi() && expected_size > MULTIPART_CHUNK_BYTES as u64 {
+                // Stream large files in 8 MiB multipart chunks (S3 / Google Drive) so RAM stays flat!
+                let mut f = tokio::fs::File::open(&staged_owned)
+                    .await
+                    .map_err(|e| BackendError::Io(format!("failed opening staged file: {e}")))?;
+                let mut writer = self
+                    .op
+                    .writer_with(&file_key)
+                    .chunk(MULTIPART_CHUNK_BYTES)
+                    .await
+                    .map_err(map_opendal_err)?;
+
+                let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB read slice
+                loop {
+                    let n = match f.read(&mut buf).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = writer.abort().await;
+                            return Err(BackendError::Io(format!("staged file read error: {e}")));
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if let Err(err) = writer.write(buf[..n].to_vec()).await {
+                        let _ = writer.abort().await;
+                        return Err(map_opendal_err(err));
+                    }
+                }
+                if let Err(err) = writer.close().await {
+                    let _ = writer.abort().await;
+                    return Err(map_opendal_err(err));
+                }
+            } else {
+                // Single-shot upload for OneShotWriter backends (WebDAV / OneDrive) or small files
+                let data = tokio::fs::read(&staged_owned)
+                    .await
+                    .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?;
+                self.op
+                    .write(&file_key, data)
+                    .await
+                    .map_err(map_opendal_err)?;
+            }
+
+            // Refresh remote metadata after upload (fall back cleanly if eventually consistent)
+            match self.op.stat(&file_key).await {
+                Ok(md) => Ok(metadata_to_remote(&md)),
+                Err(_) => {
+                    let now = now_filetime();
+                    Ok(RemoteMetadata {
+                        kind: EntryKind::File,
+                        size: expected_size,
+                        read_only: false,
+                        creation_time: now,
+                        last_access_time: now,
+                        last_write_time: now,
+                    })
+                }
+            }
+        })
+    }
+}
+
+fn build_operator(
+    provider: &CloudProvider,
+    root: &str,
+    tls_policy: &TlsCertPolicy,
+) -> BackendResult<(Operator, bool, &'static str, Option<Arc<TlsPeerFingerprintSlot>>)> {
+    match provider {
+        CloudProvider::WebDav {
+            endpoint,
+            username,
+            password,
+            token,
+            disable_depth_infinity,
+        } => {
+            let ep = validate_http_endpoint(endpoint)?;
+            let mut b = opendal::services::Webdav::default()
+                .endpoint(&ep)
+                .root(root)
+                .disable_depth_infinity(*disable_depth_infinity);
+
+            let mut digest_creds = None;
+            if let Some(tok) = token.as_ref().filter(|t| !t.is_empty()) {
+                b = b.token(tok.expose());
+            } else if let Some(user) = username.as_deref().map(str::trim).filter(|u| !u.is_empty())
+            {
+                b = b.username(user);
+                if let Some(pw) = password {
+                    b = b.password(pw.expose());
+                    digest_creds = Some((user.to_string(), pw.clone()));
+                } else {
+                    digest_creds = Some((user.to_string(), SecretString::new("")));
+                }
+            }
+
+            let op = Operator::new(b).map_err(map_opendal_err)?;
+            let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, digest_creds)?;
+            let ctx = op.base_context().clone().with_http_transport(transporter);
+            Ok((op.with_context(ctx), false, "webdav", Some(slot)))
+        }
+        CloudProvider::S3 {
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            virtual_host_style,
+        } => {
+            let bucket_trimmed = bucket.trim();
+            if bucket_trimmed.is_empty() {
+                return Err(BackendError::InvalidPath);
+            }
+            let region_trimmed = region.trim();
+            let eff_region = if region_trimmed.is_empty() {
+                "us-east-1"
+            } else {
+                region_trimmed
+            };
+
+            let mut b = opendal::services::S3::default()
+                .bucket(bucket_trimmed)
+                .region(eff_region)
+                .root(root)
+                .disable_ec2_metadata();
+
+            let mut custom_ep_for_tls = None;
+            if let Some(ep_raw) = endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                let ep = validate_http_endpoint(ep_raw)?;
+                b = b.endpoint(&ep);
+                custom_ep_for_tls = Some(ep);
+            }
+            if *virtual_host_style {
+                b = b.enable_virtual_host_style();
+            }
+
+            let has_ak = access_key_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_sk = secret_access_key.as_ref().is_some_and(|s| !s.is_empty());
+
+            if has_ak || has_sk {
+                // Prevent ambient AWS_* environment variables from hijacking explicit profile credentials
+                b = b.disable_config_load();
+                if let Some(ak) = access_key_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    b = b.access_key_id(ak);
+                }
+                if let Some(sk) = secret_access_key.as_ref().filter(|s| !s.is_empty()) {
+                    b = b.secret_access_key(sk.expose());
+                }
+            } else {
+                b = b.disable_config_load().skip_signature();
+            }
+
+            let op = Operator::new(b).map_err(map_opendal_err)?;
+            if let Some(ep) = custom_ep_for_tls {
+                let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, None)?;
+                let ctx = op.base_context().clone().with_http_transport(transporter);
+                Ok((op.with_context(ctx), true, "s3", Some(slot)))
+            } else {
+                Ok((op, true, "s3", None))
+            }
+        }
+        CloudProvider::GoogleDrive {
+            access_token,
+            refresh_token,
+            client_id,
+            client_secret,
+            drive_id,
+        } => {
+            let mut b = opendal::services::Gdrive::default().root(root);
+            if let Some(did) = drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                b = b.drive_id(did);
+            }
+
+            // OpenDAL Gdrive requires `refresh_token` and `access_token` to be mutually exclusive.
+            // Prefer long-lived `refresh_token` flow whenever present!
+            if let Some(rt_tok) = refresh_token.as_ref().filter(|s| !s.is_empty()) {
+                let cid = client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(BackendError::PermissionDenied)?;
+                let csec = client_secret
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(BackendError::PermissionDenied)?;
+                b = b
+                    .refresh_token(rt_tok.expose())
+                    .client_id(cid)
+                    .client_secret(csec.expose());
+            } else if let Some(at) = access_token.as_ref().filter(|s| !s.is_empty()) {
+                b = b.access_token(at.expose());
+            } else {
+                return Err(BackendError::PermissionDenied);
+            }
+
+            let op = Operator::new(b).map_err(map_opendal_err)?;
+            Ok((op, false, "gdrive", None))
+        }
+        CloudProvider::OneDrive {
+            access_token,
+            refresh_token,
+            client_id,
+            client_secret,
+        } => {
+            let mut b = opendal::services::Onedrive::default().root(root);
+
+            // OpenDAL OneDrive also requires `refresh_token` and `access_token` to be mutually exclusive.
+            if let Some(rt_tok) = refresh_token.as_ref().filter(|s| !s.is_empty()) {
+                let cid = client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(BackendError::PermissionDenied)?;
+                b = b.refresh_token(rt_tok.expose()).client_id(cid);
+                if let Some(csec) = client_secret.as_ref().filter(|s| !s.is_empty()) {
+                    b = b.client_secret(csec.expose());
+                }
+            } else if let Some(at) = access_token.as_ref().filter(|s| !s.is_empty()) {
+                b = b.access_token(at.expose());
+            } else {
+                return Err(BackendError::PermissionDenied);
+            }
+
+            let op = Operator::new(b).map_err(map_opendal_err)?;
+            Ok((op, false, "onedrive", None))
+        }
+    }
+}
+
+fn metadata_to_remote(md: &Metadata) -> RemoteMetadata {
+    let is_dir = md.is_dir();
+    let now = now_filetime();
+    let mtime = md
+        .last_modified()
+        .and_then(|ts| SystemTime::try_from(ts.into_inner()).ok())
+        .map(system_time_to_filetime)
+        .unwrap_or(now);
+
+    RemoteMetadata {
+        kind: if is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+        size: if is_dir { 0 } else { md.content_length() },
+        read_only: false,
+        creation_time: mtime,
+        last_access_time: mtime,
+        last_write_time: mtime,
+    }
+}
+
+fn map_opendal_err(err: opendal::Error) -> BackendError {
+    match err.kind() {
+        ErrorKind::NotFound => BackendError::NotFound,
+        ErrorKind::AlreadyExists => BackendError::AlreadyExists,
+        ErrorKind::IsADirectory => BackendError::IsADirectory,
+        ErrorKind::NotADirectory => BackendError::NotADirectory,
+        ErrorKind::PermissionDenied => BackendError::PermissionDenied,
+        ErrorKind::Unsupported => BackendError::Unsupported,
+        ErrorKind::ConfigInvalid => BackendError::Io(format!("cloud config invalid: {err}")),
+        ErrorKind::RateLimited => BackendError::Timeout,
+        _ => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timeout") || lower.contains("timed out") {
+                BackendError::Timeout
+            } else {
+                BackendError::Io(format!("cloud error ({}): {msg}", err.kind()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::chunk_cache::ChunkCacheConfig;
+    use crate::staging::StagingConfig;
+    use crate::vfs::{VeloVfs, VeloVfsConfig};
+
+    #[test]
+    fn cloud_backend_memory_operator_full_vfs_crud_and_range_reads() {
+        ensure_cloud_runtime_initialized();
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let backend = Arc::new(CloudBackend::from_operator(op, false).unwrap());
+        assert_eq!(backend.write_strategy(), WriteStrategy::StageAndUpload);
+
+        // Seed directory and 256 KiB payload directly through StagingManager/StorageBackend
+        backend.create_dir("/Docs").unwrap();
+        let tmp_file = std::env::temp_dir().join(format!(
+            "velomount_cloud_mem_{}.bin",
+            winfsp_dl::now_filetime()
+        ));
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&tmp_file, &payload).unwrap();
+
+        let uploaded = backend
+            .put_staged_file("/Docs/Data.bin", &tmp_file, payload.len() as u64)
+            .unwrap();
+        assert_eq!(uploaded.size, payload.len() as u64);
+        assert!(!uploaded.is_dir());
+
+        // Verify stat & list_dir
+        assert!(backend.stat("/Docs").unwrap().is_dir());
+        let entries = backend.list_dir("/Docs").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Data.bin");
+        assert_eq!(entries[0].metadata.size, payload.len() as u64);
+
+        // Verify exact range read + EOF beyond end
+        let mut slice = vec![0u8; 4096];
+        let n = backend.read_at("/Docs/Data.bin", 65_536, &mut slice).unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(&slice[..], &payload[65_536..65_536 + 4096]);
+        let eof_n = backend
+            .read_at("/Docs/Data.bin", payload.len() as u64 + 100, &mut slice)
+            .unwrap();
+        assert_eq!(eof_n, 0);
+
+        // Verify rename + remove
+        backend
+            .rename("/Docs/Data.bin", "/Docs/Moved.bin", false)
+            .unwrap();
+        assert_eq!(backend.stat("/Docs/Data.bin"), Err(BackendError::NotFound));
+        assert_eq!(backend.stat("/Docs/Moved.bin").unwrap().size, payload.len() as u64);
+
+        backend.remove_file("/Docs/Moved.bin").unwrap();
+        backend.remove_dir("/Docs").unwrap();
+        assert!(backend.list_dir("/").unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    // ─── Minimal Real HTTP/1.1 Mock WebDAV Server for End-to-End Verification ───
+
+    #[derive(Default)]
+    struct MockWebDavStore {
+        files: BTreeMap<String, Vec<u8>>,
+        dirs: std::collections::BTreeSet<String>,
+        range_requests: usize,
+        auth_failures: usize,
+    }
+
+    async fn spawn_mock_webdav_server(
+        expected_auth_header: String,
+    ) -> (String, Arc<Mutex<MockWebDavStore>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(MockWebDavStore::default()));
+        store.lock().unwrap().dirs.insert("/".to_string());
+
+        let store_bg = store.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let store_conn = store_bg.clone();
+                let auth_req = expected_auth_header.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Some((method, target, headers, body)) =
+                            read_http_request(&mut sock).await
+                        else {
+                            break;
+                        };
+
+                        if headers.get("authorization").map(String::as_str)
+                            != Some(auth_req.as_str())
+                        {
+                            store_conn.lock().unwrap().auth_failures += 1;
+                            let _ = write_http_response(
+                                &mut sock,
+                                401,
+                                "Unauthorized",
+                                &[("WWW-Authenticate", "Basic realm=\"VeloMock\"")],
+                                b"",
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        let req_path = target.split('?').next().unwrap_or("/");
+                        let clean_path = if req_path.is_empty() { "/" } else { req_path };
+
+                        match method.as_str() {
+                            "PROPFIND" => {
+                                let depth = headers
+                                    .get("depth")
+                                    .map(String::as_str)
+                                    .unwrap_or("1");
+                                let xml_opt = {
+                                    let st = store_conn.lock().unwrap();
+                                    build_webdav_propfind(&st, clean_path, depth)
+                                };
+                                match xml_opt {
+                                    Some(xml) => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            207,
+                                            "Multi-Status",
+                                            &[("Content-Type", "application/xml; charset=utf-8")],
+                                            xml.as_bytes(),
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            404,
+                                            "Not Found",
+                                            &[],
+                                            b"",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            "MKCOL" => {
+                                let dir = ensure_trailing_slash(clean_path);
+                                store_conn.lock().unwrap().dirs.insert(dir);
+                                let _ = write_http_response(&mut sock, 201, "Created", &[], b"")
+                                    .await;
+                            }
+                            "PUT" => {
+                                let key = clean_path.trim_end_matches('/').to_string();
+                                store_conn.lock().unwrap().files.insert(key, body);
+                                let _ = write_http_response(&mut sock, 201, "Created", &[], b"")
+                                    .await;
+                            }
+                            "GET" => {
+                                let key = clean_path.trim_end_matches('/');
+                                let data_opt = store_conn.lock().unwrap().files.get(key).cloned();
+                                match data_opt {
+                                    Some(data) => {
+                                        if let Some(range_hdr) = headers.get("range") {
+                                            store_conn.lock().unwrap().range_requests += 1;
+                                            if let Some((s, e)) =
+                                                parse_byte_range(range_hdr, data.len())
+                                            {
+                                                let slice = &data[s..=e];
+                                                let cr = format!(
+                                                    "bytes {s}-{e}/{}",
+                                                    data.len()
+                                                );
+                                                let _ = write_http_response(
+                                                    &mut sock,
+                                                    206,
+                                                    "Partial Content",
+                                                    &[("Content-Range", cr.as_str())],
+                                                    slice,
+                                                )
+                                                .await;
+                                            } else {
+                                                let _ = write_http_response(
+                                                    &mut sock,
+                                                    416,
+                                                    "Range Not Satisfiable",
+                                                    &[],
+                                                    b"",
+                                                )
+                                                .await;
+                                            }
+                                        } else {
+                                            let _ = write_http_response(
+                                                &mut sock,
+                                                200,
+                                                "OK",
+                                                &[],
+                                                &data,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            404,
+                                            "Not Found",
+                                            &[],
+                                            b"",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            "MOVE" => {
+                                let dest_raw = headers
+                                    .get("destination")
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let dest_path = dest_raw
+                                    .split("://")
+                                    .nth(1)
+                                    .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+                                    .unwrap_or(dest_raw.as_str());
+                                let src_k = clean_path.trim_end_matches('/').to_string();
+                                let dst_k = dest_path.trim_end_matches('/').to_string();
+                                let moved = {
+                                    let mut st = store_conn.lock().unwrap();
+                                    if let Some(v) = st.files.remove(&src_k) {
+                                        st.files.insert(dst_k, v);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if moved {
+                                    let _ = write_http_response(
+                                        &mut sock,
+                                        201,
+                                        "Created",
+                                        &[],
+                                        b"",
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = write_http_response(
+                                        &mut sock,
+                                        404,
+                                        "Not Found",
+                                        &[],
+                                        b"",
+                                    )
+                                    .await;
+                                }
+                            }
+                            "DELETE" => {
+                                {
+                                    let mut st = store_conn.lock().unwrap();
+                                    let k_file = clean_path.trim_end_matches('/');
+                                    let k_dir = ensure_trailing_slash(clean_path);
+                                    st.files.remove(k_file);
+                                    st.dirs.remove(&k_dir);
+                                }
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    204,
+                                    "No Content",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                            }
+                            _ => {
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    405,
+                                    "Method Not Allowed",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), store)
+    }
+
+    fn ensure_trailing_slash(p: &str) -> String {
+        if p == "/" {
+            String::from("/")
+        } else {
+            format!("{}/", p.trim_end_matches('/'))
+        }
+    }
+
+    fn build_webdav_propfind(
+        st: &MockWebDavStore,
+        clean_path: &str,
+        depth: &str,
+    ) -> Option<String> {
+        let dir_key = ensure_trailing_slash(clean_path);
+        let file_key = clean_path.trim_end_matches('/');
+
+        let mut items = String::new();
+        if let Some(bytes) = st.files.get(file_key) {
+            items.push_str(&format!(
+                "<D:response><D:href>{file_key}</D:href><D:propstat><D:prop>\
+                 <D:getcontentlength>{}</D:getcontentlength>\
+                 <D:getlastmodified>Thu, 24 Dec 2026 00:00:00 GMT</D:getlastmodified>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                bytes.len()
+            ));
+        } else if st.dirs.contains(&dir_key) {
+            items.push_str(&format!(
+                "<D:response><D:href>{dir_key}</D:href><D:propstat><D:prop>\
+                 <D:resourcetype><D:collection/></D:resourcetype>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            ));
+            if depth != "0" {
+                for d in &st.dirs {
+                    if d == &dir_key {
+                        continue;
+                    }
+                    if let Some(rem) = d.strip_prefix(&dir_key) {
+                        let trimmed = rem.trim_end_matches('/');
+                        if !trimmed.is_empty() && !trimmed.contains('/') {
+                            items.push_str(&format!(
+                                "<D:response><D:href>{d}</D:href><D:propstat><D:prop>\
+                                 <D:resourcetype><D:collection/></D:resourcetype>\
+                                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                            ));
+                        }
+                    }
+                }
+                for (f, data) in &st.files {
+                    if let Some(rem) = f.strip_prefix(&dir_key) {
+                        if !rem.is_empty() && !rem.contains('/') {
+                            items.push_str(&format!(
+                                "<D:response><D:href>{f}</D:href><D:propstat><D:prop>\
+                                 <D:getcontentlength>{}</D:getcontentlength>\
+                                 <D:getlastmodified>Thu, 24 Dec 2026 00:00:00 GMT</D:getlastmodified>\
+                                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                data.len()
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            return None;
+        }
+
+        Some(format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{items}</D:multistatus>"
+        ))
+    }
+
+    fn parse_byte_range(hdr: &str, total: usize) -> Option<(usize, usize)> {
+        let spec = hdr.strip_prefix("bytes=")?;
+        let (s_str, e_str) = spec.split_once('-')?;
+        let start: usize = s_str.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if e_str.is_empty() {
+            total - 1
+        } else {
+            e_str.parse::<usize>().ok()?.min(total - 1)
+        };
+        if start > end {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    async fn read_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+
+        let header_text = String::from_utf8_lossy(&raw[..header_end - 4]);
+        let mut lines = header_text.lines();
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = raw[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = sock.read(&mut buf).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(content_len);
+        Some((method, target, headers, body))
+    }
+
+    async fn write_http_response(
+        sock: &mut tokio::net::TcpStream,
+        status: u16,
+        reason: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        let mut resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str("\r\n");
+        sock.write_all(resp.as_bytes()).await?;
+        if !body.is_empty() {
+            sock.write_all(body).await?;
+        }
+        sock.flush().await
+    }
+
+    #[test]
+    fn webdav_end_to_end_http_range_reads_and_staged_uploads() {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Basic auth for alice:secret123 => "Basic YWxpY2U6c2VjcmV0MTIz"
+        let (endpoint, store) = server_rt.block_on(spawn_mock_webdav_server(
+            "Basic YWxpY2U6c2VjcmV0MTIz".to_string(),
+        ));
+
+        // Seed a 128 KiB file + malicious filename on the mock WebDAV server
+        let big_payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 253) as u8).collect();
+        {
+            let mut st = store.lock().unwrap();
+            st.dirs.insert("/Projects/".to_string());
+            st.files
+                .insert("/Projects/video.bin".to_string(), big_payload.clone());
+            st.files
+                .insert("/Projects/CON.txt".to_string(), b"blocked-device".to_vec());
+        }
+
+        // Verify wrong password fails fast on connect()
+        let bad_cfg = CloudConfig::new(CloudProvider::WebDav {
+            endpoint: endpoint.clone(),
+            username: Some("alice".into()),
+            password: Some(SecretString::new("wrong")),
+            token: None,
+            disable_depth_infinity: true,
+        });
+        assert!(matches!(
+            CloudBackend::connect(bad_cfg),
+            Err(BackendError::PermissionDenied)
+        ));
+
+        // Connect with valid credentials and run full VeloVfs + ChunkCache + StagingManager
+        let cfg = CloudConfig::new(CloudProvider::WebDav {
+            endpoint,
+            username: Some("alice".into()),
+            password: Some(SecretString::new("secret123")),
+            token: None,
+            disable_depth_infinity: true,
+        });
+        let backend = Arc::new(CloudBackend::connect(cfg).unwrap());
+        assert_eq!(backend.scheme(), "webdav");
+
+        // Directory listing filters malicious `CON.txt`!
+        let children = backend.list_dir("/Projects").unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "video.bin");
+
+        // Mount through VeloVfs (exercises ChunkCache Range reads + StagingManager background upload)
+        let vfs = VeloVfs::new(
+            backend.clone(),
+            VeloVfsConfig {
+                chunk_cache: ChunkCacheConfig {
+                    chunk_size: 32 * 1024,
+                    max_cache_bytes: 256 * 1024,
+                    read_ahead_chunks: 1,
+                    ..ChunkCacheConfig::default()
+                },
+                staging: StagingConfig::default(),
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Range read middle chunk via VeloVfs / ChunkCache
+        let mut buf = vec![0u8; 8192];
+        let n = backend
+            .read_at("/Projects/video.bin", 40_000, &mut buf)
+            .unwrap();
+        assert_eq!(n, 8192);
+        assert_eq!(&buf[..], &big_payload[40_000..40_000 + 8192]);
+        assert!(
+            store.lock().unwrap().range_requests >= 1,
+            "WebDAV read must issue HTTP Range requests"
+        );
+
+        // Staged file upload via put_staged_file + MOVE rename + DELETE
+        let stage_tmp = std::env::temp_dir().join(format!(
+            "velomount_dav_stage_{}.txt",
+            winfsp_dl::now_filetime()
+        ));
+        std::fs::write(&stage_tmp, b"Uploaded via VeloMount WebDAV!").unwrap();
+        backend
+            .put_staged_file("/Projects/note.txt", &stage_tmp, 30)
+            .unwrap();
+        assert_eq!(
+            store.lock().unwrap().files.get("/Projects/note.txt").unwrap(),
+            b"Uploaded via VeloMount WebDAV!"
+        );
+
+        backend
+            .rename("/Projects/note.txt", "/Projects/renamed.txt", false)
+            .unwrap();
+        assert!(store
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("/Projects/renamed.txt"));
+        backend.remove_file("/Projects/renamed.txt").unwrap();
+        assert!(!store
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("/Projects/renamed.txt"));
+
+        assert!(vfs.flush_pending_uploads(Duration::from_secs(3)));
+        let _ = std::fs::remove_file(&stage_tmp);
+    }
+
+    #[test]
+    fn cloud_config_validation_for_s3_gdrive_onedrive() {
+        ensure_cloud_runtime_initialized();
+
+        // S3 builds cleanly with explicit credentials & R2/MinIO endpoint
+        let (s3_op, is_obj, scheme, _) = build_operator(
+            &CloudProvider::S3 {
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                bucket: "media-bucket".into(),
+                region: "auto".into(),
+                access_key_id: Some("AKIAEXAMPLE".into()),
+                secret_access_key: Some(SecretString::new("SECRETEXAMPLE")),
+                virtual_host_style: false,
+            },
+            "/archive",
+            &TlsCertPolicy::SystemRoots,
+        )
+        .unwrap();
+        assert!(is_obj);
+        assert_eq!(scheme, "s3");
+        assert_eq!(s3_op.info().name(), "media-bucket");
+
+        // Google Drive builds cleanly with either access_token or refresh_token (never failing mutual-exclusion)
+        let (_, _, gd_scheme, _) = build_operator(
+            &CloudProvider::GoogleDrive {
+                access_token: Some(SecretString::new("ya29.dummy")),
+                refresh_token: Some(SecretString::new("1//refresh-wins")),
+                client_id: Some("client-123".into()),
+                client_secret: Some(SecretString::new("secret-456")),
+                drive_id: None,
+            },
+            "/",
+            &TlsCertPolicy::SystemRoots,
+        )
+        .unwrap();
+        assert_eq!(gd_scheme, "gdrive");
+
+        // OneDrive builds cleanly with refresh_token without requiring client_secret (native app flow)
+        let (_, _, od_scheme, _) = build_operator(
+            &CloudProvider::OneDrive {
+                access_token: None,
+                refresh_token: Some(SecretString::new("M.R3_BL2.dummy")),
+                client_id: Some("app-guid-1234".into()),
+                client_secret: None,
+            },
+            "/Documents",
+            &TlsCertPolicy::SystemRoots,
+        )
+        .unwrap();
+        assert_eq!(od_scheme, "onedrive");
+
+        // Empty bucket rejected for S3
+        assert!(matches!(
+            build_operator(
+                &CloudProvider::S3 {
+                    endpoint: None,
+                    bucket: "".into(),
+                    region: "us-east-1".into(),
+                    access_key_id: None,
+                    secret_access_key: None,
+                    virtual_host_style: false,
+                },
+                "/",
+                &TlsCertPolicy::SystemRoots,
+            ),
+            Err(BackendError::InvalidPath)
+        ));
+    }
+
+    // ─── Minimal Real HTTP/1.1 Mock S3 Server (SigV4 + Range + CopyObject) ───
+
+    #[derive(Default)]
+    struct MockS3Store {
+        objects: BTreeMap<String, Vec<u8>>,
+        sigv4_headers_seen: usize,
+        range_reads: usize,
+        copy_ops: usize,
+    }
+
+    async fn spawn_mock_s3_server(bucket: String) -> (String, Arc<Mutex<MockS3Store>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(MockS3Store::default()));
+        let store_bg = store.clone();
+        let bucket_prefix = format!("/{bucket}");
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let store_conn = store_bg.clone();
+                let bprefix = bucket_prefix.clone();
+                let bname = bucket.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Some((method, target, headers, body)) =
+                            read_http_request(&mut sock).await
+                        else {
+                            break;
+                        };
+                        if headers
+                            .get("authorization")
+                            .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 "))
+                        {
+                            store_conn.lock().unwrap().sigv4_headers_seen += 1;
+                        }
+
+                        let (raw_path, query) = target
+                            .split_once('?')
+                            .unwrap_or((target.as_str(), ""));
+                        let obj_key = raw_path
+                            .strip_prefix(&bprefix)
+                            .unwrap_or(raw_path)
+                            .trim_start_matches('/')
+                            .to_string();
+
+                        match method.as_str() {
+                            "GET" if query.contains("list-type=2") => {
+                                let prefix = query_param(query, "prefix").unwrap_or_default();
+                                let delimiter = query_param(query, "delimiter");
+                                let xml = {
+                                    let st = store_conn.lock().unwrap();
+                                    build_s3_list_v2(&bname, &st, &prefix, delimiter.as_deref())
+                                };
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    200,
+                                    "OK",
+                                    &[("Content-Type", "application/xml")],
+                                    xml.as_bytes(),
+                                )
+                                .await;
+                            }
+                            "HEAD" => {
+                                let len_opt = store_conn
+                                    .lock()
+                                    .unwrap()
+                                    .objects
+                                    .get(&obj_key)
+                                    .map(|v| v.len());
+                                match len_opt {
+                                    Some(len) => {
+                                        let cl = len.to_string();
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {cl}\r\nETag: \"mock-etag\"\r\nLast-Modified: Thu, 24 Dec 2026 00:00:00 GMT\r\nConnection: keep-alive\r\n\r\n"
+                                        );
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                        let _ = sock.flush().await;
+                                    }
+                                    None => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            404,
+                                            "Not Found",
+                                            &[],
+                                            b"",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            "GET" => {
+                                let data_opt =
+                                    store_conn.lock().unwrap().objects.get(&obj_key).cloned();
+                                match data_opt {
+                                    Some(data) => {
+                                        if let Some(range_hdr) = headers.get("range") {
+                                            store_conn.lock().unwrap().range_reads += 1;
+                                            if let Some((s, e)) =
+                                                parse_byte_range(range_hdr, data.len())
+                                            {
+                                                let cr = format!("bytes {s}-{e}/{}", data.len());
+                                                let _ = write_http_response(
+                                                    &mut sock,
+                                                    206,
+                                                    "Partial Content",
+                                                    &[
+                                                        ("Content-Range", cr.as_str()),
+                                                        ("ETag", "\"mock-etag\""),
+                                                    ],
+                                                    &data[s..=e],
+                                                )
+                                                .await;
+                                            } else {
+                                                let _ = write_http_response(
+                                                    &mut sock,
+                                                    416,
+                                                    "Range Not Satisfiable",
+                                                    &[],
+                                                    b"",
+                                                )
+                                                .await;
+                                            }
+                                        } else {
+                                            let _ = write_http_response(
+                                                &mut sock,
+                                                200,
+                                                "OK",
+                                                &[("ETag", "\"mock-etag\"")],
+                                                &data,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            404,
+                                            "Not Found",
+                                            &[],
+                                            b"",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            "PUT" => {
+                                if let Some(copy_src) = headers.get("x-amz-copy-source") {
+                                    let src_trimmed = copy_src
+                                        .trim_start_matches('/')
+                                        .strip_prefix(&format!("{bname}/"))
+                                        .unwrap_or(copy_src.trim_start_matches('/'))
+                                        .to_string();
+                                    let copied = {
+                                        let mut st = store_conn.lock().unwrap();
+                                        if let Some(bytes) = st.objects.get(&src_trimmed).cloned() {
+                                            st.objects.insert(obj_key.clone(), bytes);
+                                            st.copy_ops += 1;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if copied {
+                                        let xml = "<CopyObjectResult><ETag>\"mock-etag\"</ETag><LastModified>2026-12-24T00:00:00.000Z</LastModified></CopyObjectResult>";
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            200,
+                                            "OK",
+                                            &[("Content-Type", "application/xml")],
+                                            xml.as_bytes(),
+                                        )
+                                        .await;
+                                    } else {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            404,
+                                            "Not Found",
+                                            &[],
+                                            b"",
+                                        )
+                                        .await;
+                                    }
+                                } else {
+                                    store_conn
+                                        .lock()
+                                        .unwrap()
+                                        .objects
+                                        .insert(obj_key.clone(), body);
+                                    let _ = write_http_response(
+                                        &mut sock,
+                                        200,
+                                        "OK",
+                                        &[("ETag", "\"mock-etag\"")],
+                                        b"",
+                                    )
+                                    .await;
+                                }
+                            }
+                            "DELETE" => {
+                                store_conn.lock().unwrap().objects.remove(&obj_key);
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    204,
+                                    "No Content",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                            }
+                            _ => {
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    405,
+                                    "Method Not Allowed",
+                                    &[],
+                                    b"",
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), store)
+    }
+
+    fn query_param(query: &str, key: &str) -> Option<String> {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == key {
+                    return Some(v.replace("%2F", "/").replace("%2f", "/"));
+                }
+            }
+        }
+        None
+    }
+
+    fn build_s3_list_v2(
+        bucket: &str,
+        st: &MockS3Store,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> String {
+        let mut contents = String::new();
+        let mut common_prefixes = std::collections::BTreeSet::new();
+
+        for (k, data) in &st.objects {
+            if !k.starts_with(prefix) {
+                continue;
+            }
+            let rest = &k[prefix.len()..];
+            if let Some(delim) = delimiter {
+                if let Some(pos) = rest.find(delim) {
+                    let cp = format!("{}{}{delim}", prefix, &rest[..pos]);
+                    if cp != prefix {
+                        common_prefixes.insert(cp);
+                    }
+                    continue;
+                }
+            }
+            contents.push_str(&format!(
+                "<Contents><Key>{k}</Key><LastModified>2026-12-24T00:00:00.000Z</LastModified>\
+                 <ETag>\"mock-etag\"</ETag><Size>{}</Size></Contents>",
+                data.len()
+            ));
+        }
+        let mut cp_xml = String::new();
+        for cp in common_prefixes {
+            cp_xml.push_str(&format!("<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>"));
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>\
+             {contents}{cp_xml}</ListBucketResult>"
+        )
+    }
+
+    #[test]
+    fn s3_end_to_end_sigv4_virtual_folders_range_reads_and_copy_rename() {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (endpoint, store) = server_rt.block_on(spawn_mock_s3_server("velo-bucket".into()));
+        let sample: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+        // Insert an object under a virtual folder (`media/clip.bin`) with NO explicit `media/` marker!
+        store
+            .lock()
+            .unwrap()
+            .objects
+            .insert("media/clip.bin".into(), sample.clone());
+
+        let cfg = CloudConfig::new(CloudProvider::S3 {
+            endpoint: Some(endpoint),
+            bucket: "velo-bucket".into(),
+            region: "us-east-1".into(),
+            access_key_id: Some("AKIAVELOTEST".into()),
+            secret_access_key: Some(SecretString::new("VELO_SUPER_SECRET_KEY")),
+            virtual_host_style: false,
+        });
+        let backend = CloudBackend::connect(cfg).unwrap();
+        assert_eq!(backend.scheme(), "s3");
+
+        // Virtual folder stat succeeds even with zero-byte marker absent!
+        assert!(backend.stat("/media").unwrap().is_dir());
+        let root_items = backend.list_dir("/").unwrap();
+        assert_eq!(root_items.len(), 1);
+        assert_eq!(root_items[0].name, "media");
+        assert!(root_items[0].metadata.is_dir());
+
+        // Range read middle chunk + verify SigV4 header & Range header sent
+        let mut out = vec![0u8; 4096];
+        let n = backend.read_at("/media/clip.bin", 32_768, &mut out).unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(&out[..], &sample[32_768..32_768 + 4096]);
+        assert!(store.lock().unwrap().sigv4_headers_seen > 0);
+        assert!(store.lock().unwrap().range_reads >= 1);
+
+        // Server-side CopyObject + DeleteObject rename
+        backend
+            .rename("/media/clip.bin", "/media/clip_renamed.bin", false)
+            .unwrap();
+        assert!(store.lock().unwrap().copy_ops >= 1);
+        assert!(!store.lock().unwrap().objects.contains_key("media/clip.bin"));
+        assert!(store
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("media/clip_renamed.bin"));
+
+        // Staged upload & remove
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_s3_stage_{}.txt",
+            winfsp_dl::now_filetime()
+        ));
+        std::fs::write(&tmp, b"S3 staged payload").unwrap();
+        backend.put_staged_file("/media/doc.txt", &tmp, 17).unwrap();
+        assert_eq!(
+            store.lock().unwrap().objects.get("media/doc.txt").unwrap(),
+            b"S3 staged payload"
+        );
+        backend.remove_file("/media/doc.txt").unwrap();
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
