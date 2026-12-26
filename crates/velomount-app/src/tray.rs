@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
+use crate::activity_log::{close_activity_log_if_open, show_activity_log_window};
 use crate::fluent_ui::{
     backend_visual_spec, is_system_dark_mode, ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN,
     ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{t, tf};
 use crate::manager::{
-    prompt_manage_profile_locks_modal, MountManager, MountState, NoticeLevel,
+    prompt_manage_profile_locks_modal, ActivityLevel, MountManager, MountState, NoticeLevel,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::settings_wnd::{
@@ -46,6 +47,7 @@ const IDM_EXIT_APP: usize = 4004;
 const IDM_TOGGLE_STARTUP: usize = 4005;
 const IDM_TOGGLE_NOTIFICATIONS: usize = 4006;
 const IDM_OPEN_FEEDBACK: usize = 4007;
+const IDM_OPEN_ACTIVITY_LOG: usize = 4008;
 const IDM_PROFILE_TOGGLE_BASE: usize = 4100;
 const IDM_PROFILE_EXPLORE_BASE: usize = 4500;
 const IDM_PROFILE_REFRESH_CACHE_BASE: usize = 4900;
@@ -214,6 +216,7 @@ impl TrayHost {
     }
 
     pub fn shutdown(&self, remove_shell_icon: bool) {
+        close_activity_log_if_open();
         close_about_if_open();
         close_settings_if_open();
         self.manager.unmount_all_blocking();
@@ -383,6 +386,10 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
         PopupMenuEntry::item(IDM_OPEN_SETTINGS, t("tray.menu.settings")).with_icon(ICON_SETTINGS),
     );
     entries.push(
+        PopupMenuEntry::item(IDM_OPEN_ACTIVITY_LOG, t("tray.menu.activity_log"))
+            .with_icon(ICON_SYNC),
+    );
+    entries.push(
         PopupMenuEntry::item(IDM_OPEN_FEEDBACK, t("tray.menu.feedback")).with_icon(ICON_FEEDBACK),
     );
     entries.push(PopupMenuEntry::item(IDM_OPEN_ABOUT, t("tray.menu.about")).with_icon(ICON_INFO));
@@ -447,6 +454,9 @@ fn handle_tray_command(
     match cmd {
         IDM_OPEN_SETTINGS => {
             show_settings_window(st.manager.clone(), cur_icon);
+        }
+        IDM_OPEN_ACTIVITY_LOG => {
+            show_activity_log_window(st.manager.clone(), settings_window_hwnd(), cur_icon);
         }
         IDM_OPEN_FEEDBACK => {
             shell_open(VELOMOUNT_FEEDBACK_URL);
@@ -630,7 +640,17 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = std::thread::Builder::new()
                         .name(String::from("velomount-power-resume"))
                         .spawn(move || {
-                            let _ = mgr.refresh_all_mounted_caches();
+                            let refreshed = mgr.refresh_all_mounted_caches();
+                            if refreshed > 0 {
+                                mgr.record_activity(
+                                    ActivityLevel::Info,
+                                    t("alog.source_system"),
+                                    tf(
+                                        "alog.ev.power_resume",
+                                        &[("count", &refreshed.to_string())],
+                                    ),
+                                );
+                            }
                         });
                 }
                 1

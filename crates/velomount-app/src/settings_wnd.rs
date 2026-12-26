@@ -17,18 +17,22 @@
 //!   trim) when closed so background tray residency stays ~2.8 MiB.
 
 use core::mem::{size_of, zeroed};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use velomount_core::{
-    parse_google_client_secret_json, run_pkce_browser_login, OAuthPkceRequest, OAuthProvider,
-    OAuthTokenResult,
+    discover_lan_storage_services, parse_google_client_secret_json, run_pkce_browser_login,
+    ActiveUploadProgress, DiscoveredLanService, MdnsStorageProtocol, OAuthPkceRequest,
+    OAuthProvider, OAuthTokenResult,
 };
 
 use crate::about_wnd::{
     show_about_window, velomount_file_lock_guide_url, VELOMOUNT_FEEDBACK_URL,
 };
+use crate::activity_log::show_activity_log_window;
 use crate::config::{
     default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
     SftpAuthKind, TlsTrustKind,
@@ -38,12 +42,14 @@ use crate::fluent_ui::{
     enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
     ButtonStyle, Color, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette,
     FluentTooltipPopup, ICON_ADD, ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK,
-    ICON_FOLDER_OPEN, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+    ICON_FOLDER_OPEN, ICON_GLOBE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP,
+    ICON_SYNC,
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
-    clean_user_path, file_looks_like_private_key, prompt_manage_profile_locks_modal,
-    test_profile_connection, ConnectionTestReport, MountManager, MountState,
+    clean_user_path, file_looks_like_private_key, format_human_bytes, format_human_rate,
+    prompt_manage_profile_locks_modal, test_profile_connection, ConnectionTestReport, MountManager,
+    MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -68,8 +74,9 @@ use crate::win32_ui::{
     MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_F5, VK_HOME, VK_MENU, VK_N,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_ACTIVATE, WM_APP_OAUTH_DONE,
-    WM_APP_TEST_CONN_DONE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_ACTIVATE, WM_APP_MDNS_DONE,
+    WM_APP_OAUTH_DONE, WM_APP_TEST_CONN_DONE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU,
     WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT,
@@ -262,6 +269,7 @@ enum HotSpot {
     EditTestConn,
     EditDuplicate,
     DropBackend,
+    BtnDiscoverLan,
     DropDrive,
     DropAuth,
     DropHostKey,
@@ -385,6 +393,17 @@ struct ActiveTooltip {
     visible: bool,
 }
 
+#[derive(Clone, Debug)]
+struct RateSample {
+    last_at: Instant,
+    read_bytes: u64,
+    write_bytes: u64,
+    down_bps: f64,
+    up_bps: f64,
+    pending_uploads: usize,
+    active_upload: Option<ActiveUploadProgress>,
+}
+
 struct DashLayoutPlan {
     rc_caption_min: RECT,
     rc_caption_close: RECT,
@@ -423,6 +442,7 @@ struct SettingsState {
     selected_row: Option<usize>,
     dash_drag: Option<DashDragMode>,
     last_pending_uploads: usize,
+    transfer_rates: HashMap<String, RateSample>,
     tooltip: Option<ActiveTooltip>,
     tooltip_popup: FluentTooltipPopup,
     last_mouse_pt: (i32, i32),
@@ -459,6 +479,9 @@ struct SettingsState {
 
     test_conn_busy: bool,
     test_conn_result: Arc<Mutex<Option<Result<ConnectionTestReport, String>>>>,
+
+    mdns_busy: bool,
+    mdns_result: Arc<Mutex<Option<Vec<DiscoveredLanService>>>>,
 
     ed_name: isize,
     ed_label: isize,
@@ -519,6 +542,7 @@ pub fn refresh_settings_if_open() {
         st.val_win_startup = is_windows_startup_enabled();
         st.val_notifications = st.manager.notifications_enabled();
         st.last_pending_uploads = st.manager.total_pending_uploads();
+        let _ = st.sample_dashboard_transfer_rates();
         if let Some(sel) = st.selected_row {
             if st.rows.is_empty() {
                 st.selected_row = None;
@@ -720,6 +744,7 @@ fn create_settings_window_inner(
         selected_row: None,
         dash_drag: None,
         last_pending_uploads: 0,
+        transfer_rates: HashMap::new(),
         tooltip: None,
         tooltip_popup: FluentTooltipPopup::new(),
         last_mouse_pt: (-1, -1),
@@ -750,6 +775,8 @@ fn create_settings_window_inner(
         oauth_result: Arc::new(Mutex::new(None)),
         test_conn_busy: false,
         test_conn_result: Arc::new(Mutex::new(None)),
+        mdns_busy: false,
+        mdns_result: Arc::new(Mutex::new(None)),
         ed_name,
         ed_label,
         ed_host,
@@ -765,6 +792,7 @@ fn create_settings_window_inner(
     });
     state.val_notifications = state.manager.notifications_enabled();
     state.last_pending_uploads = state.manager.total_pending_uploads();
+    let _ = state.sample_dashboard_transfer_rates();
     state.sync_spinner_timer();
     state.sync_edit_controls();
 
@@ -984,9 +1012,196 @@ impl SettingsState {
             ViewMode::EditProfile { .. } => {
                 let ms = self.current_editing_mount_state();
                 self.test_conn_busy
+                    || self.mdns_busy
                     || self.oauth_cancel.is_some()
                     || matches!(ms, MountState::Connecting | MountState::Unmounting)
             }
+        }
+    }
+
+    /// Samples lock-free byte counters across mounted drives while Dashboard is visible.
+    /// Returns `true` ONLY when active transfer speeds or upload progress visually changed
+    /// (avoiding idle GDI repaints when all drives sit at `0 B/s`).
+    fn sample_dashboard_transfer_rates(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        let mounted_ids: Vec<String> = self
+            .rows
+            .iter()
+            .filter_map(|(p, st)| {
+                if matches!(st, MountState::Mounted { .. }) {
+                    Some(p.id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let prev_len = self.transfer_rates.len();
+        self.transfer_rates
+            .retain(|id, _| mounted_ids.iter().any(|m| m == id));
+        if self.transfer_rates.len() != prev_len {
+            changed = true;
+        }
+
+        for pid in mounted_ids {
+            let Some(snap) = self.manager.profile_transfer_snapshot(&pid) else {
+                continue;
+            };
+            if let Some(prev) = self.transfer_rates.get_mut(&pid) {
+                let dt = now.saturating_duration_since(prev.last_at).as_secs_f64();
+                let (down_bps, up_bps) = if dt >= 0.20 {
+                    let dr = snap.total_read_bytes.saturating_sub(prev.read_bytes) as f64 / dt;
+                    let dw = snap.total_write_bytes.saturating_sub(prev.write_bytes) as f64 / dt;
+                    prev.last_at = now;
+                    prev.read_bytes = snap.total_read_bytes;
+                    prev.write_bytes = snap.total_write_bytes;
+                    (dr, dw)
+                } else {
+                    (prev.down_bps, prev.up_bps)
+                };
+
+                let was_active =
+                    prev.down_bps >= 1024.0 || prev.up_bps >= 1024.0 || prev.pending_uploads > 0;
+                let now_active =
+                    down_bps >= 1024.0 || up_bps >= 1024.0 || snap.pending_uploads > 0;
+                if was_active
+                    || now_active
+                    || prev.pending_uploads != snap.pending_uploads
+                    || prev.active_upload != snap.active_upload
+                {
+                    changed = true;
+                }
+                prev.down_bps = down_bps;
+                prev.up_bps = up_bps;
+                prev.pending_uploads = snap.pending_uploads;
+                prev.active_upload = snap.active_upload;
+            } else {
+                if snap.pending_uploads > 0 {
+                    changed = true;
+                }
+                self.transfer_rates.insert(
+                    pid,
+                    RateSample {
+                        last_at: now,
+                        read_bytes: snap.total_read_bytes,
+                        write_bytes: snap.total_write_bytes,
+                        down_bps: 0.0,
+                        up_bps: 0.0,
+                        pending_uploads: snap.pending_uploads,
+                        active_upload: snap.active_upload,
+                    },
+                );
+            }
+        }
+        changed
+    }
+
+    fn format_mounted_card_status(
+        &self,
+        prof: &DriveProfile,
+        ep_summary: &str,
+    ) -> (String, Color) {
+        let p = &self.palette;
+        if let Some(sample) = self.transfer_rates.get(&prof.id) {
+            if sample.pending_uploads > 0 {
+                let rate_suffix = if sample.up_bps >= 1024.0 {
+                    format!("   ·   ↑ {}", format_human_rate(sample.up_bps))
+                } else {
+                    String::new()
+                };
+                if let Some(ref prog) = sample.active_upload {
+                    if prog.total_bytes > 0 && prog.uploaded_bytes > 0 {
+                        let pct = ((prog.uploaded_bytes as f64 / prog.total_bytes as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u32;
+                        let line = if sample.pending_uploads > 1 {
+                            tf(
+                                "dash.status_uploading_multi_pct",
+                                &[
+                                    ("count", &sample.pending_uploads.to_string()),
+                                    ("file", prog.file_name.as_str()),
+                                    ("pct", &pct.to_string()),
+                                    ("rate", rate_suffix.as_str()),
+                                ],
+                            )
+                        } else {
+                            tf(
+                                "dash.status_uploading_pct",
+                                &[
+                                    ("file", prog.file_name.as_str()),
+                                    ("pct", &pct.to_string()),
+                                    ("rate", rate_suffix.as_str()),
+                                ],
+                            )
+                        };
+                        return (line, p.warning_text);
+                    }
+                    let sz_s = format_human_bytes(prog.total_bytes);
+                    return (
+                        tf(
+                            "dash.status_uploading_file",
+                            &[
+                                ("file", prog.file_name.as_str()),
+                                ("size", sz_s.as_str()),
+                                ("rate", rate_suffix.as_str()),
+                            ],
+                        ),
+                        p.warning_text,
+                    );
+                }
+                return (
+                    tf(
+                        "dash.status_connected_uploading",
+                        &[
+                            ("count", &sample.pending_uploads.to_string()),
+                            ("endpoint", ep_summary),
+                        ],
+                    ),
+                    p.warning_text,
+                );
+            }
+
+            let down_on = sample.down_bps >= 1024.0;
+            let up_on = sample.up_bps >= 1024.0;
+            if down_on || up_on {
+                let rates_s = match (down_on, up_on) {
+                    (true, true) => format!(
+                        "↓ {}  ·  ↑ {}",
+                        format_human_rate(sample.down_bps),
+                        format_human_rate(sample.up_bps)
+                    ),
+                    (true, false) => format!("↓ {}", format_human_rate(sample.down_bps)),
+                    (false, true) => format!("↑ {}", format_human_rate(sample.up_bps)),
+                    (false, false) => String::new(),
+                };
+                return (
+                    tf(
+                        "dash.status_transfer",
+                        &[("rates", rates_s.as_str()), ("endpoint", ep_summary)],
+                    ),
+                    p.accent_indicator,
+                );
+            }
+        }
+
+        let pending_up = self.manager.profile_pending_uploads(&prof.id);
+        if pending_up > 0 {
+            (
+                tf(
+                    "dash.status_connected_uploading",
+                    &[
+                        ("count", &pending_up.to_string()),
+                        ("endpoint", ep_summary),
+                    ],
+                ),
+                p.warning_text,
+            )
+        } else {
+            (
+                tf("dash.status_connected", &[("endpoint", ep_summary)]),
+                p.text_secondary,
+            )
         }
     }
 
@@ -1076,6 +1291,7 @@ impl SettingsState {
         self.dash_drag = None;
         let _ = self.dismiss_tooltip();
         self.rows = self.manager.snapshot();
+        let _ = self.sample_dashboard_transfer_rates();
         self.clamp_dash_scroll();
         self.sync_spinner_timer();
         self.sync_edit_controls();
@@ -1987,13 +2203,26 @@ impl SettingsState {
             ry + 5
         };
 
-        // Row 1: Service Type
+        // Row 1: Service Type + Standard mDNS LAN Discovery Button
         let backends = backend_items();
         let cy = add_row(t("edit.row.service"), true, &mut cur_y);
         dropdowns.push(DropdownSpec {
             spot: HotSpot::DropBackend,
             value_text: String::from(backends[self.sel_backend_idx.min(backends.len() - 1)]),
-            box_rc: rect_dpi(200, cy, 540, 28, d),
+            box_rc: rect_dpi(200, cy, 428, 28, d),
+        });
+        buttons.push(ActionBtnSpec {
+            spot: HotSpot::BtnDiscoverLan,
+            icon: ICON_GLOBE,
+            label: String::from(if self.mdns_busy {
+                t("edit.btn.discover_lan_busy")
+            } else {
+                t("edit.btn.discover_lan")
+            }),
+            style: ButtonStyle::Secondary,
+            rc: rect_dpi(636, cy, 104, 28, d),
+            enabled: !self.mdns_busy,
+            bold: false,
         });
 
         // Row 2: Drive Letter & Profile Name
@@ -3176,29 +3405,10 @@ impl SettingsState {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // Second line: Endpoint + Live Status (including active staged upload count)
+                // Second line: Endpoint + Live Throughput / Upload Progress / Status
                 let ep_summary = format_profile_endpoint_summary(prof);
                 let (sub_line, sub_col) = match st {
-                    MountState::Mounted { .. } => {
-                        let pending_up = self.manager.profile_pending_uploads(&prof.id);
-                        if pending_up > 0 {
-                            (
-                                tf(
-                                    "dash.status_connected_uploading",
-                                    &[
-                                        ("count", &pending_up.to_string()),
-                                        ("endpoint", ep_summary.as_str()),
-                                    ],
-                                ),
-                                p.warning_text,
-                            )
-                        } else {
-                            (
-                                tf("dash.status_connected", &[("endpoint", ep_summary.as_str())]),
-                                p.text_secondary,
-                            )
-                        }
-                    }
+                    MountState::Mounted { .. } => self.format_mounted_card_status(prof, &ep_summary),
                     MountState::Connecting => (
                         tf(
                             "dash.status_connecting",
@@ -3664,7 +3874,45 @@ impl SettingsState {
             }
         }
         for btn in &plan.buttons {
-            if !btn.icon.is_empty() {
+            if btn.spot == HotSpot::BtnDiscoverLan && self.mdns_busy {
+                cv.draw_button(
+                    btn.rc,
+                    "",
+                    ButtonStyle::Secondary,
+                    false,
+                    false,
+                    false,
+                    self.fonts.body,
+                    p,
+                    d,
+                );
+                let track = if p.is_dark {
+                    Color::rgba(255, 255, 255, 28)
+                } else {
+                    Color::rgba(0, 0, 0, 24)
+                };
+                cv.draw_spinner_arc(
+                    (btn.rc.left + scale_dpi(16, d)) as f32,
+                    (btn.rc.top + btn.rc.bottom) as f32 * 0.5,
+                    scale_dpi(6, d) as f32,
+                    self.spinner_deg,
+                    track,
+                    p.accent_indicator,
+                    scale_dpi(1, d).max(1) as f32 * 1.55,
+                );
+                cv.draw_text(
+                    rect(
+                        btn.rc.left + scale_dpi(27, d),
+                        btn.rc.top,
+                        (btn.rc.right - btn.rc.left - scale_dpi(31, d)).max(16),
+                        btn.rc.bottom - btn.rc.top,
+                    ),
+                    &btn.label,
+                    self.fonts.body,
+                    p.text_secondary,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else if !btn.icon.is_empty() {
                 cv.draw_icon_text_button(
                     btn.rc,
                     btn.icon,
@@ -3969,6 +4217,8 @@ impl SettingsState {
                 .with_icon(ICON_SYNC)
                 .with_enabled(mounted_cnt > 0),
             PopupMenuEntry::Separator,
+            PopupMenuEntry::item(4, t("dash.tools.activity_log")).with_icon(ICON_INFO),
+            PopupMenuEntry::Separator,
             PopupMenuEntry::item(1, t("dash.tools.export")).with_icon(ICON_COPY),
             PopupMenuEntry::item(2, t("dash.tools.import")).with_icon(ICON_FOLDER_OPEN),
             PopupMenuEntry::Separator,
@@ -4013,6 +4263,9 @@ impl SettingsState {
                         6,
                     );
                 }
+            }
+            4 => {
+                show_activity_log_window(self.manager.clone(), hwnd, self.app_icon);
             }
             1 => {
                 if self.rows.is_empty() {
@@ -4394,18 +4647,7 @@ impl SettingsState {
                             let ep = format_profile_endpoint_summary(prof);
                             let sub_line = match st {
                                 MountState::Mounted { .. } => {
-                                    let pending_up = self.manager.profile_pending_uploads(&prof.id);
-                                    if pending_up > 0 {
-                                        tf(
-                                            "dash.status_connected_uploading",
-                                            &[
-                                                ("count", &pending_up.to_string()),
-                                                ("endpoint", ep.as_str()),
-                                            ],
-                                        )
-                                    } else {
-                                        tf("dash.status_connected", &[("endpoint", ep.as_str())])
-                                    }
+                                    self.format_mounted_card_status(prof, &ep).0
                                 }
                                 MountState::Connecting => {
                                     tf("dash.status_connecting", &[("endpoint", ep.as_str())])
@@ -4427,6 +4669,17 @@ impl SettingsState {
             }
             ViewMode::EditProfile { is_new } => {
                 let plan = self.compute_edit_layout(is_new);
+                if let Some(disc_btn) =
+                    plan.buttons.iter().find(|b| b.spot == HotSpot::BtnDiscoverLan)
+                {
+                    if pt_in_rect(disc_btn.rc, x, y) {
+                        return Some((
+                            TooltipKey::Hot(HotSpot::BtnDiscoverLan),
+                            disc_btn.rc,
+                            String::from(t("tip.edit.discover_lan")),
+                        ));
+                    }
+                }
                 if let Some(eye_rc) = plan.rc_secret_eye {
                     if pt_in_rect(eye_rc, x, y) {
                         let tip_txt = if self.secret_revealed {
@@ -5246,7 +5499,214 @@ impl SettingsState {
                 let kind = self.current_backend();
                 self.start_or_cancel_oauth_login(hwnd, kind);
             }
+            HotSpot::BtnDiscoverLan => {
+                self.start_lan_discovery(hwnd);
+            }
         }
+    }
+
+    fn start_lan_discovery(&mut self, hwnd: isize) {
+        if self.mdns_busy {
+            return;
+        }
+        let _ = self.dismiss_tooltip();
+        self.mdns_busy = true;
+        self.sync_spinner_timer();
+        unsafe {
+            InvalidateRect(hwnd, core::ptr::null(), 0);
+        }
+
+        let slot = self.mdns_result.clone();
+        std::thread::Builder::new()
+            .name(String::from("velomount-mdns-sd"))
+            .spawn(move || {
+                let found = discover_lan_storage_services(Duration::from_millis(850));
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                if unsafe { IsWindow(hwnd) } != 0 {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_MDNS_DONE, 0, 0);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn handle_lan_discovery_finished(&mut self, hwnd: isize) {
+        self.mdns_busy = false;
+        self.sync_spinner_timer();
+        let Some(found) = self
+            .mdns_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            unsafe {
+                InvalidateRect(hwnd, core::ptr::null(), 0);
+            }
+            return;
+        };
+
+        let ViewMode::EditProfile { is_new } = self.view else {
+            return;
+        };
+        if found.is_empty() {
+            self.set_banner(BannerKind::Info, t("banner.mdns_none"), 10);
+            return;
+        }
+
+        let d = self.effective_dpi();
+        let is_dark = self.palette.is_dark;
+        let plan = self.compute_edit_layout(is_new);
+        let anchor_rc = plan
+            .buttons
+            .iter()
+            .find(|b| b.spot == HotSpot::BtnDiscoverLan)
+            .map(|b| b.rc)
+            .unwrap_or_else(|| rect_dpi(636, 57, 104, 28, d));
+
+        let mut entries = Vec::with_capacity(found.len() + 2);
+        entries.push(PopupMenuEntry::Header {
+            label: String::from(t("mdns.popup_header")),
+        });
+        entries.push(PopupMenuEntry::Separator);
+
+        for (idx, svc) in found.iter().enumerate() {
+            let target_kind = mdns_protocol_to_backend(svc.protocol);
+            let (_, glyph, bg, fg) = backend_visual_spec(target_kind, is_dark);
+            let addr = format_mdns_addr_display(svc);
+            let label = format!(
+                "{}   —   {} ({})",
+                svc.instance_name,
+                addr,
+                svc.protocol.short_label()
+            );
+            entries.push(
+                PopupMenuEntry::item(200 + idx, label)
+                    .with_icon(glyph)
+                    .with_badge(bg, fg),
+            );
+        }
+
+        let mut pt = POINT {
+            x: anchor_rc.left,
+            y: anchor_rc.bottom + scale_dpi(3, d),
+        };
+        unsafe {
+            ClientToScreen(hwnd, &mut pt);
+        }
+        if let Some(chosen) = self.run_popup_menu(hwnd, pt, &entries, scale_dpi(340, d)) {
+            if chosen >= 200 && (chosen - 200) < found.len() {
+                self.apply_discovered_lan_service(&found[chosen - 200]);
+            }
+        }
+    }
+
+    fn apply_discovered_lan_service(&mut self, svc: &DiscoveredLanService) {
+        let target_kind = mdns_protocol_to_backend(svc.protocol);
+        let ip_host = match svc.ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        let saved_name = get_control_text(self.ed_name).trim().to_string();
+
+        if target_kind != self.current_backend() {
+            self.set_secret_revealed(false);
+            let mut snap = self.editing_profile.clone();
+            self.capture_current_backend_fields_into(&mut snap);
+            snap.backend_kind = target_kind;
+            self.editing_profile = snap;
+            self.sel_backend_idx = backend_kind_to_index(target_kind);
+            self.populate_backend_fields();
+        }
+
+        match svc.protocol {
+            MdnsStorageProtocol::Sftp => {
+                set_control_text(self.ed_host, &ip_host);
+                set_control_text(self.ed_port, &svc.port.to_string());
+                if let Some(ref p) = svc.path {
+                    set_control_text(self.ed_path_or_root, p);
+                }
+            }
+            MdnsStorageProtocol::Smb => {
+                set_control_text(self.ed_host, &ip_host);
+                set_control_text(self.ed_port, &svc.port.to_string());
+                if let Some(ref p) = svc.path {
+                    let clean = p.trim_matches('/');
+                    if let Some((share, rest)) = clean.split_once('/') {
+                        set_control_text(self.ed_keypath, share);
+                        set_control_text(self.ed_path_or_root, &format!("/{rest}"));
+                    } else if !clean.is_empty() {
+                        set_control_text(self.ed_keypath, clean);
+                    }
+                }
+            }
+            MdnsStorageProtocol::WebDav | MdnsStorageProtocol::WebDavs => {
+                let is_tls = svc.protocol == MdnsStorageProtocol::WebDavs;
+                let scheme = if is_tls { "https" } else { "http" };
+                let def_port = if is_tls { 443 } else { 80 };
+                let port_part = if svc.port == def_port || svc.port == 0 {
+                    String::new()
+                } else {
+                    format!(":{}", svc.port)
+                };
+                let path_part = svc.path.as_deref().unwrap_or("");
+                set_control_text(self.ed_host, &format!("{scheme}://{ip_host}{port_part}{path_part}"));
+                set_control_text(self.ed_path_or_root, "/");
+            }
+            MdnsStorageProtocol::Ftp | MdnsStorageProtocol::Ftps => {
+                let ftp_sec = if svc.protocol == MdnsStorageProtocol::Ftps {
+                    if svc.port == 990 {
+                        FtpSecurityKind::ImplicitTls
+                    } else {
+                        FtpSecurityKind::ExplicitTls
+                    }
+                } else {
+                    FtpSecurityKind::Plain
+                };
+                self.sel_auth_idx = match ftp_sec {
+                    FtpSecurityKind::ExplicitTls => 0,
+                    FtpSecurityKind::ImplicitTls => 1,
+                    FtpSecurityKind::Plain => 2,
+                };
+                set_control_text(self.ed_host, &ip_host);
+                set_control_text(self.ed_port, &svc.port.to_string());
+                if let Some(ref p) = svc.path {
+                    set_control_text(self.ed_path_or_root, p);
+                }
+            }
+            MdnsStorageProtocol::Nfs => {
+                set_control_text(self.ed_host, &ip_host);
+                set_control_text(self.ed_port, &svc.port.to_string());
+                if let Some(ref p) = svc.path {
+                    set_control_text(self.ed_path_or_root, p);
+                }
+            }
+        }
+
+        let filled_name = if saved_name.is_empty() {
+            let auto_lbl = format!("{} ({})", svc.instance_name, svc.protocol.short_label());
+            set_control_text(self.ed_name, &auto_lbl);
+            auto_lbl
+        } else {
+            set_control_text(self.ed_name, &saved_name);
+            saved_name
+        };
+
+        self.update_cue_banners();
+        self.sync_edit_controls();
+        let addr = format_mdns_addr_display(svc);
+        self.set_banner(
+            BannerKind::Success,
+            tf(
+                "banner.mdns_selected",
+                &[
+                    ("name", filled_name.as_str()),
+                    ("proto", svc.protocol.short_label()),
+                    ("addr", addr.as_str()),
+                ],
+            ),
+            10,
+        );
     }
 
     // ─── Draft Capture, Connection Test & OAuth Flows ────────────────────
@@ -5806,6 +6266,9 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.last_pending_uploads = cur_uploads;
                                 needs_repaint = true;
                             }
+                            if st.sample_dashboard_transfer_rates() {
+                                needs_repaint = true;
+                            }
                         }
                         if needs_repaint {
                             unsafe {
@@ -5848,6 +6311,12 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_APP_TEST_CONN_DONE => {
                 if !ptr.is_null() {
                     unsafe { &mut *ptr }.handle_connection_test_finished();
+                }
+                0
+            }
+            WM_APP_MDNS_DONE => {
+                if !ptr.is_null() {
+                    unsafe { &mut *ptr }.handle_lan_discovery_finished(hwnd);
                 }
                 0
             }
@@ -6278,6 +6747,25 @@ unsafe extern "system" fn settings_wnd_proc(
 }
 
 // ─── Help Copy & Dialog Helpers ──────────────────────────────────────────────
+
+fn mdns_protocol_to_backend(proto: MdnsStorageProtocol) -> ProfileBackendKind {
+    match proto {
+        MdnsStorageProtocol::Sftp => ProfileBackendKind::Sftp,
+        MdnsStorageProtocol::Smb => ProfileBackendKind::Smb,
+        MdnsStorageProtocol::WebDav | MdnsStorageProtocol::WebDavs => ProfileBackendKind::WebDav,
+        MdnsStorageProtocol::Ftp | MdnsStorageProtocol::Ftps => ProfileBackendKind::Ftp,
+        MdnsStorageProtocol::Nfs => ProfileBackendKind::Nfs,
+    }
+}
+
+fn format_mdns_addr_display(svc: &DiscoveredLanService) -> String {
+    let ip_s = match svc.ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let path_s = svc.path.as_deref().unwrap_or("");
+    format!("{ip_s}:{}{path_s}", svc.port)
+}
 
 fn backend_opt_help_copy(
     kind: ProfileBackendKind,
@@ -7033,6 +7521,39 @@ mod tests {
                 t("edit.test_busy"),
                 st.fonts.body,
                 4,
+            );
+            check_icon_btn_fits(
+                loc.code,
+                rect_dpi(636, 0, 104, 28, d),
+                t("edit.btn.discover_lan"),
+                false,
+            );
+            check_text_fits(
+                loc.code,
+                rect_dpi(0, 0, 73, 28, d),
+                t("edit.btn.discover_lan_busy"),
+                st.fonts.body,
+                2,
+            );
+            // ActivityLogWindow buttons
+            check_icon_btn_fits(
+                loc.code,
+                rect_dpi(318, 392, 134, 32, d),
+                t("alog.btn_copy"),
+                false,
+            );
+            check_icon_btn_fits(
+                loc.code,
+                rect_dpi(460, 392, 108, 32, d),
+                t("alog.btn_clear"),
+                false,
+            );
+            check_text_fits(
+                loc.code,
+                rect_dpi(576, 392, 86, 32, d),
+                t("common.ok"),
+                st.fonts.body_bold,
+                8,
             );
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
             check_text_fits(loc.code, rect_dpi(36, 0, 174, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
@@ -7887,6 +8408,166 @@ mod tests {
 
         st.enter_dashboard();
         assert!(!st.secret_revealed);
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(settings_window_hwnd(), 0);
+    }
+
+    #[test]
+    fn live_throughput_upload_progress_and_mdns_service_autofill_work_cleanly() {
+        use std::net::Ipv4Addr;
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
+        init_modern_visual_styles_and_dpi();
+
+        let verify_dir = std::env::var("VELOMOUNT_VERIFY_UI_DIR").ok();
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager, 0, false);
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+
+        // 1. Live Dashboard throughput & active upload progress formatting
+        let p_sftp = DriveProfile {
+            id: String::from("rate-sftp"),
+            name: String::from("집 시놀로지 NAS"),
+            drive_letter: String::from("Z:"),
+            backend_kind: ProfileBackendKind::Sftp,
+            sftp_host: String::from("192.168.1.10"),
+            sftp_user: String::from("admin"),
+            remote_root: String::from("/volume1/media"),
+            ..DriveProfile::default()
+        };
+        let p_dav = DriveProfile {
+            id: String::from("rate-dav"),
+            name: String::from("작업실 Nextcloud"),
+            drive_letter: String::from("W:"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("https://192.168.1.10:5006/dav"),
+            remote_root: String::from("/projects"),
+            ..DriveProfile::default()
+        };
+        st.transfer_rates.insert(
+            p_sftp.id.clone(),
+            RateSample {
+                last_at: Instant::now(),
+                read_bytes: 100 * 1024 * 1024,
+                write_bytes: 0,
+                down_bps: 84.2 * 1024.0 * 1024.0,
+                up_bps: 0.0,
+                pending_uploads: 0,
+                active_upload: None,
+            },
+        );
+        st.transfer_rates.insert(
+            p_dav.id.clone(),
+            RateSample {
+                last_at: Instant::now(),
+                read_bytes: 0,
+                write_bytes: 64 * 1024 * 1024,
+                down_bps: 0.0,
+                up_bps: 19.1 * 1024.0 * 1024.0,
+                pending_uploads: 2,
+                active_upload: Some(ActiveUploadProgress {
+                    file_name: String::from("render_4k.mp4"),
+                    uploaded_bytes: 68 * 1024 * 1024,
+                    total_bytes: 100 * 1024 * 1024,
+                }),
+            },
+        );
+
+        let (sftp_line, sftp_col) =
+            st.format_mounted_card_status(&p_sftp, "admin@192.168.1.10   ·   /volume1/media");
+        assert!(sftp_line.contains("↓ 84.2 MB/s"), "got: {sftp_line}");
+        assert_eq!(sftp_col, st.palette.accent_indicator);
+
+        let (dav_line, dav_col) =
+            st.format_mounted_card_status(&p_dav, "https://192.168.1.10:5006/dav");
+        assert!(
+            dav_line.contains("render_4k.mp4")
+                && dav_line.contains("68%")
+                && dav_line.contains("↑ 19.1 MB/s"),
+            "got: {dav_line}"
+        );
+        assert_eq!(dav_col, st.palette.warning_text);
+
+        // 2. Standard mDNS discovered service auto-fills protocol, host/URL, port, path, and friendly name
+        st.enter_edit_profile(DriveProfile::default(), true);
+        let svc_davs = DiscoveredLanService {
+            protocol: MdnsStorageProtocol::WebDavs,
+            instance_name: String::from("DiskStation"),
+            hostname: String::from("diskstation.local"),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+            port: 5006,
+            path: Some(String::from("/dav")),
+            explicit_sftp: false,
+        };
+        st.apply_discovered_lan_service(&svc_davs);
+        assert_eq!(st.current_backend(), ProfileBackendKind::WebDav);
+        assert_eq!(get_control_text(st.ed_name), "DiskStation (WebDAVS)");
+        assert_eq!(
+            get_control_text(st.ed_host),
+            "https://192.168.0.10:5006/dav"
+        );
+
+        if let Some(dir_str) = verify_dir {
+            let dir = std::path::PathBuf::from(dir_str);
+            let _ = std::fs::create_dir_all(&dir);
+            st.palette = FluentPalette::dark();
+            st.brushes = FluentBrushes::new(&st.palette);
+
+            // Render Dashboard showing live `↓ 84.2 MB/s` & `업로드 2건 (render_4k.mp4 68%) · ↑ 19.1 MB/s`
+            st.view = ViewMode::Dashboard;
+            st.banner = None;
+            st.rows = vec![
+                (
+                    p_sftp,
+                    MountState::Mounted {
+                        drive: String::from("Z:"),
+                    },
+                ),
+                (
+                    p_dav,
+                    MountState::Mounted {
+                        drive: String::from("W:"),
+                    },
+                ),
+            ];
+            let d = st.effective_dpi();
+            let cv_dash =
+                FluentCanvas::new(0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d)).unwrap();
+            cv_dash.fill_rect(
+                rect(0, 0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d)),
+                st.palette.bg_window,
+            );
+            st.paint_dashboard(&cv_dash);
+            let _ = cv_dash.save_rounded_window_png(
+                &dir.join("dash_live_speeds_dark.png"),
+                8.0,
+                Color::rgb(64, 64, 64),
+            );
+
+            // Render EditProfile showing Row 1 `[🌐 주변 서버]` button alongside protocol selector
+            st.view = ViewMode::EditProfile { is_new: true };
+            let cv_ed =
+                FluentCanvas::new(0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d)).unwrap();
+            cv_ed.fill_rect(
+                rect(0, 0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d)),
+                st.palette.bg_window,
+            );
+            st.paint_edit_profile(&cv_ed, true);
+            let _ = cv_ed.save_rounded_window_png(
+                &dir.join("edit_mdns_button_dark.png"),
+                8.0,
+                Color::rgb(64, 64, 64),
+            );
+        }
+
         crate::i18n::set_language_preference(&prev_lang);
         unsafe {
             DestroyWindow(hwnd);

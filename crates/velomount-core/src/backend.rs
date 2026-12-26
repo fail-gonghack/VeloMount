@@ -307,6 +307,30 @@ pub trait StorageBackend: Send + Sync + 'static {
         self.put_staged_file(rel_path, staged_path, expected_size)
     }
 
+    /// Uploads `staged_path` to `rel_path` while reporting cumulative `bytes_sent_so_far`
+    /// (`0..=expected_size`) within the current attempt via `on_progress`.
+    fn put_staged_file_with_progress(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<RemoteMetadata> {
+        let md = self.put_staged_file_conditional(
+            rel_path,
+            staged_path,
+            expected_size,
+            expected_etag,
+            lock_token,
+        )?;
+        if expected_size > 0 {
+            on_progress(expected_size);
+        }
+        Ok(md)
+    }
+
     /// Returns `true` if `put_staged_file_conditional` enforces `If-Match` server-side.
     fn supports_conditional_put(&self) -> bool {
         false
@@ -620,6 +644,45 @@ impl StorageBackend for LocalBackend {
         let md = fs::metadata(&dst).map_err(Self::map_io_err)?;
         Ok(Self::meta_from_std(&md))
     }
+
+    fn put_staged_file_with_progress(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        _expected_etag: Option<&str>,
+        _lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<RemoteMetadata> {
+        let dst = self.map_path(rel_path)?;
+        if let Some(parent) = dst.parent() {
+            if !parent.exists() {
+                return Err(BackendError::NotFound);
+            }
+        }
+        let mut src = fs::File::open(staged_path).map_err(Self::map_io_err)?;
+        let mut out = fs::File::create(&dst).map_err(Self::map_io_err)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut buf).map_err(Self::map_io_err)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(Self::map_io_err)?;
+            copied += n as u64;
+            on_progress(copied);
+        }
+        out.flush().map_err(Self::map_io_err)?;
+        drop(out);
+        if copied != expected_size {
+            return Err(BackendError::Io(format!(
+                "staged copy size mismatch: expected {expected_size}, copied {copied}"
+            )));
+        }
+        let md = fs::metadata(&dst).map_err(Self::map_io_err)?;
+        Ok(Self::meta_from_std(&md))
+    }
 }
 
 /// Telemetry & artificial-latency wrapper around any `StorageBackend` for testing
@@ -781,6 +844,29 @@ impl<B: StorageBackend> StorageBackend for InstrumentedBackend<B> {
             expected_size,
             expected_etag,
             lock_token,
+        )
+    }
+
+    fn put_staged_file_with_progress(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<RemoteMetadata> {
+        self.upload_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.upload_delay.is_zero() {
+            std::thread::sleep(self.upload_delay);
+        }
+        self.inner.put_staged_file_with_progress(
+            rel_path,
+            staged_path,
+            expected_size,
+            expected_etag,
+            lock_token,
+            on_progress,
         )
     }
 

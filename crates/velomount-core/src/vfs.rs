@@ -5,7 +5,7 @@
 //! without any `unsafe` code (`#![forbid(unsafe_code)]`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,7 +29,20 @@ use crate::metadata_cache::{
     is_app_lock_rel_path, join_rel_path, normalize_fsp_path, MetadataCache, MetadataCacheConfig,
     ResolvedNode,
 };
-use crate::staging::{StagingConfig, StagingManager};
+use crate::staging::{ActiveUploadProgress, StagingConfig, StagingManager};
+
+/// Lock-free transfer throughput and active upload snapshot for a mounted `VeloVfs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfsTransferSnapshot {
+    /// Monotonic cumulative bytes read through this mounted VFS.
+    pub total_read_bytes: u64,
+    /// Monotonic cumulative bytes written or uploaded to the remote backend.
+    pub total_write_bytes: u64,
+    /// Number of staged files currently uploading or queued in `StagingManager`.
+    pub pending_uploads: usize,
+    /// Progress of the primary active background upload (when `pending_uploads > 0`).
+    pub active_upload: Option<ActiveUploadProgress>,
+}
 
 const ALLOC_UNIT: u64 = 4096;
 
@@ -276,6 +289,10 @@ pub struct VeloVfs<B: StorageBackend> {
     /// In-memory attribute overrides (e.g. `FILE_ATTRIBUTE_READONLY`, `HIDDEN`) for backends
     /// whose remote metadata only exposes basic POSIX/Cloud properties.
     attr_overrides: Mutex<HashMap<u64, u32>>,
+    /// Lock-free cumulative read byte counter (`Ordering::Relaxed`).
+    total_read_bytes: AtomicU64,
+    /// Lock-free cumulative write byte counter for `DirectRandomWrite` backends.
+    total_direct_write_bytes: AtomicU64,
 }
 
 impl<B: StorageBackend> VeloVfs<B> {
@@ -341,6 +358,8 @@ impl<B: StorageBackend> VeloVfs<B> {
             staging,
             file_lock,
             attr_overrides: Mutex::new(HashMap::new()),
+            total_read_bytes: AtomicU64::new(0),
+            total_direct_write_bytes: AtomicU64::new(0),
         })
     }
 
@@ -417,6 +436,29 @@ impl<B: StorageBackend> VeloVfs<B> {
         match &self.staging {
             Some(st) => st.upload_stats(),
             None => (0, 0),
+        }
+    }
+
+    /// Returns a lightweight lock-free transfer and upload progress snapshot for UI telemetry.
+    pub fn transfer_snapshot(&self) -> VfsTransferSnapshot {
+        let total_read_bytes = self.total_read_bytes.load(Ordering::Relaxed);
+        let (total_write_bytes, pending_uploads, active_upload) = match &self.staging {
+            Some(st) => (
+                st.uploaded_wire_bytes(),
+                st.pending_upload_count(),
+                st.active_upload_progress(),
+            ),
+            None => (
+                self.total_direct_write_bytes.load(Ordering::Relaxed),
+                0,
+                None,
+            ),
+        };
+        VfsTransferSnapshot {
+            total_read_bytes,
+            total_write_bytes,
+            pending_uploads,
+            active_upload,
         }
     }
 
@@ -1095,7 +1137,11 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         // 1. Check pinned local staging copy first (linearizable Read-After-Write!)
         if let Some(staging) = &self.staging {
             if let Some(res) = staging.read_at(context.file_id, offset, buf) {
-                return res.map_err(|e| e.to_ntstatus());
+                let n = res.map_err(|e| e.to_ntstatus())?;
+                if n > 0 {
+                    self.total_read_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                return Ok(n);
             }
         }
 
@@ -1104,7 +1150,8 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         let node = self
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
-        self.chunk_cache
+        let n = self
+            .chunk_cache
             .read_at(
                 context.file_id,
                 &node.canonical_path,
@@ -1113,7 +1160,11 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 buf,
                 &context.seq_tracker,
             )
-            .map_err(|e| e.to_ntstatus())
+            .map_err(|e| e.to_ntstatus())?;
+        if n > 0 {
+            self.total_read_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
     }
 
     fn write(
@@ -1161,6 +1212,10 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                         return Err(e.to_ntstatus());
                     }
                 };
+                if write_len > 0 {
+                    self.total_direct_write_bytes
+                        .fetch_add(write_len as u64, Ordering::Relaxed);
+                }
                 let new_gen = self.chunk_cache.invalidate_file(context.file_id);
                 context.record_write_through(
                     start,
@@ -2497,6 +2552,85 @@ mod tests {
 
         drop(vfs_alice);
         drop(vfs_bob);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn transfer_snapshot_tracks_read_write_counters_and_upload_success_hook() {
+        let tmp = std::env::temp_dir().join(format!("velomount_telem_vfs_{}", now_filetime()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let uploaded_log: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = uploaded_log.clone();
+        let backend = Arc::new(LocalBackend::new(&tmp, WriteStrategy::StageAndUpload).unwrap());
+        let vfs = VeloVfs::new(
+            backend,
+            VeloVfsConfig {
+                staging: StagingConfig {
+                    on_upload_success: Some(Arc::new(move |p, sz| {
+                        log_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((p.to_string(), sz));
+                    })),
+                    ..StagingConfig::default()
+                },
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        let w_file = wide_path(r"\video.bin");
+        let p_file = FspPath::from_u16_slice(&w_file);
+        let (ctx, _) = vfs
+            .create(
+                &p_file,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    file_attributes: FILE_ATTRIBUTE_ARCHIVE,
+                    security_descriptor: None,
+                    allocation_size: 0,
+                    granted_access: ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+                },
+            )
+            .unwrap();
+        let payload = vec![0x5Au8; 600 * 1024]; // 600 KiB > 256 KiB chunk loop
+        vfs.write(
+            &ctx,
+            WriteMode {
+                offset: 0,
+                write_to_eof: false,
+                constrained_io: false,
+            },
+            &payload,
+        )
+        .unwrap();
+        vfs.cleanup(&ctx, None, CleanupFlags::NONE);
+        vfs.close(ctx);
+        assert!(vfs.flush_pending_uploads(Duration::from_secs(5)));
+
+        let snap_after_write = vfs.transfer_snapshot();
+        assert_eq!(snap_after_write.total_write_bytes, payload.len() as u64);
+        assert_eq!(snap_after_write.pending_uploads, 0);
+        assert_eq!(
+            *uploaded_log.lock().unwrap(),
+            vec![(String::from("/video.bin"), payload.len() as u64)]
+        );
+
+        let (rctx, _) = vfs
+            .open(&p_file, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_READ_DATA)
+            .unwrap();
+        let mut rbuf = vec![0u8; 128 * 1024];
+        let rn = vfs.read(&rctx, 0, &mut rbuf).unwrap();
+        assert_eq!(rn, rbuf.len());
+        vfs.cleanup(&rctx, None, CleanupFlags::NONE);
+        vfs.close(rctx);
+
+        let snap_after_read = vfs.transfer_snapshot();
+        assert_eq!(snap_after_read.total_read_bytes, rbuf.len() as u64);
+
+        drop(vfs);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

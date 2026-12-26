@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_wnd;
+mod activity_log;
 mod config;
 mod drive_icon;
 mod fluent_ui;
@@ -30,6 +31,9 @@ use std::path::PathBuf;
 use about_wnd::{
     about_floss_notice_control_hwnd, about_window_hwnd, close_about_if_open, show_about_window,
     WINFSP_FLOSS_NOTICE,
+};
+use activity_log::{
+    activity_log_window_hwnd, close_activity_log_if_open, show_activity_log_window,
 };
 use config::{AppConfig, DriveProfile, ProfileBackendKind};
 use manager::{test_profile_connection, MountManager};
@@ -204,10 +208,27 @@ fn run_self_test() -> Result<(), String> {
         assert_eq!(refreshed_txt, "Fresh remote update!");
         println!("[4/7] Verified pre-mount Connection Test, live mount '{drive}\\', and Tray Cache Refresh");
 
-        // 5. Close About & Settings windows -> verify HWNDs destroyed to 0 while drive stays alive!
+        // 5. Open & close Activity Log window + About & Settings -> verify all HWNDs destroyed to 0 while drive stays alive!
+        let alog_h = show_activity_log_window(manager.clone(), settings_h, tray.icon_idle);
+        pump_pending_messages();
+        assert_ne!(alog_h, 0);
+        assert!(
+            !manager.activity_log_snapshot().is_empty(),
+            "activity log must record live mount events"
+        );
+        let t_snap = manager
+            .profile_transfer_snapshot(&live_prof.id)
+            .expect("mounted profile must expose transfer telemetry snapshot");
+        assert!(
+            t_snap.total_read_bytes > 0,
+            "live read on mounted drive must increment transfer read counter"
+        );
+
+        close_activity_log_if_open();
         close_about_if_open();
         close_settings_if_open();
         pump_pending_messages();
+        assert_eq!(activity_log_window_hwnd(), 0, "Activity Log window must be destroyed on close");
         assert_eq!(about_window_hwnd(), 0, "About window must be destroyed on close");
         assert_eq!(settings_window_hwnd(), 0, "Settings window must be destroyed on close");
 

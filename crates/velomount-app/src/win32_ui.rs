@@ -28,6 +28,7 @@ pub const WM_APP_NOTIFICATION: u32 = WM_APP + 4;
 pub const WM_APP_OAUTH_DONE: u32 = WM_APP + 5;
 pub const WM_APP_TEST_CONN_DONE: u32 = WM_APP + 6;
 pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 7;
+pub const WM_APP_MDNS_DONE: u32 = WM_APP + 8;
 pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 // ─── Standard Win32 Window Constants ─────────────────────────────────────────
@@ -564,6 +565,19 @@ pub struct TRACKMOUSEEVENT {
     pub dw_hover_time: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEMTIME {
+    pub w_year: u16,
+    pub w_month: u16,
+    pub w_day_of_week: u16,
+    pub w_day: u16,
+    pub w_hour: u16,
+    pub w_minute: u16,
+    pub w_second: u16,
+    pub w_milliseconds: u16,
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<WNDCLASSEXW>() == 80);
@@ -580,6 +594,7 @@ const _: () = {
     assert!(size_of::<NCCALCSIZE_PARAMS>() == 56);
     assert!(size_of::<MINMAXINFO>() == 40);
     assert!(size_of::<MONITORINFO>() == 40);
+    assert!(size_of::<SYSTEMTIME>() == 16);
 };
 
 // ─── External Win32 Libraries ────────────────────────────────────────────────
@@ -612,6 +627,11 @@ extern "system" {
         dw_minimum_working_set_size: isize,
         dw_maximum_working_set_size: isize,
     ) -> i32;
+    pub fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
+    pub fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> isize;
+    pub fn GlobalLock(h_mem: isize) -> *mut c_void;
+    pub fn GlobalUnlock(h_mem: isize) -> i32;
+    pub fn GlobalFree(h_mem: isize) -> isize;
 }
 
 #[link(name = "user32")]
@@ -648,6 +668,10 @@ extern "system" {
     ) -> i32;
     pub fn InvalidateRect(h_wnd: isize, lp_rect: *const RECT, b_erase: i32) -> i32;
     pub fn UpdateWindow(h_wnd: isize) -> i32;
+    pub fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+    pub fn EmptyClipboard() -> i32;
+    pub fn SetClipboardData(u_format: u32, h_mem: isize) -> isize;
+    pub fn CloseClipboard() -> i32;
     pub fn SetForegroundWindow(h_wnd: isize) -> i32;
     pub fn IsWindow(h_wnd: isize) -> i32;
     pub fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
@@ -1685,6 +1709,57 @@ pub fn available_drive_letters(include_drive: Option<&str>) -> Vec<String> {
         }
     }
     list
+}
+
+/// Returns the current local wall-clock time as `("HH:MM:SS", "YYYY-MM-DD HH:MM:SS")`.
+pub fn current_local_timestamps() -> (String, String) {
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    let hms = format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second);
+    let full = format!(
+        "{:04}-{:02}-{:02} {hms}",
+        st.w_year, st.w_month, st.w_day
+    );
+    (hms, full)
+}
+
+/// Copies UTF-8 `text` onto the Windows Clipboard as `CF_UNICODETEXT` (`\r\n` normalized).
+pub fn copy_text_to_clipboard(owner_hwnd: isize, text: &str) -> bool {
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+
+    let crlf_normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let wide = to_wide(&crlf_normalized);
+    let byte_len = wide.len() * size_of::<u16>();
+
+    unsafe {
+        if OpenClipboard(owner_hwnd) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let h_mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if h_mem == 0 {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(h_mem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(h_mem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(h_mem);
+
+        let ok = SetClipboardData(CF_UNICODETEXT, h_mem) != 0;
+        if !ok {
+            let _ = GlobalFree(h_mem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
 }
 
 /// Wraps a `WndProc` body with `std::panic::catch_unwind` so Rust panics never unwind across `user32.dll`.

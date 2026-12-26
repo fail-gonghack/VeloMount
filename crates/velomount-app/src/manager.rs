@@ -12,27 +12,83 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use velomount_core::{
+    is_app_lock_rel_path, is_velolock_filename,
     winfsp_dl::{FileSystemHost, MountOptions},
     ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, FileLockConfig, FileLockMode,
     FileLockNoticeHook, FtpBackend, FtpConfig, FtpEncoding, FtpSecurityMode, HostKeyPolicy,
     HttpDirAuth, HttpDirBackend, HttpDirConfig, LocalBackend, LockSnapshotEntry, NfsBackend,
     NfsConfig, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig, StagingConfig,
-    StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook, VeloVfs, VeloVfsConfig,
-    WriteStrategy,
+    StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs,
+    VeloVfsConfig, VfsTransferSnapshot, WriteStrategy,
 };
 
 use crate::about_wnd::{refresh_about_if_open, velomount_file_lock_guide_url};
+use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
     default_known_hosts_path, default_known_tls_certs_path, export_profiles_to_json_file,
     import_profiles_from_json_file, AppConfig, DriveProfile, FtpSecurityKind, HostKeyMode,
     ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
 use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
+use crate::fluent_ui::backend_visual_spec;
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{
-    to_wide, MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_OK, MB_YESNO,
-    WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION,
+    current_local_timestamps, to_wide, MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_OK,
+    MB_YESNO, WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION,
 };
+
+const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
+
+/// Severity level for in-memory session activity & diagnostic log entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Bounded in-memory event record (never persisted to disk, never stores credentials).
+#[derive(Clone, Debug)]
+pub struct ActivityLogEntry {
+    pub time_hms: String,
+    pub time_full: String,
+    pub level: ActivityLevel,
+    pub source: String,
+    pub message: String,
+}
+
+/// Formats a byte count into a concise human-readable label (`"420 B"`, `"32.0 KB"`, `"4.2 MB"`, `"1.85 GB"`).
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Formats a byte-per-second throughput rate (`"64 KB/s"`, `"18.4 MB/s"`, `"1.12 GB/s"`).
+pub fn format_human_rate(bytes_per_sec: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let bps = bytes_per_sec.max(0.0);
+    if bps < MB {
+        format!("{:.0} KB/s", (bps / KB).max(1.0))
+    } else if bps < GB {
+        format!("{:.1} MB/s", bps / MB)
+    } else {
+        format!("{:.2} GB/s", bps / GB)
+    }
+}
 
 /// Severity level for tray balloon notifications (`NIF_INFO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +150,7 @@ trait ActiveMountHandle: Send {
     fn refresh_caches(&self);
     fn active_locks(&self) -> Vec<LockSnapshotEntry>;
     fn pending_uploads(&self) -> usize;
+    fn transfer_snapshot(&self) -> VfsTransferSnapshot;
     fn force_unlock_all(&self) -> usize;
     fn flush_and_unmount(&mut self);
 }
@@ -116,6 +173,10 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
 
     fn pending_uploads(&self) -> usize {
         self.host.fs().pending_upload_count()
+    }
+
+    fn transfer_snapshot(&self) -> VfsTransferSnapshot {
+        self.host.fs().transfer_snapshot()
     }
 
     fn force_unlock_all(&self) -> usize {
@@ -194,6 +255,8 @@ struct ManagerInner {
     /// `STATUS_OBJECT_NAME_COLLISION`.
     active_share_tags: HashMap<String, String>,
     pending_notices: VecDeque<TrayNotice>,
+    activity_log: VecDeque<ActivityLogEntry>,
+    activity_seq: u64,
     last_notice_url: Option<String>,
     notify_hwnd: isize,
 }
@@ -222,10 +285,53 @@ impl MountManager {
                 active_hosts: HashMap::new(),
                 active_share_tags: HashMap::new(),
                 pending_notices: VecDeque::new(),
+                activity_log: VecDeque::with_capacity(64),
+                activity_seq: 0,
                 last_notice_url: None,
                 notify_hwnd: 0,
             }),
         })
+    }
+
+    /// Appends an entry to the bounded in-memory session activity ring buffer (`<= 200` entries).
+    pub fn record_activity(
+        &self,
+        level: ActivityLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let (time_hms, time_full) = current_local_timestamps();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity_seq += 1;
+        if guard.activity_log.len() >= MAX_ACTIVITY_LOG_ENTRIES {
+            guard.activity_log.pop_front();
+        }
+        guard.activity_log.push_back(ActivityLogEntry {
+            time_hms,
+            time_full,
+            level,
+            source: source.into(),
+            message: message.into(),
+        });
+    }
+
+    /// Returns recent activity entries in reverse chronological order (newest first).
+    pub fn activity_log_snapshot(&self) -> Vec<ActivityLogEntry> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity_log.iter().rev().cloned().collect()
+    }
+
+    pub fn activity_log_latest_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activity_seq
+    }
+
+    pub fn clear_activity_log(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.activity_log.clear();
+        guard.activity_seq += 1;
     }
 
     pub fn set_notify_hwnd(&self, hwnd: isize) {
@@ -258,6 +364,7 @@ impl MountManager {
         }
         set_language_preference(&norm);
         refresh_about_if_open();
+        refresh_activity_log_if_open();
         self.post_ui_update();
         Ok(())
     }
@@ -576,11 +683,13 @@ impl MountManager {
         std::thread::Builder::new()
             .name(format!("velomount-connect-{}", profile.id))
             .spawn(move || {
+                let upload_ok_hook = mgr.make_upload_success_hook(profile.name.clone());
                 let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
                 let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
                 let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
                 let res = build_and_mount_profile(
                     &profile,
+                    Some(upload_ok_hook),
                     Some(upload_hook),
                     Some(conflict_hook),
                     Some(lock_hook),
@@ -588,47 +697,67 @@ impl MountManager {
                     &share_tag,
                     true,
                 );
+                let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
                 let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let notice = match res {
+                let (notice, log_ev) = match res {
                     Ok((drive, handle)) => {
                         guard.active_hosts.insert(profile.id.clone(), handle);
-                        guard
-                            .states
-                            .insert(profile.id.clone(), MountState::Mounted { drive: drive.clone() });
+                        guard.states.insert(
+                            profile.id.clone(),
+                            MountState::Mounted {
+                                drive: drive.clone(),
+                            },
+                        );
                         let ro_note = if profile.read_only {
                             t("notice.ro_suffix")
                         } else {
                             ""
                         };
-                        Some((
-                            String::from(t("notice.mount_ok_title")),
-                            tf(
-                                "notice.mount_ok_body",
-                                &[
-                                    ("name", profile.name.as_str()),
-                                    ("drive", drive.as_str()),
-                                    ("ro", ro_note),
-                                ],
+                        (
+                            Some((
+                                String::from(t("notice.mount_ok_title")),
+                                tf(
+                                    "notice.mount_ok_body",
+                                    &[
+                                        ("name", profile.name.as_str()),
+                                        ("drive", drive.as_str()),
+                                        ("ro", ro_note),
+                                    ],
+                                ),
+                                NoticeLevel::Info,
+                            )),
+                            (
+                                ActivityLevel::Success,
+                                tf(
+                                    "alog.ev.mount_ok",
+                                    &[("drive", drive.as_str()), ("proto", proto_tag)],
+                                ),
                             ),
-                            NoticeLevel::Info,
-                        ))
+                        )
                     }
                     Err(err_msg) => {
                         guard.active_share_tags.remove(&profile.id);
                         guard
                             .states
                             .insert(profile.id.clone(), MountState::Error(err_msg.clone()));
-                        Some((
-                            String::from(t("notice.mount_fail_title")),
-                            tf(
-                                "notice.mount_fail_body",
-                                &[("name", profile.name.as_str()), ("error", err_msg.as_str())],
+                        (
+                            Some((
+                                String::from(t("notice.mount_fail_title")),
+                                tf(
+                                    "notice.mount_fail_body",
+                                    &[("name", profile.name.as_str()), ("error", err_msg.as_str())],
+                                ),
+                                NoticeLevel::Error,
+                            )),
+                            (
+                                ActivityLevel::Error,
+                                tf("alog.ev.mount_fail", &[("error", err_msg.as_str())]),
                             ),
-                            NoticeLevel::Error,
-                        ))
+                        )
                     }
                 };
                 drop(guard);
+                mgr.record_activity(log_ev.0, profile.name.clone(), log_ev.1);
                 mgr.post_ui_update();
                 if let Some((title, body, level)) = notice {
                     mgr.push_notice(title, body, level);
@@ -637,11 +766,40 @@ impl MountManager {
             .ok();
     }
 
+    fn make_upload_success_hook(self: &Arc<Self>, profile_name: String) -> UploadSuccessHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |remote_path, size_bytes| {
+            let leaf = remote_path.rsplit('/').next().unwrap_or(remote_path);
+            if is_velolock_filename(leaf) || is_app_lock_rel_path(remote_path) {
+                return;
+            }
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let sz_str = format_human_bytes(size_bytes);
+                mgr.record_activity(
+                    ActivityLevel::Success,
+                    profile_name.clone(),
+                    tf(
+                        "alog.ev.upload_ok",
+                        &[("path", remote_path), ("size", sz_str.as_str())],
+                    ),
+                );
+            }
+        })
+    }
+
     fn make_upload_error_hook(self: &Arc<Self>, profile_name: String) -> UploadErrorHook {
         let weak_mgr = Arc::downgrade(self);
         Arc::new(move |remote_path, err| {
             if let Some(mgr) = weak_mgr.upgrade() {
                 let err_str = err.to_string();
+                mgr.record_activity(
+                    ActivityLevel::Error,
+                    profile_name.clone(),
+                    tf(
+                        "alog.ev.upload_fail",
+                        &[("path", remote_path), ("error", err_str.as_str())],
+                    ),
+                );
                 mgr.push_notice(
                     t("notice.upload_fail_title"),
                     tf(
@@ -664,6 +822,14 @@ impl MountManager {
             if let Some(mgr) = weak_mgr.upgrade() {
                 let orig_name = orig_path.rsplit('/').next().unwrap_or(orig_path);
                 let backup_name = backup_path.rsplit('/').next().unwrap_or(backup_path);
+                mgr.record_activity(
+                    ActivityLevel::Warning,
+                    profile_name.clone(),
+                    tf(
+                        "alog.ev.conflict_backup",
+                        &[("file", orig_name), ("backup", backup_name)],
+                    ),
+                );
                 mgr.push_notice_with_url(
                     t("notice.conflict_backup_title"),
                     tf(
@@ -686,6 +852,14 @@ impl MountManager {
         Arc::new(move |remote_path, owner| {
             if let Some(mgr) = weak_mgr.upgrade() {
                 let file_name = remote_path.rsplit('/').next().unwrap_or(remote_path);
+                mgr.record_activity(
+                    ActivityLevel::Info,
+                    profile_name.clone(),
+                    tf(
+                        "alog.ev.locked_readonly",
+                        &[("file", file_name), ("owner", owner)],
+                    ),
+                );
                 mgr.push_notice_with_url(
                     t("notice.file_locked_title"),
                     tf(
@@ -725,11 +899,15 @@ impl MountManager {
             (prof, owner, share_tag)
         };
 
+        let upload_ok_hook = self.make_upload_success_hook(profile.name.clone());
         let upload_hook = self.make_upload_error_hook(profile.name.clone());
         let conflict_hook = self.make_upload_conflict_hook(profile.name.clone());
         let lock_hook = self.make_file_lock_notice_hook(profile.name.clone());
+        let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
+        let prof_name = profile.name.clone();
         match build_and_mount_profile(
             &profile,
+            Some(upload_ok_hook),
             Some(upload_hook),
             Some(conflict_hook),
             Some(lock_hook),
@@ -747,6 +925,14 @@ impl MountManager {
                     },
                 );
                 drop(guard);
+                self.record_activity(
+                    ActivityLevel::Success,
+                    prof_name,
+                    tf(
+                        "alog.ev.mount_ok",
+                        &[("drive", drive.as_str()), ("proto", proto_tag)],
+                    ),
+                );
                 self.post_ui_update();
                 Ok(drive)
             }
@@ -755,6 +941,11 @@ impl MountManager {
                 guard.active_share_tags.remove(&profile.id);
                 guard.states.insert(profile.id, MountState::Error(e.clone()));
                 drop(guard);
+                self.record_activity(
+                    ActivityLevel::Error,
+                    prof_name,
+                    tf("alog.ev.mount_fail", &[("error", e.as_str())]),
+                );
                 self.post_ui_update();
                 Err(e)
             }
@@ -763,7 +954,7 @@ impl MountManager {
 
     /// Starts unmounting `profile_id` asynchronously on a background worker thread.
     pub fn start_unmount_async(self: &Arc<Self>, profile_id: &str) {
-        let handle = {
+        let (handle, prof_name) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(h) = guard.active_hosts.remove(profile_id) else {
                 guard.active_share_tags.remove(profile_id);
@@ -772,10 +963,17 @@ impl MountManager {
                     .insert(profile_id.to_string(), MountState::Stopped);
                 return;
             };
+            let pname = guard
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| profile_id.to_string());
             guard
                 .states
                 .insert(profile_id.to_string(), MountState::Unmounting);
-            h
+            (h, pname)
         };
         self.post_ui_update();
 
@@ -792,6 +990,7 @@ impl MountManager {
                     guard.active_share_tags.remove(&id_owned);
                     guard.states.insert(id_owned, MountState::Stopped);
                 }
+                mgr.record_activity(ActivityLevel::Info, prof_name, t("alog.ev.unmounted"));
                 mgr.post_ui_update();
             })
             .ok();
@@ -872,6 +1071,15 @@ impl MountManager {
             .map_or(0, |h| h.pending_uploads())
     }
 
+    /// Returns a lock-free transfer counter and active upload progress snapshot for `profile_id`.
+    pub fn profile_transfer_snapshot(&self, profile_id: &str) -> Option<VfsTransferSnapshot> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .get(profile_id)
+            .map(|h| h.transfer_snapshot())
+    }
+
     /// Returns total background staged uploads queued/in-flight across all mounted drives.
     pub fn total_pending_uploads(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -894,12 +1102,30 @@ impl MountManager {
 
     /// Releases/force-unlocks all active locks currently tracked on a mounted profile.
     pub fn force_unlock_profile_locks(&self, profile_id: &str) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .active_hosts
-            .get(profile_id)
-            .map(|h| h.force_unlock_all())
-            .unwrap_or(0)
+        let (unlocked, prof_name) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cnt = guard
+                .active_hosts
+                .get(profile_id)
+                .map(|h| h.force_unlock_all())
+                .unwrap_or(0);
+            let pname = guard
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| profile_id.to_string());
+            (cnt, pname)
+        };
+        if unlocked > 0 {
+            self.record_activity(
+                ActivityLevel::Warning,
+                prof_name,
+                tf("alog.ev.locks_forced", &[("count", &unlocked.to_string())]),
+            );
+        }
+        unlocked
     }
 
     /// Flushes and unmounts ALL active drives synchronously (called on Tray `Exit` or `Unmount All`).
@@ -983,8 +1209,10 @@ pub fn prompt_manage_profile_locks_modal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_and_mount_profile(
     prof: &DriveProfile,
+    upload_success_hook: Option<UploadSuccessHook>,
     upload_error_hook: Option<UploadErrorHook>,
     upload_conflict_hook: Option<UploadConflictHook>,
     file_lock_notice_hook: Option<FileLockNoticeHook>,
@@ -1037,6 +1265,7 @@ fn build_and_mount_profile(
             ..default_cc
         },
         staging: StagingConfig {
+            on_upload_success: upload_success_hook,
             on_upload_error: upload_error_hook,
             on_upload_conflict: upload_conflict_hook,
             ..StagingConfig::default()

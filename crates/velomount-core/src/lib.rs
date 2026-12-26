@@ -17,6 +17,7 @@ pub mod file_lock;
 pub mod ftp;
 #[cfg(feature = "cloud")]
 pub mod http_dir;
+pub mod mdns;
 pub mod metadata_cache;
 #[cfg(feature = "lan")]
 pub mod nfs;
@@ -70,15 +71,17 @@ pub use file_lock::{
     FileLockConfig, FileLockManager, FileLockMode, FileLockNoticeHook, LockAcquireOutcome,
     LockMechanism, LockSnapshotEntry, VELOLOCK_PREFIX,
 };
+pub use mdns::{discover_lan_storage_services, DiscoveredLanService, MdnsStorageProtocol};
 pub use metadata_cache::{
     is_app_lock_file_name, is_app_lock_rel_path, MetadataCache, MetadataCacheConfig,
     RemoteChangeHook, ResolvedNode,
 };
 pub use staging::{
-    build_conflict_copy_path, default_conflict_host_tag, LockTokenLookupHook, StagingConfig,
-    StagingManager, UploadConflictHook, UploadErrorHook, UploadFinishedHook,
+    build_conflict_copy_path, default_conflict_host_tag, ActiveUploadProgress,
+    LockTokenLookupHook, StagingConfig, StagingManager, UploadConflictHook, UploadErrorHook,
+    UploadFinishedHook, UploadSuccessHook,
 };
-pub use vfs::{VeloVfs, VeloVfsConfig, VfsHandle};
+pub use vfs::{VeloVfs, VeloVfsConfig, VfsHandle, VfsTransferSnapshot};
 pub use winfsp_dl;
 
 /// Returns the crate version of `velomount-core`.

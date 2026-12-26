@@ -1117,6 +1117,18 @@ impl StorageBackend for FtpBackend {
         staged_path: &Path,
         expected_size: u64,
     ) -> BackendResult<RemoteMetadata> {
+        self.put_staged_file_with_progress(rel_path, staged_path, expected_size, None, None, &|_| {})
+    }
+
+    fn put_staged_file_with_progress(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        _expected_etag: Option<&str>,
+        _lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<RemoteMetadata> {
         if rel_path == "/" {
             return Err(BackendError::PermissionDenied);
         }
@@ -1137,6 +1149,7 @@ impl StorageBackend for FtpBackend {
         self.rt.block_on(async {
             let mut guard = slot.session.lock().await;
             for attempt in 0..2 {
+                on_progress(0);
                 if guard.is_none() {
                     *guard = Some(self.dial_new_session().await?);
                 }
@@ -1173,6 +1186,7 @@ impl StorageBackend for FtpBackend {
                                 )))
                             })?;
                         let mut copy_buf = vec![0u8; 256 * 1024];
+                        let mut sent = 0u64;
                         loop {
                             let n = f.read(&mut copy_buf).await.map_err(|e| {
                                 MetaAttemptErr::Fatal(BackendError::Io(format!(
@@ -1193,6 +1207,8 @@ impl StorageBackend for FtpBackend {
                                     "FTP STOR write error: {e}"
                                 )))
                             })?;
+                            sent += n as u64;
+                            on_progress(sent);
                         }
                     }
 

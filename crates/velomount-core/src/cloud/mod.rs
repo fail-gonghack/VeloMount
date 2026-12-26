@@ -709,6 +709,25 @@ impl StorageBackend for CloudBackend {
         expected_etag: Option<&str>,
         lock_token: Option<&str>,
     ) -> BackendResult<RemoteMetadata> {
+        self.put_staged_file_with_progress(
+            rel_path,
+            staged_path,
+            expected_size,
+            expected_etag,
+            lock_token,
+            &|_| {},
+        )
+    }
+
+    fn put_staged_file_with_progress(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<RemoteMetadata> {
         if let Some(ref dav) = self.webdav_client {
             if expected_etag.is_some() || lock_token.is_some() {
                 let file_key = Self::to_file_key(rel_path)?;
@@ -716,6 +735,9 @@ impl StorageBackend for CloudBackend {
                     let mut md = dav
                         .put_conditional(rel_path, staged_path, expected_size, expected_etag, lock_token)
                         .await?;
+                    if expected_size > 0 {
+                        on_progress(expected_size);
+                    }
                     if md.etag.is_none() {
                         if let Ok(fresh) = self.op.stat(&file_key).await {
                             md = metadata_to_remote(&fresh);
@@ -725,7 +747,82 @@ impl StorageBackend for CloudBackend {
                 });
             }
         }
-        self.put_staged_file(rel_path, staged_path, expected_size)
+
+        if rel_path == "/" {
+            return Err(BackendError::PermissionDenied);
+        }
+        let file_key = Self::to_file_key(rel_path)?;
+        let staged_owned = staged_path.to_path_buf();
+
+        self.rt.block_on(async {
+            let cap = self.op.info().capability();
+            if expected_size == 0 {
+                self.op
+                    .write(&file_key, Vec::<u8>::new())
+                    .await
+                    .map_err(map_opendal_err)?;
+            } else if cap.write_can_multi() && expected_size > MULTIPART_CHUNK_BYTES as u64 {
+                let mut f = tokio::fs::File::open(&staged_owned)
+                    .await
+                    .map_err(|e| BackendError::Io(format!("failed opening staged file: {e}")))?;
+                let mut writer = self
+                    .op
+                    .writer_with(&file_key)
+                    .chunk(MULTIPART_CHUNK_BYTES)
+                    .await
+                    .map_err(map_opendal_err)?;
+
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut sent = 0u64;
+                loop {
+                    let n = match f.read(&mut buf).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = writer.abort().await;
+                            return Err(BackendError::Io(format!("staged file read error: {e}")));
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if let Err(err) = writer.write(buf[..n].to_vec()).await {
+                        let _ = writer.abort().await;
+                        return Err(map_opendal_err(err));
+                    }
+                    sent += n as u64;
+                    on_progress(sent);
+                }
+                if let Err(err) = writer.close().await {
+                    let _ = writer.abort().await;
+                    return Err(map_opendal_err(err));
+                }
+            } else {
+                let data = tokio::fs::read(&staged_owned)
+                    .await
+                    .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?;
+                self.op
+                    .write(&file_key, data)
+                    .await
+                    .map_err(map_opendal_err)?;
+                on_progress(expected_size);
+            }
+
+            match self.op.stat(&file_key).await {
+                Ok(md) => Ok(metadata_to_remote(&md)),
+                Err(_) => {
+                    let now = now_filetime();
+                    Ok(RemoteMetadata {
+                        kind: EntryKind::File,
+                        size: expected_size,
+                        read_only: false,
+                        creation_time: now,
+                        last_access_time: now,
+                        last_write_time: now,
+                        etag: None,
+                    })
+                }
+            }
+        })
     }
 
     fn supports_native_lock(&self) -> bool {

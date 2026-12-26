@@ -28,6 +28,9 @@ const HYDRATE_BUF_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
 
 static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Callback invoked when a background staged upload completes cleanly (`(remote_rel_path, size_bytes)`).
+pub type UploadSuccessHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// Callback invoked when a background staged upload fails (`(remote_rel_path, error)`).
 pub type UploadErrorHook = Arc<dyn Fn(&str, &BackendError) + Send + Sync>;
 
@@ -134,6 +137,8 @@ pub struct StagingConfig {
     pub conflict_protection: bool,
     /// Short host identifier embedded in conflict backup filenames.
     pub conflict_host_tag: String,
+    /// Optional hook invoked whenever a background staged upload completes cleanly.
+    pub on_upload_success: Option<UploadSuccessHook>,
     /// Optional hook invoked whenever a background staged upload fails (e.g. for tray notifications).
     pub on_upload_error: Option<UploadErrorHook>,
     /// Optional hook invoked whenever a conflict backup copy is saved instead of overwriting.
@@ -150,6 +155,7 @@ impl fmt::Debug for StagingConfig {
             .field("max_staging_bytes", &self.max_staging_bytes)
             .field("conflict_protection", &self.conflict_protection)
             .field("conflict_host_tag", &self.conflict_host_tag)
+            .field("has_upload_success_hook", &self.on_upload_success.is_some())
             .field("has_upload_error_hook", &self.on_upload_error.is_some())
             .field("has_upload_conflict_hook", &self.on_upload_conflict.is_some())
             .field("has_lock_token_lookup", &self.lock_token_lookup.is_some())
@@ -165,11 +171,29 @@ impl Default for StagingConfig {
             max_staging_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB ceiling
             conflict_protection: true,
             conflict_host_tag: default_conflict_host_tag(),
+            on_upload_success: None,
             on_upload_error: None,
             on_upload_conflict: None,
             lock_token_lookup: None,
         }
     }
+}
+
+/// Snapshot of an in-flight background staged upload for live UI progress reporting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveUploadProgress {
+    /// Leaf filename currently uploading (e.g. `"movie.mp4"`).
+    pub file_name: String,
+    /// Bytes transmitted so far for this file (`0..=total_bytes`).
+    pub uploaded_bytes: u64,
+    /// Total file size in bytes.
+    pub total_bytes: u64,
+}
+
+struct InFlightUploadSlot {
+    file_name: String,
+    total_bytes: u64,
+    uploaded_bytes: AtomicU64,
 }
 
 struct StagedState {
@@ -252,10 +276,13 @@ struct StagingCore<B: StorageBackend> {
     upload_tx: Mutex<Option<Sender<UploadTask>>>,
     conflict_protection: bool,
     conflict_host_tag: String,
+    on_upload_success: Option<UploadSuccessHook>,
     on_upload_error: Option<UploadErrorHook>,
     on_upload_conflict: Option<UploadConflictHook>,
     lock_token_lookup: Mutex<Option<LockTokenLookupHook>>,
     on_upload_finished: Mutex<Option<UploadFinishedHook>>,
+    in_flight_uploads: Mutex<Vec<Arc<InFlightUploadSlot>>>,
+    uploaded_wire_bytes: AtomicU64,
     completed_uploads: AtomicUsize,
     failed_uploads: AtomicUsize,
     conflict_backups: AtomicUsize,
@@ -307,10 +334,13 @@ impl<B: StorageBackend> StagingManager<B> {
             } else {
                 config.conflict_host_tag
             },
+            on_upload_success: config.on_upload_success,
             on_upload_error: config.on_upload_error,
             on_upload_conflict: config.on_upload_conflict,
             lock_token_lookup: Mutex::new(config.lock_token_lookup),
             on_upload_finished: Mutex::new(None),
+            in_flight_uploads: Mutex::new(Vec::with_capacity(worker_count)),
+            uploaded_wire_bytes: AtomicU64::new(0),
             completed_uploads: AtomicUsize::new(0),
             failed_uploads: AtomicUsize::new(0),
             conflict_backups: AtomicUsize::new(0),
@@ -340,6 +370,25 @@ impl<B: StorageBackend> StagingManager<B> {
             self.core.completed_uploads.load(Ordering::Relaxed),
             self.core.failed_uploads.load(Ordering::Relaxed),
         )
+    }
+
+    /// Monotonic cumulative bytes uploaded over the backend by background staging workers.
+    pub fn uploaded_wire_bytes(&self) -> u64 {
+        self.core.uploaded_wire_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of the primary currently uploading file (if any worker is actively transmitting).
+    pub fn active_upload_progress(&self) -> Option<ActiveUploadProgress> {
+        let guard = self
+            .core
+            .in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.first().map(|slot| ActiveUploadProgress {
+            file_name: slot.file_name.clone(),
+            uploaded_bytes: slot.uploaded_bytes.load(Ordering::Relaxed),
+            total_bytes: slot.total_bytes,
+        })
     }
 
     /// Number of conflicting uploads preserved as sibling conflict backup copies.
@@ -941,6 +990,9 @@ impl<B: StorageBackend> StagingManager<B> {
                 }
                 self.core.chunk_cache.invalidate_file(file_id);
                 self.core.meta_cache.on_updated(&remote_path, md);
+                if let Some(hook) = &self.core.on_upload_success {
+                    hook(&remote_path, snap_size);
+                }
                 Ok(())
             }
             UploadOutcome::ConflictBackedUp => {
@@ -1227,17 +1279,63 @@ impl<B: StorageBackend> StagingManager<B> {
             .as_ref()
             .and_then(|lookup| lookup(remote_path));
 
+        let leaf_name = split_parent_and_leaf(remote_path)
+            .map(|(_, leaf)| leaf)
+            .unwrap_or(remote_path)
+            .to_string();
+        let progress_slot = Arc::new(InFlightUploadSlot {
+            file_name: leaf_name,
+            total_bytes: snap_size,
+            uploaded_bytes: AtomicU64::new(0),
+        });
+        core.in_flight_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(progress_slot.clone());
+
+        struct InFlightSlotGuard<'a, B: StorageBackend> {
+            core: &'a StagingCore<B>,
+            slot: Arc<InFlightUploadSlot>,
+        }
+        impl<B: StorageBackend> Drop for InFlightSlotGuard<'_, B> {
+            fn drop(&mut self) {
+                self.core
+                    .in_flight_uploads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|s| !Arc::ptr_eq(s, &self.slot));
+            }
+        }
+        let _slot_guard = InFlightSlotGuard {
+            core,
+            slot: progress_slot.clone(),
+        };
+
+        let high_water = AtomicU64::new(0);
+        let on_progress = |sent_so_far: u64| {
+            let clamped = sent_so_far.min(snap_size);
+            progress_slot
+                .uploaded_bytes
+                .store(clamped, Ordering::Relaxed);
+            let prev = high_water.load(Ordering::Relaxed);
+            if clamped > prev && high_water.compare_exchange(prev, clamped, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                core.uploaded_wire_bytes
+                    .fetch_add(clamped - prev, Ordering::Relaxed);
+            }
+        };
+
         let check_conflict = core.conflict_protection && exists_on_remote;
         let primary_res = if check_conflict
             && core.backend.supports_conditional_put()
             && base_etag.is_some()
         {
-            core.backend.put_staged_file_conditional(
+            core.backend.put_staged_file_with_progress(
                 remote_path,
                 snap_path,
                 snap_size,
                 base_etag,
                 lock_token.as_deref(),
+                &on_progress,
             )
         } else {
             // For backends without server-side `If-Match` (or missing ETag), perform a lightweight
@@ -1261,12 +1359,13 @@ impl<B: StorageBackend> StagingManager<B> {
             if let Some(reason) = preflight_conflict {
                 Err(BackendError::Conflict(reason))
             } else {
-                core.backend.put_staged_file_conditional(
+                core.backend.put_staged_file_with_progress(
                     remote_path,
                     snap_path,
                     snap_size,
                     None,
                     lock_token.as_deref(),
+                    &on_progress,
                 )
             }
         };
@@ -1308,10 +1407,27 @@ impl<B: StorageBackend> StagingManager<B> {
         reason: &str,
     ) -> UploadOutcome {
         let backup_path = build_conflict_copy_path(remote_path, &core.conflict_host_tag);
-        match core
-            .backend
-            .put_staged_file(&backup_path, snap_path, snap_size)
-        {
+        let backup_hw = AtomicU64::new(0);
+        let on_backup_prog = |sent_so_far: u64| {
+            let clamped = sent_so_far.min(snap_size);
+            let prev = backup_hw.load(Ordering::Relaxed);
+            if clamped > prev
+                && backup_hw
+                    .compare_exchange(prev, clamped, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                core.uploaded_wire_bytes
+                    .fetch_add(clamped - prev, Ordering::Relaxed);
+            }
+        };
+        match core.backend.put_staged_file_with_progress(
+            &backup_path,
+            snap_path,
+            snap_size,
+            None,
+            None,
+            &on_backup_prog,
+        ) {
             Ok(backup_md) => {
                 core.conflict_backups.fetch_add(1, Ordering::Relaxed);
                 core.meta_cache.on_created(&backup_path, backup_md);
@@ -1451,6 +1567,9 @@ impl<B: StorageBackend> StagingManager<B> {
             match outcome {
                 UploadOutcome::Uploaded(remote_md) => {
                     core.completed_uploads.fetch_add(1, Ordering::Relaxed);
+                    if let Some(hook) = &core.on_upload_success {
+                        hook(&remote_path, snap_size);
+                    }
                     let new_etag = remote_md.etag.clone();
                     let new_mtime = remote_md.last_write_time;
                     let new_size = remote_md.size;
