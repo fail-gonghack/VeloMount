@@ -186,9 +186,23 @@ struct ManagerInner {
     config: AppConfig,
     states: HashMap<String, MountState>,
     active_hosts: HashMap<String, Box<dyn ActiveMountHandle>>,
+    /// Tracks WinFsp UNC `share_tag` reservations (`profile_id -> share_tag`) across connecting
+    /// and active mounts so simultaneous mounts to the same host IP never collide with
+    /// `STATUS_OBJECT_NAME_COLLISION`.
+    active_share_tags: HashMap<String, String>,
     pending_notices: VecDeque<TrayNotice>,
     last_notice_url: Option<String>,
     notify_hwnd: isize,
+}
+
+impl ManagerInner {
+    fn reserve_unique_share_tag(&mut self, profile_id: &str, prof: &DriveProfile) -> String {
+        let base = preferred_share_tag_for_profile(prof);
+        let tag = allocate_unique_share_tag(&base, &self.active_share_tags, profile_id);
+        self.active_share_tags
+            .insert(profile_id.to_string(), tag.clone());
+        tag
+    }
 }
 
 /// Shared application controller coordinating saved profiles and live WinFsp mounts.
@@ -203,6 +217,7 @@ impl MountManager {
                 config,
                 states: HashMap::new(),
                 active_hosts: HashMap::new(),
+                active_share_tags: HashMap::new(),
                 pending_notices: VecDeque::new(),
                 last_notice_url: None,
                 notify_hwnd: 0,
@@ -450,7 +465,7 @@ impl MountManager {
 
     /// Starts mounting `profile_id` asynchronously on a background worker thread.
     pub fn start_mount_async(self: &Arc<Self>, profile_id: &str) {
-        let (profile, lock_owner_override) = {
+        let (profile, lock_owner_override, share_tag) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_hosts.contains_key(profile_id)
                 || matches!(
@@ -470,10 +485,11 @@ impl MountManager {
                 return;
             };
             let owner = guard.config.lock_owner_name.clone();
+            let share_tag = guard.reserve_unique_share_tag(&prof.id, &prof);
             guard
                 .states
                 .insert(prof.id.clone(), MountState::Connecting);
-            (prof, owner)
+            (prof, owner, share_tag)
         };
         self.post_ui_update();
 
@@ -490,6 +506,7 @@ impl MountManager {
                     Some(conflict_hook),
                     Some(lock_hook),
                     &lock_owner_override,
+                    &share_tag,
                     true,
                 );
                 let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -518,6 +535,7 @@ impl MountManager {
                         ))
                     }
                     Err(err_msg) => {
+                        guard.active_share_tags.remove(&profile.id);
                         guard
                             .states
                             .insert(profile.id.clone(), MountState::Error(err_msg.clone()));
@@ -608,7 +626,7 @@ impl MountManager {
 
     /// Synchronously mounts `profile_id` (used for `--self-test` deterministic verification).
     pub fn mount_blocking(self: &Arc<Self>, profile_id: &str) -> Result<String, String> {
-        let (profile, lock_owner_override) = {
+        let (profile, lock_owner_override, share_tag) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_hosts.contains_key(profile_id) {
                 return Err(String::from("already mounted"));
@@ -621,10 +639,11 @@ impl MountManager {
                 .cloned()
                 .ok_or_else(|| String::from("profile not found"))?;
             let owner = guard.config.lock_owner_name.clone();
+            let share_tag = guard.reserve_unique_share_tag(&prof.id, &prof);
             guard
                 .states
                 .insert(prof.id.clone(), MountState::Connecting);
-            (prof, owner)
+            (prof, owner, share_tag)
         };
 
         let upload_hook = self.make_upload_error_hook(profile.name.clone());
@@ -636,6 +655,7 @@ impl MountManager {
             Some(conflict_hook),
             Some(lock_hook),
             &lock_owner_override,
+            &share_tag,
             false,
         ) {
             Ok((drive, handle)) => {
@@ -653,6 +673,7 @@ impl MountManager {
             }
             Err(e) => {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_share_tags.remove(&profile.id);
                 guard.states.insert(profile.id, MountState::Error(e.clone()));
                 drop(guard);
                 self.post_ui_update();
@@ -666,6 +687,7 @@ impl MountManager {
         let handle = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(h) = guard.active_hosts.remove(profile_id) else {
+                guard.active_share_tags.remove(profile_id);
                 guard
                     .states
                     .insert(profile_id.to_string(), MountState::Stopped);
@@ -688,6 +710,7 @@ impl MountManager {
                 drop(h);
                 {
                     let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_share_tags.remove(&id_owned);
                     guard.states.insert(id_owned, MountState::Stopped);
                 }
                 mgr.post_ui_update();
@@ -760,6 +783,7 @@ impl MountManager {
     pub fn unmount_all_blocking(&self) {
         let handles: Vec<(String, Box<dyn ActiveMountHandle>)> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_share_tags.clear();
             guard.active_hosts.drain().collect()
         };
         for (id, mut h) in handles {
@@ -778,6 +802,7 @@ fn build_and_mount_profile(
     upload_conflict_hook: Option<UploadConflictHook>,
     file_lock_notice_hook: Option<FileLockNoticeHook>,
     lock_owner_override: &str,
+    share_tag_override: &str,
     apply_drive_icon: bool,
 ) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
     let chunk_bytes = prof.chunk_size_mib.clamp(1, 16) * 1024 * 1024;
@@ -869,7 +894,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", spec.share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name(spec.fs_name)
                     .with_read_only(prof.read_only),
                 mp_arg,
@@ -894,10 +919,9 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let share_tag = sanitize_share_tag(&prof.name);
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloFS")
                     .with_read_only(prof.read_only),
                 mp_arg,
@@ -905,7 +929,7 @@ fn build_and_mount_profile(
             )
         }
         ProfileBackendKind::Ftp => {
-            let (ftp_cfg, share_tag) = build_ftp_config_for_profile(prof, remote_root)?;
+            let (ftp_cfg, _default_share_tag) = build_ftp_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(FtpBackend::connect(ftp_cfg).map_err(|e| {
                 let err = e.to_string();
                 tf(
@@ -919,7 +943,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloFTP")
                     .with_read_only(effective_read_only),
                 mp_arg,
@@ -927,7 +951,7 @@ fn build_and_mount_profile(
             )
         }
         ProfileBackendKind::Smb => {
-            let (smb_cfg, share_tag) = build_smb_config_for_profile(prof, remote_root)?;
+            let (smb_cfg, _default_share_tag) = build_smb_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(SmbBackend::connect(smb_cfg).map_err(|e| {
                 let err = e.to_string();
                 tf(
@@ -941,7 +965,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloSMB")
                     .with_read_only(effective_read_only),
                 mp_arg,
@@ -949,7 +973,7 @@ fn build_and_mount_profile(
             )
         }
         ProfileBackendKind::Nfs => {
-            let (nfs_cfg, share_tag) = build_nfs_config_for_profile(prof, remote_root)?;
+            let (nfs_cfg, _default_share_tag) = build_nfs_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(NfsBackend::connect(nfs_cfg).map_err(|e| {
                 let err = e.to_string();
                 tf("err.nfs_connect_failed", &[("error", err.as_str())])
@@ -960,7 +984,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloNFS")
                     .with_read_only(effective_read_only),
                 mp_arg,
@@ -968,7 +992,8 @@ fn build_and_mount_profile(
             )
         }
         ProfileBackendKind::HttpDir => {
-            let (http_cfg, share_tag) = build_http_dir_config_for_profile(prof, remote_root)?;
+            let (http_cfg, _default_share_tag) =
+                build_http_dir_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(HttpDirBackend::connect(http_cfg).map_err(|e| {
                 let err = e.to_string();
                 tf("err.http_connect_failed", &[("error", err.as_str())])
@@ -979,7 +1004,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloHTTP")
                     .with_read_only(true),
                 mp_arg,
@@ -987,7 +1012,7 @@ fn build_and_mount_profile(
             )
         }
         ProfileBackendKind::Sftp => {
-            let (sftp_cfg, share_tag) = build_sftp_config_for_profile(prof, remote_root)?;
+            let (sftp_cfg, _default_share_tag) = build_sftp_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(SftpBackend::connect(sftp_cfg).map_err(|e| {
                 let err = e.to_string();
                 tf(
@@ -1001,7 +1026,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag)
+                MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloSFTP")
                     .with_read_only(prof.read_only),
                 mp_arg,
@@ -1015,7 +1040,6 @@ struct PreparedCloudProfile {
     config: CloudConfig,
     display_name: &'static str,
     fs_name: &'static str,
-    share_tag: String,
     target_desc: String,
 }
 
@@ -1186,7 +1210,6 @@ fn build_cloud_config_for_profile(
                 config,
                 display_name: "WebDAV",
                 fs_name: "VeloDAV",
-                share_tag: sanitize_share_tag(&prof.name),
                 target_desc: endpoint.to_string(),
             })
         }
@@ -1227,7 +1250,6 @@ fn build_cloud_config_for_profile(
                 config,
                 display_name: "S3",
                 fs_name: "VeloS3",
-                share_tag: sanitize_share_tag(bucket),
                 target_desc,
             })
         }
@@ -1266,7 +1288,6 @@ fn build_cloud_config_for_profile(
                 config,
                 display_name: "Google Drive",
                 fs_name: "VeloGDrive",
-                share_tag: sanitize_share_tag(&prof.name),
                 target_desc,
             })
         }
@@ -1296,7 +1317,6 @@ fn build_cloud_config_for_profile(
                 config,
                 display_name: "OneDrive",
                 fs_name: "VeloOneDrive",
-                share_tag: sanitize_share_tag(&prof.name),
                 target_desc: String::from("Microsoft OneDrive (Graph API)"),
             })
         }
@@ -1713,6 +1733,51 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
     }
 }
 
+fn preferred_share_tag_for_profile(prof: &DriveProfile) -> String {
+    let raw = match prof.backend_kind {
+        ProfileBackendKind::Sftp => prof.sftp_host.trim(),
+        ProfileBackendKind::Ftp => prof.ftp_host.trim(),
+        ProfileBackendKind::Nfs => prof.nfs_host.trim(),
+        ProfileBackendKind::Smb => prof
+            .smb_share
+            .trim()
+            .trim_matches(|c| c == '/' || c == '\\'),
+        ProfileBackendKind::S3 => prof.s3_bucket.trim(),
+        ProfileBackendKind::WebDav
+        | ProfileBackendKind::GoogleDrive
+        | ProfileBackendKind::OneDrive
+        | ProfileBackendKind::HttpDir
+        | ProfileBackendKind::LocalFolder => prof.name.trim(),
+    };
+    sanitize_share_tag(if raw.is_empty() { &prof.name } else { raw })
+}
+
+fn allocate_unique_share_tag(
+    base_tag: &str,
+    reserved: &HashMap<String, String>,
+    self_profile_id: &str,
+) -> String {
+    let clean_base = sanitize_share_tag(base_tag);
+    let is_taken = |candidate: &str| -> bool {
+        reserved
+            .iter()
+            .any(|(pid, existing)| pid != self_profile_id && existing.eq_ignore_ascii_case(candidate))
+    };
+    if !is_taken(&clean_base) {
+        return clean_base;
+    }
+    for n in 2u32..10_000 {
+        let suffix = format!("_{n}");
+        let max_prefix = 32usize.saturating_sub(suffix.len());
+        let prefix: String = clean_base.chars().take(max_prefix).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("mount_{}", sanitize_share_tag(self_profile_id))
+}
+
 fn sanitize_share_tag(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -1781,5 +1846,46 @@ mod tests {
 
         crate::i18n::set_language_preference(&prev);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unique_share_tag_preserves_clean_single_mount_and_disambiguates_same_ip_collisions() {
+        let mut reserved: HashMap<String, String> = HashMap::new();
+
+        let sftp_prof = DriveProfile {
+            id: String::from("p-sftp"),
+            backend_kind: ProfileBackendKind::Sftp,
+            sftp_host: String::from("192.168.0.11"),
+            ..DriveProfile::default()
+        };
+        let ftp_prof = DriveProfile {
+            id: String::from("p-ftp"),
+            backend_kind: ProfileBackendKind::Ftp,
+            ftp_host: String::from("192.168.0.11"),
+            ..DriveProfile::default()
+        };
+        let nfs_prof = DriveProfile {
+            id: String::from("p-nfs"),
+            backend_kind: ProfileBackendKind::Nfs,
+            nfs_host: String::from("192.168.0.11"),
+            ..DriveProfile::default()
+        };
+
+        let t1 = allocate_unique_share_tag(&preferred_share_tag_for_profile(&sftp_prof), &reserved, &sftp_prof.id);
+        assert_eq!(t1, "192.168.0.11");
+        reserved.insert(sftp_prof.id.clone(), t1);
+
+        let t2 = allocate_unique_share_tag(&preferred_share_tag_for_profile(&ftp_prof), &reserved, &ftp_prof.id);
+        assert_eq!(t2, "192.168.0.11_2");
+        reserved.insert(ftp_prof.id.clone(), t2);
+
+        let t3 = allocate_unique_share_tag(&preferred_share_tag_for_profile(&nfs_prof), &reserved, &nfs_prof.id);
+        assert_eq!(t3, "192.168.0.11_3");
+        reserved.insert(nfs_prof.id.clone(), t3);
+
+        // Releasing slot 2 frees `_2` cleanly for subsequent mounts
+        reserved.remove(&ftp_prof.id);
+        let t4 = allocate_unique_share_tag("192.168.0.11", &reserved, "p-sftp-2");
+        assert_eq!(t4, "192.168.0.11_2");
     }
 }

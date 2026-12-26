@@ -189,6 +189,40 @@ struct StagedState {
     base_captured: bool,
     uploading: bool,
     deleted: bool,
+    /// Reusable local staging `File` handle held open across consecutive `write_at` / `set_len` /
+    /// `read_at` IRPs to avoid Windows Defender (`MsMpEng.exe`) real-time scan hooks and NTFS
+    /// open/close churn on every 64 KiB block. Always closed via `close_active_file()` before any
+    /// `fs::copy` snapshot or `fs::remove_file` on Windows.
+    active_file: Option<File>,
+}
+
+impl StagedState {
+    /// Flushes and closes the cached local staging file handle so subsequent Windows
+    /// `fs::copy`, `remove_file`, or `remove_dir_all` calls never hit `ERROR_SHARING_VIOLATION`.
+    fn close_active_file(&mut self) {
+        if let Some(mut f) = self.active_file.take() {
+            let _ = f.flush();
+            drop(f);
+        }
+    }
+
+    /// Returns a mutable reference to the reusable local read/write file handle, opening it lazily.
+    fn open_active_file_mut(&mut self) -> BackendResult<&mut File> {
+        if self.active_file.is_none() {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&self.local_path)
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            self.active_file = Some(f);
+        }
+        Ok(self
+            .active_file
+            .as_mut()
+            .expect("active_file was just initialized"))
+    }
 }
 
 struct StagedEntry {
@@ -534,7 +568,13 @@ impl<B: StorageBackend> StagingManager<B> {
     /// Stages a brand-new 0-byte file on `Create` without blocking on network upload.
     pub fn create_new_staged(&self, file_id: u64, canonical_path: &str) -> BackendResult<()> {
         let local_path = self.core.staging_dir.join(format!("stage_{file_id}.bin"));
-        File::create(&local_path).map_err(|e| BackendError::Io(e.to_string()))?;
+        let active_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .map_err(|e| BackendError::Io(e.to_string()))?;
 
         let now = now_filetime();
         let entry = Arc::new(StagedEntry {
@@ -554,6 +594,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 base_captured: false,
                 uploading: false,
                 deleted: false,
+                active_file: Some(active_file),
             }),
         });
 
@@ -583,7 +624,12 @@ impl<B: StorageBackend> StagingManager<B> {
         )?;
         let now = now_filetime();
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        File::create(&st.local_path).map_err(|e| BackendError::Io(e.to_string()))?;
+        {
+            let f = st.open_active_file_mut()?;
+            f.set_len(0).map_err(|e| BackendError::Io(e.to_string()))?;
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+        }
         self.adjust_staged_bytes(st.size, 0)?;
         st.size = 0;
         st.last_write_time = now;
@@ -606,7 +652,7 @@ impl<B: StorageBackend> StagingManager<B> {
             .get(&file_id)
             .cloned()?;
 
-        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.deleted {
             return Some(Err(BackendError::NotFound));
         }
@@ -614,11 +660,19 @@ impl<B: StorageBackend> StagingManager<B> {
             return Some(Ok(0));
         }
 
+        let max_to_read = (st.size - offset).min(dst.len() as u64) as usize;
         let res = (|| -> BackendResult<usize> {
-            let mut f = File::open(&st.local_path).map_err(|e| BackendError::Io(e.to_string()))?;
+            let mut temp_file: Option<File> = None;
+            let f: &mut File = match st.active_file.as_mut() {
+                Some(active) => active,
+                None => {
+                    let opened = File::open(&st.local_path)
+                        .map_err(|e| BackendError::Io(e.to_string()))?;
+                    temp_file.insert(opened)
+                }
+            };
             f.seek(SeekFrom::Start(offset))
                 .map_err(|e| BackendError::Io(e.to_string()))?;
-            let max_to_read = (st.size - offset).min(dst.len() as u64) as usize;
             let mut total = 0usize;
             while total < max_to_read {
                 match f.read(&mut dst[total..max_to_read]) {
@@ -681,21 +735,18 @@ impl<B: StorageBackend> StagingManager<B> {
         let new_size = st.size.max(new_end);
         self.adjust_staged_bytes(st.size, new_size)?;
 
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&st.local_path)
-            .map_err(|e| BackendError::Io(e.to_string()))?;
-        if start > st.size {
-            f.set_len(start)
+        let old_size = st.size;
+        {
+            let f = st.open_active_file_mut()?;
+            if start > old_size {
+                f.set_len(start)
+                    .map_err(|e| BackendError::Io(e.to_string()))?;
+            }
+            f.seek(SeekFrom::Start(start))
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            f.write_all(&data[..write_len])
                 .map_err(|e| BackendError::Io(e.to_string()))?;
         }
-        f.seek(SeekFrom::Start(start))
-            .map_err(|e| BackendError::Io(e.to_string()))?;
-        f.write_all(&data[..write_len])
-            .map_err(|e| BackendError::Io(e.to_string()))?;
 
         let now = now_filetime();
         st.size = new_size;
@@ -732,14 +783,11 @@ impl<B: StorageBackend> StagingManager<B> {
 
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         self.adjust_staged_bytes(st.size, new_size)?;
-        let f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&st.local_path)
-            .map_err(|e| BackendError::Io(e.to_string()))?;
-        f.set_len(new_size)
-            .map_err(|e| BackendError::Io(e.to_string()))?;
+        {
+            let f = st.open_active_file_mut()?;
+            f.set_len(new_size)
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+        }
 
         let now = now_filetime();
         st.size = new_size;
@@ -777,6 +825,9 @@ impl<B: StorageBackend> StagingManager<B> {
             if was_writer {
                 st.write_handles = st.write_handles.saturating_sub(1);
             }
+            if st.write_handles == 0 {
+                st.close_active_file();
+            }
             if st.deleted {
                 if st.open_handles == 0 && st.write_handles == 0 && !st.uploading {
                     evict_clean = true;
@@ -805,7 +856,7 @@ impl<B: StorageBackend> StagingManager<B> {
             self.enqueue_upload(file_id, &entry);
         } else if evict_clean {
             let mut map = self.core.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if (st.deleted
                 || (st.open_handles == 0
                     && st.write_handles == 0
@@ -813,6 +864,7 @@ impl<B: StorageBackend> StagingManager<B> {
                     && st.dirty_generation == st.uploaded_generation))
                 && !st.uploading
             {
+                st.close_active_file();
                 self.core
                     .total_staged_bytes
                     .fetch_sub(st.size, Ordering::SeqCst);
@@ -837,10 +889,11 @@ impl<B: StorageBackend> StagingManager<B> {
         };
 
         let (gen_to_upload, remote_path, snap_path, snap_size, exists_remote, base_etag, base_mtime, base_size, base_captured) = {
-            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.deleted || st.dirty_generation <= st.uploaded_generation {
                 return Ok(());
             }
+            st.close_active_file();
             let snap = self
                 .core
                 .staging_dir
@@ -932,6 +985,7 @@ impl<B: StorageBackend> StagingManager<B> {
         };
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         st.deleted = true;
+        st.close_active_file();
         let existed_remote = st.exists_on_remote;
         let _ = self.adjust_staged_bytes(st.size, 0);
         st.size = 0;
@@ -1146,6 +1200,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 base_captured: base_md.is_some(),
                 uploading: false,
                 deleted: false,
+                active_file: None,
             }),
         });
         map.insert(file_id, entry.clone());
@@ -1319,6 +1374,7 @@ impl<B: StorageBackend> StagingManager<B> {
                     st.uploading = false;
                     None
                 } else {
+                    st.close_active_file();
                     let snap = core
                         .staging_dir
                         .join(format!("upload_{}_gen{}.tmp", task.file_id, st.dirty_generation));
@@ -1487,13 +1543,14 @@ impl<B: StorageBackend> StagingManager<B> {
                     // Re-verify under map + entry locks before deleting the staged file so a concurrent
                     // `open` or `write` cannot race with cleanup.
                     let mut map = core.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     if (st.deleted
                         || (st.open_handles == 0
                             && st.write_handles == 0
                             && st.dirty_generation == st.uploaded_generation))
                         && !st.uploading
                     {
+                        st.close_active_file();
                         core.total_staged_bytes.fetch_sub(st.size, Ordering::SeqCst);
                         let _ = fs::remove_file(&st.local_path);
                         drop(st);
@@ -1526,6 +1583,20 @@ impl<B: StorageBackend> Drop for StagingManager<B> {
             .take();
         for w in self.workers.drain(..) {
             let _ = w.join();
+        }
+        // Release every cached OS file handle before removing `staging_dir` so Windows never
+        // fails `remove_dir_all` with `ERROR_SHARING_VIOLATION` on abrupt unmount.
+        {
+            let mut map = self
+                .core
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for entry in map.values() {
+                let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.close_active_file();
+            }
+            map.clear();
         }
         let _ = fs::remove_dir_all(&self.core.staging_dir);
     }
@@ -1686,5 +1757,87 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, "/failed_upload.bin");
         assert_eq!(errs[0].1, BackendError::PermissionDenied);
+    }
+
+    #[test]
+    fn reusable_staging_handle_supports_multi_write_overwrite_sync_discard_and_drop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_handle_reuse_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let remote_root = tmp.join("remote");
+        let stage_root = tmp.join("stage");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let backend = Arc::new(LocalBackend::new(&remote_root, WriteStrategy::StageAndUpload).unwrap());
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(4));
+        let chunks = Arc::new(ChunkCache::new(backend.clone(), sem, ChunkCacheConfig::default()));
+
+        let mgr = StagingManager::new(
+            backend,
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root.clone()),
+                upload_workers: 2,
+                max_staging_bytes: 32 * 1024 * 1024,
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let empty_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+
+        // 1. Create + 64 consecutive 64 KiB writes reusing the same OS File handle
+        mgr.create_new_staged(100, "/multi.bin").unwrap();
+        let block = vec![0x5Au8; 64 * 1024];
+        for i in 0..64u64 {
+            mgr.write_at(100, "/multi.bin", &empty_md, i * 64 * 1024, false, false, &block, true)
+                .unwrap();
+        }
+        // Verify read_at works directly against the open reusable handle
+        let mut rbuf = vec![0u8; 4096];
+        let n = mgr.read_at(100, 32 * 64 * 1024, &mut rbuf).unwrap().unwrap();
+        assert_eq!(n, 4096);
+        assert!(rbuf.iter().all(|&b| b == 0x5A));
+
+        // 2. Overwrite while handle is open must truncate cleanly without Windows sharing violation
+        mgr.overwrite_staged(100, "/multi.bin", Some(&empty_md), true)
+            .unwrap();
+        mgr.write_at(100, "/multi.bin", &empty_md, 0, false, false, b"overwritten-v2", true)
+            .unwrap();
+
+        // 3. sync_file_now while handle is still open must close handle cleanly before snapshot copy
+        mgr.sync_file_now(100).unwrap();
+        assert_eq!(
+            fs::read_to_string(remote_root.join("multi.bin")).unwrap(),
+            "overwritten-v2"
+        );
+
+        // 4. Subsequent write lazily reopens handle, and discard closes + removes local file cleanly
+        mgr.write_at(100, "/multi.bin", &empty_md, 0, false, false, b"after-sync", true)
+            .unwrap();
+        assert!(mgr.discard(100));
+
+        // 5. Open another staged file and leave it open across Drop -> staging_dir must still be deleted!
+        mgr.create_new_staged(200, "/abrupt.bin").unwrap();
+        mgr.write_at(200, "/abrupt.bin", &empty_md, 0, false, false, b"pending", true)
+            .unwrap();
+        drop(mgr);
+        assert!(
+            !stage_root.exists(),
+            "Drop must release all cached staging File handles before remove_dir_all"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
