@@ -16,17 +16,25 @@
 #![allow(dead_code)]
 
 use core::ffi::c_void;
-use core::mem::{size_of, transmute_copy};
+use core::mem::{size_of, transmute_copy, zeroed};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::config::ProfileBackendKind;
 use crate::win32_ui::{
-    scale_dpi, to_wide, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GetGlyphIndicesW,
-    GetProcAddress, LoadLibraryExW, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, SelectObject,
-    SetBkMode, SetTextColor, BITMAPINFOHEADER, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HKEY_CURRENT_USER, KEY_READ,
-    LOAD_LIBRARY_SEARCH_SYSTEM32, RECT, REG_DWORD, SRCCOPY,
+    catch_wndproc, scale_dpi, to_wide, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteDC,
+    DeleteObject, DestroyWindow, DrawTextW, EndPaint, FillRect, GetClientRect, GetGlyphIndicesW,
+    GetModuleHandleW, GetMonitorInfoW, GetProcAddress, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, InvalidateRect, IsWindow, LoadCursorW, LoadLibraryExW, MonitorFromWindow,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, SelectObject, SetBkMode, SetTextColor,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateWindow, BITMAPINFOHEADER, DT_CALCRECT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    GWLP_USERDATA, HKEY_CURRENT_USER, HTTRANSPARENT, IDC_ARROW, KEY_READ,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, POINT, RECT,
+    REG_DWORD, SRCCOPY, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 // ─── Genuine Windows 10/11 Segoe Fluent / MDL2 System Glyph Codepoints ───────
@@ -142,6 +150,12 @@ pub struct FluentPalette {
     pub toggle_off_knob: Color,
     pub toggle_on_knob: Color,
 
+    pub scrollbar_thumb: Color,
+    pub scrollbar_thumb_hover: Color,
+    pub tooltip_bg: Color,
+    pub tooltip_border: Color,
+    pub tooltip_shadow: Color,
+
     pub text_primary: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
@@ -201,6 +215,12 @@ impl FluentPalette {
             toggle_off_border: Color::rgb(134, 134, 134),
             toggle_off_knob: Color::rgb(92, 92, 92),
             toggle_on_knob: Color::rgb(255, 255, 255),
+
+            scrollbar_thumb: Color::rgba(0, 0, 0, 74),
+            scrollbar_thumb_hover: Color::rgba(0, 0, 0, 140),
+            tooltip_bg: Color::rgb(255, 255, 255),
+            tooltip_border: Color::rgb(204, 204, 204),
+            tooltip_shadow: Color::rgba(0, 0, 0, 26),
 
             text_primary: Color::rgb(26, 26, 26),
             text_secondary: Color::rgb(95, 95, 95),
@@ -262,6 +282,12 @@ impl FluentPalette {
             toggle_off_border: Color::rgb(154, 154, 154),
             toggle_off_knob: Color::rgb(206, 206, 206),
             toggle_on_knob: Color::rgb(255, 255, 255),
+
+            scrollbar_thumb: Color::rgba(255, 255, 255, 76),
+            scrollbar_thumb_hover: Color::rgba(255, 255, 255, 152),
+            tooltip_bg: Color::rgb(22, 22, 22),
+            tooltip_border: Color::rgb(82, 82, 82),
+            tooltip_shadow: Color::rgba(0, 0, 0, 102),
 
             text_primary: Color::rgb(255, 255, 255),
             text_secondary: Color::rgb(184, 184, 184),
@@ -459,9 +485,11 @@ struct DwmMargins {
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const DWMWA_TEXT_COLOR: u32 = 36;
 const DWMWCP_ROUND: i32 = 2;
+const DWMWCP_ROUNDSMALL: i32 = 3;
 
 #[derive(Clone, Copy)]
 struct DwmApiFns {
@@ -537,6 +565,72 @@ pub fn apply_win11_window_theme(hwnd: isize, palette: &FluentPalette) {
     apply_win11_theme_inner(hwnd, palette, palette.bg_window);
 }
 
+/// Applies Windows 11 `8px` rounded corners, DWM drop shadow, and `1px` border to a custom popup menu.
+pub fn apply_win11_popup_menu_theme(hwnd: isize, palette: &FluentPalette) {
+    if hwnd == 0 {
+        return;
+    }
+    let Some(dwm) = dwm_api_fns() else {
+        return;
+    };
+    let dark_val: i32 = i32::from(palette.is_dark);
+    let corner_val: i32 = DWMWCP_ROUND;
+    let border_col: u32 = palette.tooltip_border.to_colorref();
+    unsafe {
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const i32 as *const c_void,
+            4,
+        );
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_val as *const i32 as *const c_void,
+            4,
+        );
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const u32 as *const c_void,
+            4,
+        );
+    }
+}
+
+/// Applies Windows 11 4px small rounded corners, DWM drop shadow, and 1px border color to a popup tooltip.
+pub fn apply_win11_tooltip_theme(hwnd: isize, palette: &FluentPalette) {
+    if hwnd == 0 {
+        return;
+    }
+    let Some(dwm) = dwm_api_fns() else {
+        return;
+    };
+    let dark_val: i32 = i32::from(palette.is_dark);
+    let corner_val: i32 = DWMWCP_ROUNDSMALL;
+    let border_col: u32 = palette.tooltip_border.to_colorref();
+    unsafe {
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const i32 as *const c_void,
+            4,
+        );
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_val as *const i32 as *const c_void,
+            4,
+        );
+        let _ = (dwm.set_attr)(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const u32 as *const c_void,
+            4,
+        );
+    }
+}
+
 /// Configures DWM for a VS Code / Windows 11 unified custom title bar (`ExtendsContentIntoTitleBar`),
 /// keeping native DWM drop shadow, rounded corners, and dark/light outer border synchronization.
 pub fn enable_win11_custom_titlebar(hwnd: isize, palette: &FluentPalette) {
@@ -585,7 +679,12 @@ struct GdiPlusApi {
     fill_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
     draw_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
     fill_ellipse: unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32,
+    draw_arc:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32) -> i32,
     draw_line: unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32,
+    set_clip_rect_i:
+        unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32, i32) -> i32,
+    reset_clip: unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
 unsafe impl Send for GdiPlusApi {}
@@ -642,7 +741,10 @@ fn gdiplus() -> Option<&'static GdiPlusApi> {
                 fill_path: sym(h, b"GdipFillPath\0")?,
                 draw_path: sym(h, b"GdipDrawPath\0")?,
                 fill_ellipse: sym(h, b"GdipFillEllipse\0")?,
+                draw_arc: sym(h, b"GdipDrawArc\0")?,
                 draw_line: sym(h, b"GdipDrawLine\0")?,
+                set_clip_rect_i: sym(h, b"GdipSetClipRectI\0")?,
+                reset_clip: sym(h, b"GdipResetClip\0")?,
             })
         })
         .as_ref()
@@ -829,6 +931,34 @@ pub const fn pt_in_rect(rc: RECT, px: i32, py: i32) -> bool {
     px >= rc.left && px < rc.right && py >= rc.top && py < rc.bottom
 }
 
+/// Computes the thumb rectangle inside `track_rc` when `content_h > view_h`.
+/// Returns `None` when all content fits within `view_h` (no scrollbar needed).
+pub fn compute_scrollbar_thumb_rect(
+    track_rc: RECT,
+    content_h: i32,
+    view_h: i32,
+    scroll_pos: i32,
+    min_thumb_h: i32,
+) -> Option<RECT> {
+    let track_h = track_rc.bottom - track_rc.top;
+    if content_h <= view_h || view_h <= 0 || track_h <= 0 {
+        return None;
+    }
+    let raw_thumb_h = ((track_h as i64 * view_h as i64) / (content_h as i64)) as i32;
+    let thumb_h = raw_thumb_h.clamp(min_thumb_h.min(track_h).max(1), track_h);
+    let max_scroll = (content_h - view_h).max(1);
+    let avail_travel = (track_h - thumb_h).max(0);
+    let clamped_scroll = scroll_pos.clamp(0, max_scroll);
+    let thumb_top =
+        track_rc.top + ((avail_travel as i64 * clamped_scroll as i64) / (max_scroll as i64)) as i32;
+    Some(RECT {
+        left: track_rc.left,
+        top: thumb_top,
+        right: track_rc.right,
+        bottom: thumb_top + thumb_h,
+    })
+}
+
 // ─── Offscreen Double-Buffered GDI+ Vector Canvas ────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -919,6 +1049,41 @@ impl FluentCanvas {
                 0,
                 SRCCOPY,
             );
+        }
+    }
+
+    /// Synchronizes both Win32 GDI (`IntersectClipRect`) and GDI+ (`GdipSetClipRectI`) clip regions
+    /// so scrolled cards never bleed past the viewport into headers or bottom bars.
+    pub fn set_clip_rect(&self, rc: RECT) -> i32 {
+        let saved = unsafe { crate::win32_ui::SaveDC(self.hdc) };
+        unsafe {
+            crate::win32_ui::IntersectClipRect(self.hdc, rc.left, rc.top, rc.right, rc.bottom);
+        }
+        if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
+            unsafe {
+                let _ = (api.set_clip_rect_i)(
+                    self.gp,
+                    rc.left,
+                    rc.top,
+                    (rc.right - rc.left).max(0),
+                    (rc.bottom - rc.top).max(0),
+                    0, // CombineModeReplace
+                );
+            }
+        }
+        saved
+    }
+
+    pub fn reset_clip(&self, saved_dc: i32) {
+        if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
+            unsafe {
+                let _ = (api.reset_clip)(self.gp);
+            }
+        }
+        if saved_dc != 0 {
+            unsafe {
+                crate::win32_ui::RestoreDC(self.hdc, saved_dc);
+            }
         }
     }
 
@@ -1629,6 +1794,130 @@ impl FluentCanvas {
         }
     }
 
+    /// Draws an anti-aliased Windows 11 `ProgressRing` spinner arc (`phase_deg` rotates 0..360).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_spinner_arc(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        phase_deg: f32,
+        track_color: Color,
+        arc_color: Color,
+        stroke: f32,
+    ) {
+        if radius <= 1.0 || stroke <= 0.0 || self.gp.is_null() {
+            return;
+        }
+        let Some(api) = gdiplus() else {
+            return;
+        };
+        let x = cx - radius;
+        let y = cy - radius;
+        let d = radius * 2.0;
+        unsafe {
+            if track_color.a > 0 {
+                let mut track_pen: *mut c_void = core::ptr::null_mut();
+                if (api.create_pen1)(track_color.to_argb(), stroke, 2, &mut track_pen) == 0
+                    && !track_pen.is_null()
+                {
+                    let _ = (api.draw_arc)(self.gp, track_pen, x, y, d, d, 0.0, 360.0);
+                    let _ = (api.delete_pen)(track_pen);
+                }
+            }
+            let mut pen: *mut c_void = core::ptr::null_mut();
+            if (api.create_pen1)(arc_color.to_argb(), stroke, 2, &mut pen) == 0 && !pen.is_null() {
+                let _ = (api.draw_arc)(self.gp, pen, x, y, d, d, phase_deg % 360.0, 250.0);
+                let _ = (api.delete_pen)(pen);
+            }
+        }
+    }
+
+    /// Draws a crisp vector eye icon inside `rc` for `PasswordBox` reveal/hide buttons
+    /// (`revealed == false` draws a subtle diagonal slash across the eye).
+    pub fn draw_password_eye_button(
+        &self,
+        rc: RECT,
+        revealed: bool,
+        hovered: bool,
+        pressed: bool,
+        p: &FluentPalette,
+        dpi: u32,
+    ) {
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w <= 4.0 || h <= 4.0 {
+            return;
+        }
+        let r = scale_dpi(3, dpi) as f32;
+        if pressed {
+            self.fill_round_rect_f(rc.left as f32, rc.top as f32, w, h, r, p.btn_sec_pressed);
+        } else if hovered || revealed {
+            let bg = if revealed {
+                p.bg_nav_selected
+            } else {
+                p.bg_nav_hover
+            };
+            self.fill_round_rect_f(rc.left as f32, rc.top as f32, w, h, r, bg);
+        }
+
+        let fg = if revealed {
+            p.accent_indicator
+        } else if hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+
+        let cx = (rc.left + rc.right) as f32 * 0.5;
+        let cy = (rc.top + rc.bottom) as f32 * 0.5;
+        let rx = scale_dpi(7, dpi).max(6) as f32;
+        let ry = scale_dpi(5, dpi).max(4) as f32;
+        let stroke = (scale_dpi(1, dpi).max(1) as f32) * 1.35;
+
+        if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
+            unsafe {
+                let mut pen: *mut c_void = core::ptr::null_mut();
+                if (api.create_pen1)(fg.to_argb(), stroke, 2, &mut pen) == 0 && !pen.is_null() {
+                    // Upper & lower almond eyelid arcs
+                    let _ = (api.draw_arc)(
+                        self.gp,
+                        pen,
+                        cx - rx,
+                        cy - ry * 0.85,
+                        rx * 2.0,
+                        ry * 2.2,
+                        205.0,
+                        130.0,
+                    );
+                    let _ = (api.draw_arc)(
+                        self.gp,
+                        pen,
+                        cx - rx,
+                        cy - ry * 1.35,
+                        rx * 2.0,
+                        ry * 2.2,
+                        25.0,
+                        130.0,
+                    );
+                    if !revealed {
+                        let sl = scale_dpi(6, dpi).max(5) as f32;
+                        let _ = (api.draw_line)(
+                            self.gp,
+                            pen,
+                            cx - sl,
+                            cy + sl * 0.78,
+                            cx + sl,
+                            cy - sl * 0.78,
+                        );
+                    }
+                    let _ = (api.delete_pen)(pen);
+                }
+            }
+        }
+        self.fill_circle(cx, cy, (scale_dpi(2, dpi).max(2) as f32) * 0.95, fg);
+    }
+
     pub fn draw_pill_badge(&self, rc: RECT, text: &str, bg: Color, fg: Color, font: isize) {
         let h = (rc.bottom - rc.top) as f32;
         self.fill_round_rect_f(
@@ -1640,6 +1929,76 @@ impl FluentCanvas {
             bg,
         );
         self.draw_text(rc, text, font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /// Draws a slim Win11 overlay scrollbar pill (expands slightly when hovered or dragged).
+    pub fn draw_scrollbar(
+        &self,
+        track_rc: RECT,
+        thumb_rc: RECT,
+        active_or_hovered: bool,
+        p: &FluentPalette,
+        dpi: u32,
+    ) {
+        let track_w = track_rc.right - track_rc.left;
+        let track_h = track_rc.bottom - track_rc.top;
+        if track_w <= 0 || track_h <= 0 {
+            return;
+        }
+        if active_or_hovered {
+            let track_fill = if p.is_dark {
+                Color::rgba(255, 255, 255, 14)
+            } else {
+                Color::rgba(0, 0, 0, 12)
+            };
+            self.fill_round_rect_f(
+                track_rc.left as f32,
+                track_rc.top as f32,
+                track_w as f32,
+                track_h as f32,
+                (track_w as f32) * 0.5,
+                track_fill,
+            );
+        }
+        let pill_w = if active_or_hovered {
+            scale_dpi(6, dpi).max(5).min(track_w)
+        } else {
+            scale_dpi(4, dpi).max(3).min(track_w)
+        };
+        let pill_x = track_rc.left as f32 + ((track_w - pill_w) as f32) * 0.5;
+        let pill_h = (thumb_rc.bottom - thumb_rc.top).max(scale_dpi(16, dpi)) as f32;
+        let color = if active_or_hovered {
+            p.scrollbar_thumb_hover
+        } else {
+            p.scrollbar_thumb
+        };
+        self.fill_round_rect_f(
+            pill_x,
+            thumb_rc.top as f32,
+            pill_w as f32,
+            pill_h,
+            (pill_w as f32) * 0.5,
+            color,
+        );
+    }
+
+    /// Draws an accent horizontal insertion guide line with end dots during card drag-reordering.
+    pub fn draw_drop_indicator(&self, x1: i32, x2: i32, y: i32, color: Color, dpi: u32) {
+        if x2 <= x1 {
+            return;
+        }
+        let bar_h = scale_dpi(2, dpi).max(2);
+        let dot_r = scale_dpi(3, dpi).max(3) as f32;
+        self.fill_round_rect_f(
+            x1 as f32,
+            (y - bar_h / 2) as f32,
+            (x2 - x1) as f32,
+            bar_h as f32,
+            (bar_h as f32) * 0.5,
+            color,
+        );
+        self.fill_circle(x1 as f32 + dot_r, y as f32, dot_r, color);
+        self.fill_circle(x2 as f32 - dot_r, y as f32, dot_r, color);
     }
 
     pub fn measure_text_width(&self, text: &str, font: isize) -> i32 {
@@ -1854,6 +2213,370 @@ impl Drop for FluentCanvas {
     }
 }
 
+/// Measures single-line pixel width of `text` in `font` without allocating an offscreen DIB.
+pub fn measure_singleline_text_px(text: &str, font: isize) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let dc = unsafe { CreateCompatibleDC(0) };
+    if dc == 0 {
+        return 0;
+    }
+    let wide = to_wide(text);
+    let char_len = wide.len().saturating_sub(1) as i32;
+    let mut rc = RECT::default();
+    unsafe {
+        let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            char_len,
+            &mut rc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if prev != 0 {
+            SelectObject(dc, prev);
+        }
+        DeleteDC(dc);
+    }
+    (rc.right - rc.left).max(0)
+}
+
+fn measure_multiline_text_px(text: &str, font: isize, max_width: i32) -> (i32, i32) {
+    if text.is_empty() || max_width <= 0 {
+        return (0, 0);
+    }
+    let dc = unsafe { CreateCompatibleDC(0) };
+    if dc == 0 {
+        return (0, 0);
+    }
+    let wide = to_wide(text);
+    let char_len = wide.len().saturating_sub(1) as i32;
+    let mut rc = rect(0, 0, max_width, 0);
+    unsafe {
+        let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            char_len,
+            &mut rc,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        if prev != 0 {
+            SelectObject(dc, prev);
+        }
+        DeleteDC(dc);
+    }
+    ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+}
+
+// ─── Top-Level Non-Activating `WS_POPUP` Fluent Tooltip Window ───────────────
+
+const FLUENT_TIP_CLASS_NAME: &str = "VeloMountFluentTipWnd";
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
+static TIP_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+struct TipWndData {
+    text: String,
+    font: isize,
+    palette: FluentPalette,
+    dpi: u32,
+}
+
+/// Independent top-level (`WS_POPUP` + `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`)
+/// Windows 11 Fluent tooltip window.
+///
+/// Because it is a top-level popup rather than painted onto the parent window's `WS_CLIPCHILDREN`
+/// DC, native Win32 child `EDIT` controls never punch through or clip the tooltip surface, and
+/// `Drop` destroys the popup `HWND` automatically when the Settings window closes.
+pub struct FluentTooltipPopup {
+    hwnd: isize,
+}
+
+impl FluentTooltipPopup {
+    pub const fn new() -> Self {
+        Self { hwnd: 0 }
+    }
+
+    pub fn hwnd(&self) -> isize {
+        if self.hwnd != 0 && unsafe { IsWindow(self.hwnd) } != 0 {
+            self.hwnd
+        } else {
+            0
+        }
+    }
+
+    fn ensure_window(&mut self, owner_hwnd: isize) -> isize {
+        if self.hwnd != 0 && unsafe { IsWindow(self.hwnd) } != 0 {
+            return self.hwnd;
+        }
+        let h_inst = unsafe { GetModuleHandleW(core::ptr::null()) };
+        let cls_w = to_wide(FLUENT_TIP_CLASS_NAME);
+        if !TIP_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            let wc = WNDCLASSEXW {
+                cb_size: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfn_wnd_proc: Some(fluent_tip_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: 0,
+                h_cursor: unsafe { LoadCursorW(0, IDC_ARROW) },
+                hbr_background: 0,
+                lpsz_menu_name: core::ptr::null(),
+                lpsz_class_name: cls_w.as_ptr(),
+                h_icon_sm: 0,
+            };
+            unsafe {
+                crate::win32_ui::RegisterClassExW(&wc);
+            }
+        }
+
+        let empty = [0u16];
+        // Owned `WS_POPUP` (`h_wnd_parent = owner_hwnd`): Windows always places an owned popup
+        // strictly above its owner window (and all of the owner's `WS_CHILD` `EDIT` controls)
+        // without intruding over unrelated foreground apps when VeloMount is in the background.
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let h = unsafe {
+            CreateWindowExW(
+                ex_style,
+                cls_w.as_ptr(),
+                empty.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                owner_hwnd,
+                0,
+                h_inst,
+                core::ptr::null_mut(),
+            )
+        };
+        if h != 0 {
+            let data = Box::into_raw(Box::new(TipWndData {
+                text: String::new(),
+                font: 0,
+                palette: FluentPalette::dark(),
+                dpi: 96,
+            }));
+            unsafe {
+                SetWindowLongPtrW(h, GWLP_USERDATA, data as isize);
+            }
+        }
+        self.hwnd = h;
+        h
+    }
+
+    pub fn show(
+        &mut self,
+        owner_hwnd: isize,
+        anchor_client_rc: RECT,
+        text: &str,
+        font: isize,
+        palette: &FluentPalette,
+        dpi: u32,
+    ) {
+        if owner_hwnd == 0 || text.trim().is_empty() {
+            self.hide();
+            return;
+        }
+        let tip_h = self.ensure_window(owner_hwnd);
+        if tip_h == 0 {
+            return;
+        }
+
+        let pad_x = scale_dpi(12, dpi);
+        let pad_y = scale_dpi(7, dpi);
+        let max_txt_w = scale_dpi(440, dpi);
+        let (tw, th) = measure_multiline_text_px(text, font, max_txt_w);
+        if tw <= 0 || th <= 0 {
+            self.hide();
+            return;
+        }
+        // Add ClearType glyph overhangslack (+4 logical px) so the final word never wraps by 1px
+        let slack_x = scale_dpi(4, dpi).max(3);
+        let slack_y = scale_dpi(2, dpi).max(1);
+        let win_w = (tw + slack_x + pad_x * 2).max(scale_dpi(36, dpi));
+        let win_h = (th + slack_y + pad_y * 2).max(scale_dpi(26, dpi));
+
+        let mut tl = POINT {
+            x: anchor_client_rc.left,
+            y: anchor_client_rc.top,
+        };
+        let mut br = POINT {
+            x: anchor_client_rc.right,
+            y: anchor_client_rc.bottom,
+        };
+        let mut owner_rc = RECT::default();
+        unsafe {
+            ClientToScreen(owner_hwnd, &mut tl);
+            ClientToScreen(owner_hwnd, &mut br);
+            GetWindowRect(owner_hwnd, &mut owner_rc);
+        }
+
+        let work = monitor_work_area_for_window(owner_hwnd);
+        let margin = scale_dpi(10, dpi);
+        let gap = scale_dpi(6, dpi);
+        // Prefer clamping horizontally inside the owner window frame so right-edge buttons (`[?]`, `🗑`)
+        // align neatly inward instead of hanging outside the window edge.
+        let bound_left = if owner_rc.right - owner_rc.left >= win_w + margin * 2 {
+            (owner_rc.left + margin).max(work.left + margin)
+        } else {
+            work.left + margin
+        };
+        let bound_right = if owner_rc.right - owner_rc.left >= win_w + margin * 2 {
+            (owner_rc.right - margin).min(work.right - margin)
+        } else {
+            work.right - margin
+        };
+        let anchor_cx = (tl.x + br.x) / 2;
+        let max_x = (bound_right - win_w).max(bound_left);
+        let x = (anchor_cx - win_w / 2).clamp(bound_left, max_x);
+        let below_y = br.y + gap;
+        let y = if below_y + win_h <= work.bottom - margin {
+            below_y
+        } else {
+            (tl.y - win_h - gap).max(work.top + margin)
+        };
+
+        let ptr = unsafe { GetWindowLongPtrW(tip_h, GWLP_USERDATA) } as *mut TipWndData;
+        if !ptr.is_null() {
+            let d = unsafe { &mut *ptr };
+            d.text.clear();
+            d.text.push_str(text);
+            d.font = font;
+            d.palette = *palette;
+            d.dpi = dpi;
+        }
+
+        apply_win11_tooltip_theme(tip_h, palette);
+        const HWND_TOP: isize = 0;
+        unsafe {
+            SetWindowPos(
+                tip_h,
+                HWND_TOP,
+                x,
+                y,
+                win_w,
+                win_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            InvalidateRect(tip_h, core::ptr::null(), 0);
+            UpdateWindow(tip_h);
+        }
+    }
+
+    pub fn hide(&self) {
+        if self.hwnd != 0 && unsafe { IsWindow(self.hwnd) } != 0 {
+            unsafe {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+impl Drop for FluentTooltipPopup {
+    fn drop(&mut self) {
+        if self.hwnd != 0 && unsafe { IsWindow(self.hwnd) } != 0 {
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+        }
+        self.hwnd = 0;
+    }
+}
+
+pub fn monitor_work_area_for_window(hwnd: isize) -> RECT {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon != 0 {
+        let mut mi = MONITORINFO {
+            cb_size: size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0
+            && mi.rc_work.right > mi.rc_work.left
+            && mi.rc_work.bottom > mi.rc_work.top
+        {
+            return mi.rc_work;
+        }
+    }
+    rect(
+        0,
+        0,
+        unsafe { GetSystemMetrics(0) }.max(800),
+        unsafe { GetSystemMetrics(1) }.max(600),
+    )
+}
+
+unsafe extern "system" fn fluent_tip_wnd_proc(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    catch_wndproc("fluent_tip_wnd_proc", || {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TipWndData;
+        match msg {
+            WM_NCHITTEST => HTTRANSPARENT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = unsafe { zeroed() };
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                if hdc != 0 && !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let mut crc = RECT::default();
+                    unsafe {
+                        GetClientRect(hwnd, &mut crc);
+                    }
+                    if let Some(cv) = FluentCanvas::new(hdc, crc.right, crc.bottom) {
+                        let p = &st.palette;
+                        let pad_x = scale_dpi(12, st.dpi);
+                        let pad_y = scale_dpi(7, st.dpi);
+                        cv.fill_rect(crc, p.tooltip_bg);
+                        // Crisp 1px inner border fallback for Windows 10 (harmless under Win11 DWM border)
+                        cv.stroke_round_rect_f(
+                            0.5,
+                            0.5,
+                            (crc.right as f32 - 1.0).max(1.0),
+                            (crc.bottom as f32 - 1.0).max(1.0),
+                            (scale_dpi(4, st.dpi) as f32 - 0.5).max(0.0),
+                            p.tooltip_border,
+                            1.0,
+                        );
+                        let txt_rc = rect(
+                            pad_x,
+                            pad_y,
+                            (crc.right - pad_x * 2).max(8),
+                            (crc.bottom - pad_y * 2).max(8),
+                        );
+                        cv.draw_text(txt_rc, &st.text, st.font, p.text_primary, DT_LEFT | DT_WORDBREAK);
+                        cv.present_to(hdc);
+                    }
+                }
+                if hdc != 0 {
+                    unsafe {
+                        EndPaint(hwnd, &ps);
+                    }
+                }
+                0
+            }
+            WM_NCDESTROY => {
+                let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut TipWndData;
+                if !raw.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,6 +2608,13 @@ mod tests {
             );
             canvas.draw_caption_button(rect(168, 0, 46, 42), false, true, false, true, &fonts, &dark);
             canvas.draw_caption_button(rect(214, 0, 46, 42), true, true, false, true, &fonts, &dark);
+            let track = rect(248, 10, 8, 100);
+            let thumb = compute_scrollbar_thumb_rect(track, 400, 100, 200, 24)
+                .expect("overflowing content must produce thumb rect");
+            assert!(thumb.top > track.top && thumb.bottom < track.bottom);
+            assert!(compute_scrollbar_thumb_rect(track, 80, 100, 0, 24).is_none());
+            canvas.draw_scrollbar(track, thumb, true, &dark, 96);
+            canvas.draw_drop_indicator(20, 230, 56, dark.accent_indicator, 96);
             bits_check = true;
         }
         assert!(bits_check);

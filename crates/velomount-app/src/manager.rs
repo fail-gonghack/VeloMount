@@ -29,7 +29,10 @@ use crate::config::{
 };
 use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
-use crate::win32_ui::{PostMessageW, WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION};
+use crate::win32_ui::{
+    to_wide, MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+    WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION,
+};
 
 /// Severity level for tray balloon notifications (`NIF_INFO`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,7 +463,83 @@ impl MountManager {
         let copy = src.duplicate_with_new_id();
         guard.config.profiles.push(copy.clone());
         guard.config.save_default()?;
+        drop(guard);
+        self.post_ui_update();
         Ok(copy)
+    }
+
+    /// Reorders `config.profiles` by moving `from_idx` to `to_idx` and persists `profiles.json`.
+    pub fn reorder_profile(&self, from_idx: usize, to_idx: usize) -> Result<bool, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !reorder_profiles_vec(&mut guard.config.profiles, from_idx, to_idx) {
+            return Ok(false);
+        }
+        guard.config.save_default()?;
+        drop(guard);
+        self.post_ui_update();
+        Ok(true)
+    }
+
+    /// Moves `profile_id` up (`delta = -1`) or down (`delta = 1`) in `config.profiles`,
+    /// returning `Ok(Some(new_index))` when moved.
+    pub fn move_profile_by_id(
+        &self,
+        profile_id: &str,
+        delta: isize,
+    ) -> Result<Option<usize>, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(new_idx) = move_profile_in_vec(&mut guard.config.profiles, profile_id, delta)
+        else {
+            return Ok(None);
+        };
+        guard.config.save_default()?;
+        drop(guard);
+        self.post_ui_update();
+        Ok(Some(new_idx))
+    }
+
+    /// Starts asynchronous mounts for all currently stopped/errored profiles.
+    pub fn connect_all_stopped_async(self: &Arc<Self>) -> usize {
+        let ids: Vec<String> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .config
+                .profiles
+                .iter()
+                .filter(|p| {
+                    !guard.active_hosts.contains_key(&p.id)
+                        && !matches!(
+                            guard.states.get(&p.id),
+                            Some(MountState::Connecting | MountState::Unmounting)
+                        )
+                })
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        let count = ids.len();
+        for id in ids {
+            self.start_mount_async(&id);
+        }
+        count
+    }
+
+    /// Starts asynchronous unmounts for all currently mounted profiles.
+    pub fn disconnect_all_mounted_async(self: &Arc<Self>) -> usize {
+        let ids: Vec<String> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .config
+                .profiles
+                .iter()
+                .filter(|p| guard.active_hosts.contains_key(&p.id))
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        let count = ids.len();
+        for id in ids {
+            self.start_unmount_async(&id);
+        }
+        count
     }
 
     /// Starts mounting `profile_id` asynchronously on a background worker thread.
@@ -718,6 +797,50 @@ impl MountManager {
             .ok();
     }
 
+    /// Gracefully flushes & disconnects an active mount and immediately reconnects it using
+    /// the latest saved profile settings (1-click "Save & Reconnect").
+    pub fn restart_mount_async(self: &Arc<Self>, profile_id: &str) {
+        let handle_opt = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                guard.states.get(profile_id),
+                Some(MountState::Connecting | MountState::Unmounting)
+            ) {
+                return;
+            }
+            if let Some(h) = guard.active_hosts.remove(profile_id) {
+                guard
+                    .states
+                    .insert(profile_id.to_string(), MountState::Unmounting);
+                Some(h)
+            } else {
+                None
+            }
+        };
+
+        let Some(mut handle) = handle_opt else {
+            self.start_mount_async(profile_id);
+            return;
+        };
+
+        self.post_ui_update();
+        let id_owned = profile_id.to_string();
+        let mgr = self.clone();
+        std::thread::Builder::new()
+            .name(format!("velomount-restart-{id_owned}"))
+            .spawn(move || {
+                handle.flush_and_unmount();
+                drop(handle);
+                {
+                    let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_share_tags.remove(&id_owned);
+                    guard.states.insert(id_owned.clone(), MountState::Stopped);
+                }
+                mgr.start_mount_async(&id_owned);
+            })
+            .ok();
+    }
+
     /// Clears cached metadata, directory snapshots, negative lookups, and read chunks
     /// for an actively mounted profile without disturbing background staged uploads.
     pub fn refresh_profile_caches(&self, profile_id: &str) -> bool {
@@ -793,6 +916,70 @@ impl MountManager {
             guard.states.insert(id, MountState::Stopped);
         }
         self.post_ui_update();
+    }
+}
+
+/// Displays the localized `Locked Files` inspection / force-unlock dialog for `profile_id`
+/// (shared between the System Tray menu and the Dashboard context menu).
+///
+/// Returns `Some(unlocked_count)` if the user confirmed force-unlocking active locks.
+pub fn prompt_manage_profile_locks_modal(
+    owner_hwnd: isize,
+    manager: &MountManager,
+    profile_id: &str,
+    profile_name: &str,
+) -> Option<usize> {
+    let locks = manager.profile_active_locks(profile_id);
+    let title_w = to_wide(&tf("modal.locks_title", &[("name", profile_name)]));
+    if locks.is_empty() {
+        let body_w = to_wide(t("modal.locks_empty"));
+        unsafe {
+            MessageBoxW(
+                owner_hwnd,
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return None;
+    }
+
+    let mut lines = Vec::with_capacity(locks.len() + 2);
+    for l in &locks {
+        let line = if l.is_mine {
+            tf("modal.locks_summary_mine", &[("path", &l.path)])
+        } else {
+            tf(
+                "modal.locks_summary_peer",
+                &[("path", &l.path), ("owner", &l.owner)],
+            )
+        };
+        lines.push(line);
+    }
+    lines.push(String::new());
+    lines.push(String::from(t("modal.locks_confirm_unlock")));
+    let body_w = to_wide(&lines.join("\n"));
+    let ans = unsafe {
+        MessageBoxW(
+            owner_hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if ans == IDYES {
+        let unlocked = manager.force_unlock_profile_locks(profile_id);
+        manager.push_notice(
+            t("notice.locks_unlocked_title"),
+            tf(
+                "notice.locks_unlocked_body",
+                &[("name", profile_name), ("count", &unlocked.to_string())],
+            ),
+            NoticeLevel::Info,
+        );
+        Some(unlocked)
+    } else {
+        None
     }
 }
 
@@ -1797,6 +1984,37 @@ fn sanitize_share_tag(raw: &str) -> String {
     }
 }
 
+pub(crate) fn reorder_profiles_vec(
+    profiles: &mut Vec<DriveProfile>,
+    from_idx: usize,
+    to_idx: usize,
+) -> bool {
+    let len = profiles.len();
+    if from_idx >= len || to_idx >= len || from_idx == to_idx {
+        return false;
+    }
+    let item = profiles.remove(from_idx);
+    profiles.insert(to_idx, item);
+    true
+}
+
+pub(crate) fn move_profile_in_vec(
+    profiles: &mut Vec<DriveProfile>,
+    profile_id: &str,
+    delta: isize,
+) -> Option<usize> {
+    let len = profiles.len();
+    let cur_idx = profiles.iter().position(|p| p.id == profile_id)?;
+    let target = cur_idx as isize + delta;
+    if target < 0 || (target as usize) >= len || (target as usize) == cur_idx {
+        return None;
+    }
+    let new_idx = target as usize;
+    let item = profiles.remove(cur_idx);
+    profiles.insert(new_idx, item);
+    Some(new_idx)
+}
+
 pub(crate) fn clean_user_path(raw: &str) -> &str {
     raw.trim().trim_matches('"').trim_matches('\'').trim()
 }
@@ -1811,12 +2029,198 @@ pub(crate) fn file_looks_like_private_key(path: &std::path::Path) -> bool {
     prefix.trim_start().starts_with("-----BEGIN ") && prefix.contains("PRIVATE KEY")
 }
 
+// ─── Reusable Remote Directory Browser Session ───────────────────────────────
+
+trait DirBrowsableBackend: Send {
+    fn list_subdirs(&self, rel_path: &str) -> Result<Vec<String>, String>;
+}
+
+impl<B: StorageBackend> DirBrowsableBackend for B {
+    fn list_subdirs(&self, rel_path: &str) -> Result<Vec<String>, String> {
+        let norm = if rel_path.trim().is_empty() {
+            "/"
+        } else {
+            rel_path.trim()
+        };
+        let entries = self.list_dir(norm).map_err(|e| e.to_string())?;
+        let mut dirs: Vec<String> = entries
+            .into_iter()
+            .filter(|e| {
+                e.metadata.is_dir()
+                    && e.name != "."
+                    && e.name != ".."
+                    && !e.name.starts_with(".velolock.")
+            })
+            .map(|e| e.name)
+            .collect();
+        dirs.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        dirs.dedup();
+        Ok(dirs)
+    }
+}
+
+/// Live single-connection directory browser session used by the `Select Remote Folder` modal.
+pub struct RemoteDirSession {
+    inner: Box<dyn DirBrowsableBackend>,
+    /// Fixed mount prefix (`"/"` for most backends; the NFS export root for `ProfileBackendKind::Nfs`).
+    base_prefix: String,
+    initial_rel_path: String,
+}
+
+impl RemoteDirSession {
+    pub fn initial_rel_path(&self) -> &str {
+        &self.initial_rel_path
+    }
+
+    pub fn display_full_path(&self, rel_path: &str) -> String {
+        join_base_and_rel(&self.base_prefix, rel_path)
+    }
+
+    pub fn list_subdirs(&self, rel_path: &str) -> Result<Vec<String>, String> {
+        self.inner.list_subdirs(rel_path)
+    }
+}
+
+fn normalize_unix_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            parts.pop();
+        } else {
+            parts.push(s);
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn join_base_and_rel(base: &str, rel: &str) -> String {
+    let b = normalize_unix_rel_path(base);
+    let r = normalize_unix_rel_path(rel);
+    if b == "/" {
+        r
+    } else if r == "/" {
+        b
+    } else {
+        format!("{b}{r}")
+    }
+}
+
+/// Connects a lightweight directory-listing session for `prof` (rooted at `"/"` where supported
+/// so users can freely navigate up and down the remote folder hierarchy).
+pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSession, String> {
+    let requested_path = normalize_unix_rel_path(&prof.remote_root);
+
+    match prof.backend_kind {
+        ProfileBackendKind::Sftp => {
+            let (cfg, _) = build_sftp_config_for_profile(prof, "/")?;
+            let backend = SftpBackend::connect(cfg.with_prewarm_data_session(false)).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "SFTP"), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::Ftp => {
+            let (cfg, _) = build_ftp_config_for_profile(prof, "/")?;
+            let backend = FtpBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::WebDav
+        | ProfileBackendKind::S3
+        | ProfileBackendKind::GoogleDrive
+        | ProfileBackendKind::OneDrive => {
+            let spec = build_cloud_config_for_profile(prof, "/")?;
+            let backend = CloudBackend::connect(spec.config).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", spec.display_name), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::Smb => {
+            let (cfg, _) = build_smb_config_for_profile(prof, "/")?;
+            let backend = SmbBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "SMB"), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::HttpDir => {
+            let (cfg, _) = build_http_dir_config_for_profile(prof, "/")?;
+            let backend = HttpDirBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.http_connect_failed", &[("error", err.as_str())])
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::Nfs => {
+            let export_root = normalize_unix_rel_path(&prof.remote_root);
+            let (cfg, _) = build_nfs_config_for_profile(prof, &export_root)?;
+            let backend = NfsBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: export_root,
+                initial_rel_path: String::from("/"),
+            })
+        }
+        ProfileBackendKind::LocalFolder => {
+            Err(String::from("LocalFolder uses native OS folder picker"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_profile_connection_verifies_local_folder_and_rejects_missing_paths() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
         let prev = crate::i18n::current_preference();
         let tmp = std::env::temp_dir().join(format!(
             "velomount_conn_test_{}",
@@ -1887,5 +2291,28 @@ mod tests {
         reserved.remove(&ftp_prof.id);
         let t4 = allocate_unique_share_tag("192.168.0.11", &reserved, "p-sftp-2");
         assert_eq!(t4, "192.168.0.11_2");
+    }
+
+    #[test]
+    fn profile_reordering_handles_drag_and_directional_moves_cleanly() {
+        fn ids(v: &[DriveProfile]) -> Vec<&str> {
+            v.iter().map(|p| p.id.as_str()).collect()
+        }
+        let mk = |id: &str| DriveProfile {
+            id: String::from(id),
+            name: String::from(id),
+            ..DriveProfile::default()
+        };
+        let mut list = vec![mk("A"), mk("B"), mk("C"), mk("D")];
+
+        assert!(!reorder_profiles_vec(&mut list, 1, 1));
+        assert!(!reorder_profiles_vec(&mut list, 9, 0));
+        assert!(reorder_profiles_vec(&mut list, 0, 2));
+        assert_eq!(ids(&list), vec!["B", "C", "A", "D"]);
+
+        assert_eq!(move_profile_in_vec(&mut list, "B", -1), None);
+        assert_eq!(move_profile_in_vec(&mut list, "D", 1), None);
+        assert_eq!(move_profile_in_vec(&mut list, "A", -1), Some(1));
+        assert_eq!(ids(&list), vec!["B", "A", "C", "D"]);
     }
 }

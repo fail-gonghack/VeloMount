@@ -11,24 +11,24 @@ use std::sync::Mutex;
 use velomount_core::{check_latest_github_release, winfsp_dl, ReleaseCheckResult};
 
 use crate::fluent_ui::{
-    apply_win11_window_theme, pt_in_rect, rect, rect_dpi, ButtonStyle, FluentBrushes,
-    FluentCanvas, FluentFonts, FluentPalette,
+    apply_win11_window_theme, measure_singleline_text_px, pt_in_rect, rect, rect_dpi, ButtonStyle,
+    FluentBrushes, FluentCanvas, FluentFonts, FluentPalette, FluentTooltipPopup,
 };
 use crate::i18n::{t, tf};
 use crate::win32_ui::{
     catch_wndproc, current_working_set_mib, scale_dpi, shell_open, to_wide, trim_working_set,
     AdjustWindowRectEx, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint,
     GetClientRect, GetDpiForSystem, GetDpiForWindow, GetModuleHandleW, GetSystemMetrics,
-    GetWindowLongPtrW, InvalidateRect, IsWindow, LoadCursorW, MessageBoxW, PostMessageW,
+    GetWindowLongPtrW, InvalidateRect, IsWindow, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
     RegisterClassExW, SendMessageW, SetBkColor, SetCursor, SetForegroundWindow, SetTextColor,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackMouseEvent, UpdateWindow, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
-    PAINTSTRUCT, RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, WM_APP_UPDATE_CHECK_DONE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE,
-    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackMouseEvent, UpdateWindow,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDYES, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, PAINTSTRUCT, RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT,
+    WM_ACTIVATE, WM_APP_UPDATE_CHECK_DONE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// Exact mandatory copyright notice required by the WinFsp FLOSS Special Exception.
@@ -86,6 +86,33 @@ struct AboutState {
     pressed: Option<AboutHot>,
     tracking_mouse: bool,
     checking_update: bool,
+    hovering_winfsp_line: bool,
+    tip_popup: FluentTooltipPopup,
+}
+
+const TIMER_ABOUT_TIP: usize = 31;
+
+fn current_winfsp_status_line() -> (bool, String) {
+    match winfsp_dl::winfsp_api() {
+        Ok(api) => {
+            let path_s = api.dll_path().display().to_string();
+            match api.runtime_version() {
+                Ok((maj, min)) => (
+                    true,
+                    tf(
+                        "about.winfsp_loaded_ver",
+                        &[
+                            ("maj", &maj.to_string()),
+                            ("min", &min.to_string()),
+                            ("path", &path_s),
+                        ],
+                    ),
+                ),
+                Err(_) => (true, tf("about.winfsp_loaded", &[("path", &path_s)])),
+            }
+        }
+        Err(_) => (false, String::from(t("about.winfsp_missing"))),
+    }
 }
 
 /// Returns the active `About` window `HWND` (`0` if not currently open).
@@ -231,6 +258,8 @@ pub fn show_about_window(parent_hwnd: isize, app_icon: isize) -> isize {
         pressed: None,
         tracking_mouse: false,
         checking_update: false,
+        hovering_winfsp_line: false,
+        tip_popup: FluentTooltipPopup::new(),
     }));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -298,6 +327,141 @@ impl AboutState {
         }
     }
 
+    fn paint_to_canvas(&self, cv: &FluentCanvas) {
+        let p = &self.palette;
+        let d = self.dpi;
+        let r_card = scale_dpi(8, d) as f32;
+
+        cv.fill_rect(rect(0, 0, cv.width, cv.height), p.bg_window);
+
+        // 1. Hero App Identity Card
+        cv.draw_card(rect_dpi(18, 16, 484, 72, d), r_card, p.bg_card, p.border_card);
+        cv.draw_brand_badge(scale_dpi(32, d), scale_dpi(31, d), scale_dpi(42, d), false);
+        cv.draw_text(
+            rect_dpi(86, 25, 160, 24, d),
+            concat!("VeloMount v", env!("CARGO_PKG_VERSION")),
+            self.fonts.hero,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        cv.draw_pill_badge(
+            rect_dpi(248, 26, 86, 22, d),
+            "Apache-2.0",
+            p.bg_nav_selected,
+            p.accent_indicator,
+            self.fonts.caption_bold,
+        );
+        cv.draw_button(
+            self.btn_check_update_rc(),
+            if self.checking_update {
+                t("about.btn_checking_update")
+            } else {
+                t("about.btn_check_update")
+            },
+            ButtonStyle::Secondary,
+            self.hovered == Some(AboutHot::CheckUpdate),
+            self.pressed == Some(AboutHot::CheckUpdate),
+            !self.checking_update,
+            self.fonts.caption_bold,
+            p,
+            d,
+        );
+        cv.draw_text(
+            rect_dpi(86, 53, 404, 20, d),
+            t("about.subtitle"),
+            self.fonts.body,
+            p.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // 2. Runtime & Architecture Info Card
+        cv.draw_card(rect_dpi(18, 98, 484, 86, d), r_card, p.bg_card, p.border_card);
+        let (wf_ok, wf_text) = current_winfsp_status_line();
+        cv.fill_circle(
+            scale_dpi(36, d) as f32,
+            scale_dpi(118, d) as f32,
+            scale_dpi(4, d) as f32,
+            if wf_ok { p.success } else { p.warning },
+        );
+        cv.draw_text(
+            rect_dpi(48, 108, 438, 20, d),
+            &wf_text,
+            self.fonts.body_bold,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let mib_s = format!("{:.1}", current_working_set_mib());
+        let engine_info = tf("about.engine_info", &[("mib", &mib_s)]);
+        cv.draw_text(
+            rect_dpi(32, 134, 456, 40, d),
+            &engine_info,
+            self.fonts.caption,
+            p.text_secondary,
+            DT_LEFT | DT_WORDBREAK,
+        );
+
+        // 3. Mandatory WinFsp FLOSS Special Exception Card
+        cv.draw_card(
+            rect_dpi(18, 194, 484, 84, d),
+            r_card,
+            p.bg_card_subtle,
+            p.border_card,
+        );
+        cv.draw_text(
+            rect_dpi(30, 201, 460, 18, d),
+            t("about.floss_header"),
+            self.fonts.caption_bold,
+            p.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // 4. Footer Buttons
+        cv.draw_button(
+            self.btn_velomount_rc(),
+            t("about.btn_velomount_github"),
+            ButtonStyle::Secondary,
+            self.hovered == Some(AboutHot::VeloMountGithub),
+            self.pressed == Some(AboutHot::VeloMountGithub),
+            true,
+            self.fonts.body,
+            p,
+            d,
+        );
+        cv.draw_button(
+            self.btn_feedback_rc(),
+            t("about.btn_feedback"),
+            ButtonStyle::Secondary,
+            self.hovered == Some(AboutHot::SendFeedback),
+            self.pressed == Some(AboutHot::SendFeedback),
+            true,
+            self.fonts.body,
+            p,
+            d,
+        );
+        cv.draw_button(
+            self.btn_github_rc(),
+            t("about.btn_github"),
+            ButtonStyle::Secondary,
+            self.hovered == Some(AboutHot::WinFspGithub),
+            self.pressed == Some(AboutHot::WinFspGithub),
+            true,
+            self.fonts.body,
+            p,
+            d,
+        );
+        cv.draw_button(
+            self.btn_close_rc(),
+            t("common.ok"),
+            ButtonStyle::Accent,
+            self.hovered == Some(AboutHot::CloseOk),
+            self.pressed == Some(AboutHot::CloseOk),
+            true,
+            self.fonts.body_bold,
+            p,
+            d,
+        );
+    }
+
     fn paint(&self, hwnd: isize) {
         let mut ps: PAINTSTRUCT = unsafe { zeroed() };
         let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -309,158 +473,7 @@ impl AboutState {
             GetClientRect(hwnd, &mut crc);
         }
         if let Some(cv) = FluentCanvas::new(hdc, crc.right, crc.bottom) {
-            let p = &self.palette;
-            let d = self.dpi;
-            let r_card = scale_dpi(8, d) as f32;
-
-            cv.fill_rect(crc, p.bg_window);
-
-            // 1. Hero App Identity Card
-            cv.draw_card(rect_dpi(18, 16, 484, 72, d), r_card, p.bg_card, p.border_card);
-            cv.draw_brand_badge(scale_dpi(32, d), scale_dpi(31, d), scale_dpi(42, d), false);
-            cv.draw_text(
-                rect_dpi(86, 25, 160, 24, d),
-                concat!("VeloMount v", env!("CARGO_PKG_VERSION")),
-                self.fonts.hero,
-                p.text_primary,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            cv.draw_pill_badge(
-                rect_dpi(248, 26, 86, 22, d),
-                "Apache-2.0",
-                p.bg_nav_selected,
-                p.accent_indicator,
-                self.fonts.caption_bold,
-            );
-            cv.draw_button(
-                self.btn_check_update_rc(),
-                if self.checking_update {
-                    t("about.btn_checking_update")
-                } else {
-                    t("about.btn_check_update")
-                },
-                ButtonStyle::Secondary,
-                self.hovered == Some(AboutHot::CheckUpdate),
-                self.pressed == Some(AboutHot::CheckUpdate),
-                !self.checking_update,
-                self.fonts.caption_bold,
-                p,
-                d,
-            );
-            cv.draw_text(
-                rect_dpi(86, 53, 404, 20, d),
-                t("about.subtitle"),
-                self.fonts.body,
-                p.text_secondary,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // 2. Runtime & Architecture Info Card
-            cv.draw_card(rect_dpi(18, 98, 484, 86, d), r_card, p.bg_card, p.border_card);
-            let (wf_ok, wf_text) = match winfsp_dl::winfsp_api() {
-                Ok(api) => {
-                    let path_s = api.dll_path().display().to_string();
-                    match api.runtime_version() {
-                        Ok((maj, min)) => (
-                            true,
-                            tf(
-                                "about.winfsp_loaded_ver",
-                                &[
-                                    ("maj", &maj.to_string()),
-                                    ("min", &min.to_string()),
-                                    ("path", &path_s),
-                                ],
-                            ),
-                        ),
-                        Err(_) => (true, tf("about.winfsp_loaded", &[("path", &path_s)])),
-                    }
-                }
-                Err(_) => (false, String::from(t("about.winfsp_missing"))),
-            };
-            cv.fill_circle(
-                scale_dpi(36, d) as f32,
-                scale_dpi(118, d) as f32,
-                scale_dpi(4, d) as f32,
-                if wf_ok { p.success } else { p.warning },
-            );
-            cv.draw_text(
-                rect_dpi(48, 108, 442, 20, d),
-                &wf_text,
-                self.fonts.body_bold,
-                p.text_primary,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            let mib_s = format!("{:.1}", current_working_set_mib());
-            let engine_info = tf("about.engine_info", &[("mib", &mib_s)]);
-            cv.draw_text(
-                rect_dpi(32, 134, 456, 40, d),
-                &engine_info,
-                self.fonts.caption,
-                p.text_secondary,
-                DT_LEFT | DT_WORDBREAK,
-            );
-
-            // 3. Mandatory WinFsp FLOSS Special Exception Card
-            cv.draw_card(
-                rect_dpi(18, 194, 484, 84, d),
-                r_card,
-                p.bg_card_subtle,
-                p.border_card,
-            );
-            cv.draw_text(
-                rect_dpi(30, 201, 460, 18, d),
-                t("about.floss_header"),
-                self.fonts.caption_bold,
-                p.text_secondary,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // 4. Footer Buttons
-            cv.draw_button(
-                self.btn_velomount_rc(),
-                t("about.btn_velomount_github"),
-                ButtonStyle::Secondary,
-                self.hovered == Some(AboutHot::VeloMountGithub),
-                self.pressed == Some(AboutHot::VeloMountGithub),
-                true,
-                self.fonts.body,
-                p,
-                d,
-            );
-            cv.draw_button(
-                self.btn_feedback_rc(),
-                t("about.btn_feedback"),
-                ButtonStyle::Secondary,
-                self.hovered == Some(AboutHot::SendFeedback),
-                self.pressed == Some(AboutHot::SendFeedback),
-                true,
-                self.fonts.body,
-                p,
-                d,
-            );
-            cv.draw_button(
-                self.btn_github_rc(),
-                t("about.btn_github"),
-                ButtonStyle::Secondary,
-                self.hovered == Some(AboutHot::WinFspGithub),
-                self.pressed == Some(AboutHot::WinFspGithub),
-                true,
-                self.fonts.body,
-                p,
-                d,
-            );
-            cv.draw_button(
-                self.btn_close_rc(),
-                t("common.ok"),
-                ButtonStyle::Accent,
-                self.hovered == Some(AboutHot::CloseOk),
-                self.pressed == Some(AboutHot::CloseOk),
-                true,
-                self.fonts.body_bold,
-                p,
-                d,
-            );
-
+            self.paint_to_canvas(&cv);
             cv.present_to(hdc);
         }
         unsafe {
@@ -522,6 +535,42 @@ unsafe extern "system" fn about_wnd_proc(
                 }
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
+            WM_ACTIVATE => {
+                if !ptr.is_null() && (w_param & 0xFFFF) == 0 {
+                    let st = unsafe { &mut *ptr };
+                    st.hovering_winfsp_line = false;
+                    unsafe {
+                        KillTimer(hwnd, TIMER_ABOUT_TIP);
+                    }
+                    st.tip_popup.hide();
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            WM_TIMER => {
+                if !ptr.is_null() && w_param == TIMER_ABOUT_TIP {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_ABOUT_TIP);
+                    }
+                    let st = unsafe { &mut *ptr };
+                    if st.hovering_winfsp_line {
+                        let (_, wf_text) = current_winfsp_status_line();
+                        let wf_rc = rect_dpi(48, 108, 438, 20, st.dpi);
+                        if measure_singleline_text_px(&wf_text, st.fonts.body_bold)
+                            > (wf_rc.right - wf_rc.left)
+                        {
+                            st.tip_popup.show(
+                                hwnd,
+                                wf_rc,
+                                &wf_text,
+                                st.fonts.body,
+                                &st.palette,
+                                st.dpi,
+                            );
+                        }
+                    }
+                }
+                0
+            }
             WM_MOUSEMOVE => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
@@ -539,6 +588,21 @@ unsafe extern "system" fn about_wnd_proc(
                     }
                     let x = (l_param & 0xFFFF) as i16 as i32;
                     let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                    let wf_rc = rect_dpi(48, 108, 438, 20, st.dpi);
+                    let on_wf = pt_in_rect(wf_rc, x, y);
+                    if on_wf != st.hovering_winfsp_line {
+                        st.hovering_winfsp_line = on_wf;
+                        if on_wf {
+                            unsafe {
+                                SetTimer(hwnd, TIMER_ABOUT_TIP, 280, core::ptr::null());
+                            }
+                        } else {
+                            unsafe {
+                                KillTimer(hwnd, TIMER_ABOUT_TIP);
+                            }
+                            st.tip_popup.hide();
+                        }
+                    }
                     let next = st.hit_test(x, y);
                     if next != st.hovered {
                         st.hovered = next;
@@ -553,6 +617,11 @@ unsafe extern "system" fn about_wnd_proc(
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     st.tracking_mouse = false;
+                    st.hovering_winfsp_line = false;
+                    unsafe {
+                        KillTimer(hwnd, TIMER_ABOUT_TIP);
+                    }
+                    st.tip_popup.hide();
                     if st.hovered.take().is_some() {
                         unsafe {
                             InvalidateRect(hwnd, core::ptr::null(), 0);
@@ -711,6 +780,9 @@ unsafe extern "system" fn about_wnd_proc(
             }
             WM_NCDESTROY => {
                 ABOUT_HWND.store(0, Ordering::Release);
+                unsafe {
+                    KillTimer(hwnd, TIMER_ABOUT_TIP);
+                }
                 let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut AboutState;
                 if !raw.is_null() {
                     unsafe {
@@ -754,6 +826,54 @@ mod tests {
             velomount_file_lock_guide_url(Some("locked-readonly")),
             format!("{VELOMOUNT_FILE_LOCK_GUIDE_EN_URL}#locked-readonly")
         );
+
+        set_language_preference(&prev);
+    }
+
+    #[test]
+    fn about_canvas_renders_elided_winfsp_status_and_preserves_floss_notice() {
+        let _guard = crate::i18n::test_ui_locale_lock();
+        let prev = current_preference();
+        set_language_preference("ko");
+
+        assert!(
+            WINFSP_FLOSS_NOTICE.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)"),
+            "Mandatory WinFsp FLOSS Special Exception notice must remain intact"
+        );
+
+        let palette = FluentPalette::dark();
+        let st = AboutState {
+            dpi: 96,
+            palette,
+            fonts: FluentFonts::new(96),
+            brushes: FluentBrushes::new(&palette),
+            notice_edit_hwnd: 0,
+            hovered: None,
+            pressed: None,
+            tracking_mouse: false,
+            checking_update: false,
+            hovering_winfsp_line: false,
+            tip_popup: FluentTooltipPopup::new(),
+        };
+        let cv = FluentCanvas::new(0, 520, 340).expect("about offscreen canvas");
+        st.paint_to_canvas(&cv);
+        cv.draw_text(
+            rect_dpi(30, 222, 460, 52, 96),
+            WINFSP_FLOSS_NOTICE,
+            st.fonts.caption,
+            st.palette.text_secondary,
+            DT_LEFT | DT_WORDBREAK,
+        );
+
+        if let Ok(dir_str) = std::env::var("VELOMOUNT_VERIFY_UI_DIR") {
+            let dir = std::path::PathBuf::from(dir_str);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = cv.save_rounded_window_png(
+                &dir.join("about_elided_dark.png"),
+                8.0,
+                crate::fluent_ui::Color::rgb(64, 64, 64),
+            );
+        }
 
         set_language_preference(&prev);
     }

@@ -34,47 +34,89 @@ use crate::config::{
     SftpAuthKind, TlsTrustKind,
 };
 use crate::fluent_ui::{
-    apply_win11_window_theme, backend_visual_spec, enable_win11_custom_titlebar, pt_in_rect, rect,
-    rect_dpi, ButtonStyle, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette, ICON_ADD,
-    ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK, ICON_FOLDER_OPEN, ICON_INFO,
-    ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+    apply_win11_window_theme, backend_visual_spec, compute_scrollbar_thumb_rect,
+    enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
+    ButtonStyle, Color, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette,
+    FluentTooltipPopup, ICON_ADD, ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK,
+    ICON_FOLDER_OPEN, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
-    clean_user_path, file_looks_like_private_key, test_profile_connection, ConnectionTestReport,
-    MountManager, MountState,
+    clean_user_path, file_looks_like_private_key, prompt_manage_profile_locks_modal,
+    test_profile_connection, ConnectionTestReport, MountManager, MountState,
+};
+use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
+use crate::remote_browser::{
+    parse_smart_address_for_backend, prompt_remote_folder_modal, suggest_profile_display_name,
 };
 use crate::win32_ui::{
     available_drive_letters, catch_wndproc, get_control_text, is_windows_startup_enabled,
     is_winfsp_missing, pick_folder, pick_open_file, pick_open_json_file, pick_save_json_file,
     prompt_winfsp_install_guide, scale_dpi, set_control_text, set_edit_cue_banner,
     set_windows_startup_enabled, shell_open, to_wide, trim_working_set, AdjustWindowRectEx,
-    AppendMenuW, BeginPaint, ClientToScreen, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EnableWindow, EndPaint, GetClientRect,
-    GetDpiForSystem, GetDpiForWindow, GetFocus, GetMessageW, GetModuleHandleW, GetSystemMetrics,
-    GetWindowLongPtrW, IntersectClipRect, InvalidateRect, IsWindow, IsZoomed, KillTimer,
-    LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, RestoreDC, SaveDC, ScreenToClient,
-    SendMessageW, SetBkColor, SetCursor, SetFocus, SetForegroundWindow, SetTextColor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackMouseEvent, TrackPopupMenu, TranslateMessage,
-    UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTSYSMENU, IDC_ARROW, IDC_HAND,
-    IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    BeginPaint, ClientToScreen, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnableWindow, EndPaint, GetClientRect, GetDpiForSystem, GetDpiForWindow, GetFocus, GetKeyState,
+    GetMessageW, GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW, InvalidateRect, IsChild,
+    IsWindow, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
+    ReleaseCapture, ScreenToClient, SendMessageW, SetBkColor, SetCapture, SetCursor, SetFocus,
+    SetForegroundWindow, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackMouseEvent, TranslateMessage, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTSYSMENU, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TRACKMOUSEEVENT, WM_ACTIVATE, WM_APP_OAUTH_DONE,
-    WM_APP_TEST_CONN_DONE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_F5, VK_HOME, VK_MENU, VK_N,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_ACTIVATE, WM_APP_OAUTH_DONE,
+    WM_APP_TEST_CONN_DONE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const SETTINGS_CLASS_NAME: &str = "VeloMountSettingsWnd";
 const TIMER_STATUS_REFRESH: usize = 1;
+const TIMER_TOOLTIP_DELAY: usize = 2;
+const TIMER_BUSY_SPINNER: usize = 3;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_SETREADONLY: u32 = 0x00CF;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const CS_DBLCLKS: u32 = 0x0008;
+const HTBORDER: isize = 18;
+
+const SETTINGS_WIN_STYLE: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+const SETTINGS_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
+
+#[inline]
+const fn offset_rect_y(rc: RECT, dy: i32) -> RECT {
+    RECT {
+        left: rc.left,
+        top: rc.top + dy,
+        right: rc.right,
+        bottom: rc.bottom + dy,
+    }
+}
+
+fn outer_size_for_client(dpi: u32, client_w_logical: i32, client_h_logical: i32) -> (i32, i32) {
+    let mut frame = rect(
+        0,
+        0,
+        scale_dpi(client_w_logical, dpi),
+        scale_dpi(client_h_logical, dpi),
+    );
+    unsafe {
+        AdjustWindowRectEx(&mut frame, SETTINGS_WIN_STYLE, 0, SETTINGS_EX_STYLE);
+    }
+    // `WM_NCCALCSIZE` removes the top non-client caption (`rgrc[0].top = orig_top`),
+    // so only the bottom frame thickness (`frame.bottom - client_h`) adds to outer height.
+    (frame.right - frame.left, frame.bottom)
+}
 
 const CLIENT_W: i32 = 780;
 const CLIENT_H: i32 = 608;
@@ -205,6 +247,8 @@ enum HotSpot {
     DashRowEdit(usize),
     DashRowDelete(usize),
     DashRowBody(usize),
+    DashScrollThumb,
+    DashScrollTrack,
     ToggleWinStartup,
     ToggleNotifications,
     WinFspInstallBtn,
@@ -224,6 +268,7 @@ enum HotSpot {
     BtnBrowseKey,
     BtnBrowseKh,
     BtnBrowseRoot,
+    BtnToggleSecretReveal,
     BtnOAuthImportJson,
     BtnOAuthConsole,
     BtnOAuthLogin,
@@ -235,6 +280,7 @@ enum HotSpot {
     ToggleBackendOpt,
     BtnBackendOptHelp,
     EditSaveAndConnect,
+    EditSaveAndReconnect,
     EditSaveOnly,
     EditCancel,
     InputBox(isize),
@@ -298,6 +344,7 @@ struct EditLayoutPlan {
     row_labels: Vec<RowLabel>,
     dividers: Vec<CardDivider>,
     edits: Vec<EditBoxSpec>,
+    rc_secret_eye: Option<RECT>,
     dropdowns: Vec<DropdownSpec>,
     buttons: Vec<ActionBtnSpec>,
 
@@ -315,6 +362,29 @@ struct EditLayoutPlan {
     footer_buttons: Vec<ActionBtnSpec>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DashDragMode {
+    Scrollbar { grab_offset_y: i32 },
+    PendingCard { row_idx: usize, start_y: i32 },
+    ReorderingCard { from_idx: usize, target_slot: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TooltipKey {
+    Hot(HotSpot),
+    DisabledExplore(usize),
+    DisabledDelete(usize),
+    RowTitle(usize),
+    RowStatus(usize),
+}
+
+struct ActiveTooltip {
+    key: TooltipKey,
+    anchor_rc: RECT,
+    text: String,
+    visible: bool,
+}
+
 struct DashLayoutPlan {
     rc_caption_min: RECT,
     rc_caption_close: RECT,
@@ -326,6 +396,9 @@ struct DashLayoutPlan {
     rc_list_clip: RECT,
     rc_empty_add: Option<RECT>,
     rows: Vec<DashRowLayout>,
+    rc_scroll_track: RECT,
+    rc_scroll_thumb: Option<RECT>,
+    max_scroll_logical: i32,
     rc_bottom_bar: RECT,
     rc_toggle_startup: RECT,
     rc_toggle_notifs: RECT,
@@ -347,6 +420,13 @@ struct SettingsState {
     view: ViewMode,
     rows: Vec<(DriveProfile, MountState)>,
     dash_scroll: i32,
+    selected_row: Option<usize>,
+    dash_drag: Option<DashDragMode>,
+    last_pending_uploads: usize,
+    tooltip: Option<ActiveTooltip>,
+    tooltip_popup: FluentTooltipPopup,
+    last_mouse_pt: (i32, i32),
+    popup_menu_open: bool,
 
     editing_profile: DriveProfile,
     drive_choices: Vec<String>,
@@ -362,11 +442,16 @@ struct SettingsState {
     val_file_lock: bool,
     val_backend_opt: bool,
     advanced_open: bool,
+    default_password_char: usize,
+    secret_revealed: bool,
+    initial_edit_fingerprint: String,
 
     hovered: Option<HotSpot>,
     pressed: Option<HotSpot>,
     tracking_mouse: bool,
     banner: Option<InlineBanner>,
+    spinner_timer_active: bool,
+    spinner_deg: f32,
 
     oauth_cancel: Option<Arc<AtomicBool>>,
     #[allow(clippy::type_complexity)]
@@ -433,8 +518,38 @@ pub fn refresh_settings_if_open() {
         }
         st.val_win_startup = is_windows_startup_enabled();
         st.val_notifications = st.manager.notifications_enabled();
+        st.last_pending_uploads = st.manager.total_pending_uploads();
+        if let Some(sel) = st.selected_row {
+            if st.rows.is_empty() {
+                st.selected_row = None;
+            } else if sel >= st.rows.len() {
+                st.selected_row = Some(st.rows.len() - 1);
+            }
+        }
+        st.clamp_dash_scroll();
+        st.sync_spinner_timer();
         st.sync_edit_controls();
     }
+}
+
+/// Pre-translates Dashboard keyboard shortcuts and arrow navigation before `IsDialogMessageW`
+/// so dialog focus-cycling never swallows arrow/Enter/Space keys in Dashboard mode.
+pub fn pre_translate_settings_message(settings_hwnd: isize, msg: &MSG) -> bool {
+    if settings_hwnd == 0 || (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) {
+        return false;
+    }
+    if msg.hwnd != settings_hwnd && unsafe { IsChild(settings_hwnd, msg.hwnd) } == 0 {
+        return false;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(settings_hwnd, GWLP_USERDATA) } as *mut SettingsState;
+    if ptr.is_null() {
+        return false;
+    }
+    let st = unsafe { &mut *ptr };
+    if st.view != ViewMode::Dashboard {
+        return false;
+    }
+    st.handle_dashboard_key(settings_hwnd, msg.w_param)
 }
 
 /// Closes and destroys the Settings window if currently open.
@@ -497,16 +612,7 @@ fn create_settings_window_inner(
         if d == 0 { 96 } else { d }
     };
 
-    let win_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
-    let mut frame = rect(0, 0, scale_dpi(CLIENT_W, dpi), scale_dpi(CLIENT_H, dpi));
-    unsafe {
-        AdjustWindowRectEx(&mut frame, win_style, 0, ex_style);
-    }
-    let win_w = frame.right - frame.left;
-    // `WM_NCCALCSIZE` removes the standard top non-client caption (`rgrc[0].top = orig_top`),
-    // so only the bottom frame thickness (`frame.bottom - client_h`) adds to outer height.
-    let win_h = frame.bottom;
+    let (win_w, win_h) = outer_size_for_client(dpi, CLIENT_W, CLIENT_H);
     let screen_w = unsafe { GetSystemMetrics(0) };
     let screen_h = unsafe { GetSystemMetrics(1) };
     let win_x = ((screen_w - win_w) / 2).max(24);
@@ -515,10 +621,10 @@ fn create_settings_window_inner(
     let title_w = to_wide("VeloMount");
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
+            SETTINGS_EX_STYLE,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            win_style,
+            SETTINGS_WIN_STYLE,
             win_x,
             win_y,
             win_w,
@@ -589,6 +695,15 @@ fn create_settings_window_inner(
     let ed_cache_mib = mk_edit(0, IDC_EDIT_CACHE_MIB);
     let ed_concurrency = mk_edit(0, IDC_EDIT_CONCURRENCY);
 
+    let default_password_char = {
+        let ch = if ed_secret != 0 {
+            unsafe { SendMessageW(ed_secret, EM_GETPASSWORDCHAR, 0, 0) as usize }
+        } else {
+            0
+        };
+        if ch != 0 { ch } else { '●' as usize }
+    };
+
     let rows = manager.snapshot();
     let mut state = Box::new(SettingsState {
         hwnd_self: hwnd,
@@ -602,6 +717,13 @@ fn create_settings_window_inner(
         view: ViewMode::Dashboard,
         rows,
         dash_scroll: 0,
+        selected_row: None,
+        dash_drag: None,
+        last_pending_uploads: 0,
+        tooltip: None,
+        tooltip_popup: FluentTooltipPopup::new(),
+        last_mouse_pt: (-1, -1),
+        popup_menu_open: false,
         editing_profile: DriveProfile::default(),
         drive_choices: Vec::new(),
         sel_backend_idx: 0,
@@ -615,10 +737,15 @@ fn create_settings_window_inner(
         val_file_lock: false,
         val_backend_opt: false,
         advanced_open: false,
+        default_password_char,
+        secret_revealed: false,
+        initial_edit_fingerprint: String::new(),
         hovered: None,
         pressed: None,
         tracking_mouse: false,
         banner: None,
+        spinner_timer_active: false,
+        spinner_deg: 0.0,
         oauth_cancel: None,
         oauth_result: Arc::new(Mutex::new(None)),
         test_conn_busy: false,
@@ -637,17 +764,20 @@ fn create_settings_window_inner(
         ed_concurrency,
     });
     state.val_notifications = state.manager.notifications_enabled();
+    state.last_pending_uploads = state.manager.total_pending_uploads();
+    state.sync_spinner_timer();
     state.sync_edit_controls();
 
     let raw_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
-        SetTimer(hwnd, TIMER_STATUS_REFRESH, 2000, core::ptr::null());
+        SetTimer(hwnd, TIMER_STATUS_REFRESH, 800, core::ptr::null());
         SETTINGS_HWND.store(hwnd, Ordering::Release);
         if show_now {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
             SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
         }
     }
     hwnd
@@ -778,6 +908,184 @@ impl SettingsState {
         if d == 0 { self.dpi } else { d }
     }
 
+    fn extra_height_px(&self) -> i32 {
+        if self.hwnd_self == 0 {
+            return 0;
+        }
+        let mut crc = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd_self, &mut crc);
+        }
+        (crc.bottom - scale_dpi(CLIENT_H, self.effective_dpi())).max(0)
+    }
+
+    fn clamp_dash_scroll(&mut self) {
+        let max_s = self.compute_dashboard_layout().max_scroll_logical;
+        self.dash_scroll = self.dash_scroll.clamp(0, max_s);
+    }
+
+    fn ensure_row_visible(&mut self, idx: usize) {
+        if idx >= self.rows.len() {
+            return;
+        }
+        let d = self.effective_dpi();
+        let plan = self.compute_dashboard_layout();
+        let view_h_px = (plan.rc_list_clip.bottom - plan.rc_list_clip.top).max(1);
+        let view_h_logical = ((view_h_px as i64 * 96) / (d.max(1) as i64)) as i32;
+        let row_top = (idx as i32) * 80;
+        let row_bottom = row_top + 76;
+        if row_top < self.dash_scroll {
+            self.dash_scroll = row_top.clamp(0, plan.max_scroll_logical);
+        } else if row_bottom > self.dash_scroll + view_h_logical {
+            self.dash_scroll = (row_bottom - view_h_logical).clamp(0, plan.max_scroll_logical);
+        }
+    }
+
+    fn dismiss_tooltip(&mut self) -> bool {
+        if self.hwnd_self != 0 {
+            unsafe {
+                KillTimer(self.hwnd_self, TIMER_TOOLTIP_DELAY);
+            }
+        }
+        let was_vis = self.tooltip.as_ref().is_some_and(|t| t.visible);
+        self.tooltip = None;
+        self.tooltip_popup.hide();
+        was_vis
+    }
+
+    fn present_tooltip_popup(&mut self) {
+        if self.dash_drag.is_some() || self.hwnd_self == 0 {
+            self.tooltip_popup.hide();
+            return;
+        }
+        let d = self.effective_dpi();
+        if let Some(ref tip) = self.tooltip {
+            if tip.visible {
+                self.tooltip_popup.show(
+                    self.hwnd_self,
+                    tip.anchor_rc,
+                    &tip.text,
+                    self.fonts.body,
+                    &self.palette,
+                    d,
+                );
+                return;
+            }
+        }
+        self.tooltip_popup.hide();
+    }
+
+    fn has_active_spinner(&self) -> bool {
+        match self.view {
+            ViewMode::Dashboard => self
+                .rows
+                .iter()
+                .any(|(_, s)| matches!(s, MountState::Connecting | MountState::Unmounting)),
+            ViewMode::EditProfile { .. } => {
+                let ms = self.current_editing_mount_state();
+                self.test_conn_busy
+                    || self.oauth_cancel.is_some()
+                    || matches!(ms, MountState::Connecting | MountState::Unmounting)
+            }
+        }
+    }
+
+    fn sync_spinner_timer(&mut self) {
+        if self.hwnd_self == 0 {
+            return;
+        }
+        let want = self.has_active_spinner();
+        if want && !self.spinner_timer_active {
+            self.spinner_timer_active = true;
+            unsafe {
+                SetTimer(self.hwnd_self, TIMER_BUSY_SPINNER, 70, core::ptr::null());
+            }
+        } else if !want && self.spinner_timer_active {
+            self.spinner_timer_active = false;
+            unsafe {
+                KillTimer(self.hwnd_self, TIMER_BUSY_SPINNER);
+            }
+        }
+    }
+
+    fn set_secret_revealed(&mut self, reveal: bool) {
+        self.secret_revealed = reveal;
+        if self.ed_secret != 0 {
+            let ch = if reveal {
+                0
+            } else {
+                self.default_password_char
+            };
+            unsafe {
+                SendMessageW(self.ed_secret, EM_SETPASSWORDCHAR, ch, 0);
+                InvalidateRect(self.ed_secret, core::ptr::null(), 0);
+            }
+        }
+    }
+
+    fn compute_form_fingerprint(&self) -> String {
+        format!(
+            "b={}|d={}|a={}|hk={}|am={}|ro={}|fl={}|bo={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
+            self.sel_backend_idx,
+            self.sel_drive_idx,
+            self.sel_auth_idx,
+            self.sel_hostkey_idx,
+            u8::from(self.val_automount),
+            u8::from(self.val_readonly),
+            u8::from(self.val_file_lock),
+            u8::from(self.val_backend_opt),
+            get_control_text(self.ed_name).trim(),
+            get_control_text(self.ed_label).trim(),
+            get_control_text(self.ed_host).trim(),
+            get_control_text(self.ed_port).trim(),
+            get_control_text(self.ed_user).trim(),
+            get_control_text(self.ed_keypath).trim(),
+            get_control_text(self.ed_secret),
+            get_control_text(self.ed_hostkey_val).trim(),
+            get_control_text(self.ed_path_or_root).trim(),
+            get_control_text(self.ed_chunk_mib).trim(),
+            get_control_text(self.ed_cache_mib).trim(),
+            get_control_text(self.ed_concurrency).trim(),
+            self.editing_profile.encrypted_secret_hex,
+            self.editing_profile.encrypted_inline_key_hex,
+            self.editing_profile.encrypted_oauth_client_secret_hex,
+            self.editing_profile.encrypted_oauth_refresh_token_hex,
+        )
+    }
+
+    fn is_edit_form_dirty(&self) -> bool {
+        matches!(self.view, ViewMode::EditProfile { .. })
+            && self.compute_form_fingerprint() != self.initial_edit_fingerprint
+    }
+
+    fn try_leave_edit_profile(&mut self, hwnd: isize) -> bool {
+        if self.is_edit_form_dirty()
+            && !ask_yes_no(hwnd, t("modal.unsaved_body"), t("modal.unsaved_title"))
+        {
+            return false;
+        }
+        self.enter_dashboard();
+        true
+    }
+
+    fn enter_dashboard(&mut self) {
+        self.set_secret_revealed(false);
+        self.view = ViewMode::Dashboard;
+        self.hovered = None;
+        self.pressed = None;
+        self.dash_drag = None;
+        let _ = self.dismiss_tooltip();
+        self.rows = self.manager.snapshot();
+        self.clamp_dash_scroll();
+        self.sync_spinner_timer();
+        self.sync_edit_controls();
+        if self.hwnd_self != 0 {
+            unsafe {
+                SetFocus(self.hwnd_self);
+            }
+        }
+    }
+
     fn current_backend(&self) -> ProfileBackendKind {
         index_to_backend_kind(self.sel_backend_idx)
     }
@@ -788,26 +1096,32 @@ impl SettingsState {
             text: text.into(),
             expires_at: Instant::now() + Duration::from_secs(secs),
         });
+        self.clamp_dash_scroll();
+        self.sync_spinner_timer();
         self.sync_edit_controls();
     }
 
-    fn enter_dashboard(&mut self) {
-        self.view = ViewMode::Dashboard;
-        self.hovered = None;
-        self.pressed = None;
-        self.rows = self.manager.snapshot();
-        self.sync_edit_controls();
-    }
-
-    fn enter_edit_profile(&mut self, prof: DriveProfile, is_new: bool) {
+    fn enter_edit_profile(&mut self, mut prof: DriveProfile, is_new: bool) {
+        if is_new {
+            let trimmed = prof.name.trim();
+            if trimmed == t("common.default_drive_name")
+                || trimmed == "새 원격 드라이브"
+                || trimmed == "New Remote Drive"
+            {
+                prof.name.clear();
+            }
+        }
         self.view = ViewMode::EditProfile { is_new };
         self.hovered = None;
         self.pressed = None;
+        self.dash_drag = None;
+        let _ = self.dismiss_tooltip();
         self.banner = None;
         self.advanced_open = false;
         self.load_profile_into_form(prof);
+        self.sync_spinner_timer();
         unsafe {
-            SetFocus(self.ed_name);
+            SetFocus(if is_new { self.ed_host } else { self.ed_name });
         }
     }
 
@@ -820,6 +1134,7 @@ impl SettingsState {
     }
 
     fn load_profile_into_form(&mut self, prof: DriveProfile) {
+        self.set_secret_revealed(false);
         set_control_text(self.ed_name, &prof.name);
         set_control_text(self.ed_label, &prof.volume_label);
         self.sel_backend_idx = backend_kind_to_index(prof.backend_kind);
@@ -841,13 +1156,129 @@ impl SettingsState {
 
         self.editing_profile = prof;
         self.populate_backend_fields();
+        self.initial_edit_fingerprint = self.compute_form_fingerprint();
         self.sync_edit_controls();
+    }
+
+    fn apply_smart_address_if_needed(&mut self) -> bool {
+        if !matches!(self.view, ViewMode::EditProfile { .. }) {
+            return false;
+        }
+        let cur_kind = self.current_backend();
+        if matches!(
+            cur_kind,
+            ProfileBackendKind::GoogleDrive
+                | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::LocalFolder
+        ) {
+            return false;
+        }
+
+        let raw_host = get_control_text(self.ed_host);
+        let Some(parsed) = parse_smart_address_for_backend(cur_kind, &raw_host) else {
+            return false;
+        };
+
+        let saved_secret = get_control_text(self.ed_secret);
+        if let Some(target_kind) = parsed.switch_backend.filter(|&k| k != cur_kind) {
+            let mut snap = self.editing_profile.clone();
+            self.capture_current_backend_fields_into(&mut snap);
+            snap.backend_kind = target_kind;
+            if let Some(ftp_sec) = parsed.switch_ftp_security {
+                snap.ftp_security = ftp_sec;
+                snap.ftp_port = if ftp_sec == FtpSecurityKind::ImplicitTls {
+                    990
+                } else {
+                    21
+                };
+            }
+            self.editing_profile = snap;
+            self.sel_backend_idx = backend_kind_to_index(target_kind);
+            self.populate_backend_fields();
+            if !saved_secret.is_empty() && parsed.password.is_none() {
+                set_control_text(self.ed_secret, &saved_secret);
+            }
+        } else if let Some(ftp_sec) = parsed.switch_ftp_security {
+            if cur_kind == ProfileBackendKind::Ftp {
+                self.sel_auth_idx = match ftp_sec {
+                    FtpSecurityKind::ExplicitTls => 0,
+                    FtpSecurityKind::ImplicitTls => 1,
+                    FtpSecurityKind::Plain => 2,
+                };
+                if parsed.port.is_none() {
+                    let cur_p = get_control_text(self.ed_port).trim().to_string();
+                    if ftp_sec == FtpSecurityKind::ImplicitTls && (cur_p == "21" || cur_p.is_empty())
+                    {
+                        set_control_text(self.ed_port, "990");
+                    } else if ftp_sec != FtpSecurityKind::ImplicitTls && cur_p == "990" {
+                        set_control_text(self.ed_port, "21");
+                    }
+                }
+            }
+        }
+
+        let eff_kind = self.current_backend();
+        set_control_text(self.ed_host, &parsed.host_or_url);
+
+        if let Some(port) = parsed.port {
+            if matches!(
+                eff_kind,
+                ProfileBackendKind::Sftp
+                    | ProfileBackendKind::Ftp
+                    | ProfileBackendKind::Smb
+                    | ProfileBackendKind::Nfs
+            ) {
+                set_control_text(self.ed_port, &port.to_string());
+            }
+        }
+        if let Some(ref user) = parsed.username {
+            if matches!(
+                eff_kind,
+                ProfileBackendKind::Sftp
+                    | ProfileBackendKind::Ftp
+                    | ProfileBackendKind::WebDav
+                    | ProfileBackendKind::Smb
+                    | ProfileBackendKind::HttpDir
+            ) {
+                set_control_text(self.ed_user, user);
+            }
+        }
+        if let Some(ref pass) = parsed.password {
+            if matches!(
+                eff_kind,
+                ProfileBackendKind::Sftp
+                    | ProfileBackendKind::Ftp
+                    | ProfileBackendKind::WebDav
+                    | ProfileBackendKind::Smb
+                    | ProfileBackendKind::HttpDir
+                    | ProfileBackendKind::S3
+            ) {
+                set_control_text(self.ed_secret, pass);
+            }
+        }
+        if let Some(ref share) = parsed.share {
+            if eff_kind == ProfileBackendKind::Smb {
+                set_control_text(self.ed_keypath, share);
+            }
+        }
+        if let Some(ref domain) = parsed.domain {
+            if eff_kind == ProfileBackendKind::Smb {
+                set_control_text(self.ed_hostkey_val, domain);
+            }
+        }
+        if let Some(ref rpath) = parsed.remote_path {
+            set_control_text(self.ed_path_or_root, rpath);
+        }
+
+        self.update_cue_banners();
+        self.sync_edit_controls();
+        true
     }
 
     fn update_cue_banners(&self) {
         let kind = self.current_backend();
         let has_sec = self.editing_profile.has_saved_secret();
-        set_edit_cue_banner(self.ed_name, t("hint.drive_name"));
+        set_edit_cue_banner(self.ed_name, t("hint.drive_name_auto"));
         set_edit_cue_banner(self.ed_label, "VeloDrive");
         set_edit_cue_banner(self.ed_path_or_root, "/");
 
@@ -1356,6 +1787,7 @@ impl SettingsState {
 
     fn compute_dashboard_layout(&self) -> DashLayoutPlan {
         let d = self.effective_dpi();
+        let extra_h = self.extra_height_px();
         let rc_caption_min = rect_dpi(688, 0, 46, TITLEBAR_H, d);
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
         let rc_btn_add = rect_dpi(270, 7, 124, 28, d);
@@ -1372,16 +1804,33 @@ impl SettingsState {
             (None, 54)
         };
 
-        let rc_list_clip = rect_dpi(18, list_top_l, 744, 540 - list_top_l, d);
+        let mut rc_list_clip = rect_dpi(18, list_top_l, 756, 540 - list_top_l, d);
+        rc_list_clip.bottom += extra_h;
+
         let rc_empty_add = if self.rows.is_empty() {
-            Some(rect_dpi(288, 294, 204, 36, d))
+            Some(offset_rect_y(rect_dpi(288, 294, 204, 36, d), extra_h / 2))
         } else {
             None
         };
 
+        let view_h_px = (rc_list_clip.bottom - rc_list_clip.top).max(1);
+        let content_h_logical = if self.rows.is_empty() {
+            0
+        } else {
+            4 + (self.rows.len() as i32) * 80
+        };
+        let content_h_px = scale_dpi(content_h_logical, d);
+        let max_scroll_px = (content_h_px - view_h_px).max(0);
+        let max_scroll_logical = if max_scroll_px <= 0 {
+            0
+        } else {
+            ((max_scroll_px as i64 * 96 + (d.max(1) as i64 - 1)) / (d.max(1) as i64)) as i32
+        };
+        let eff_scroll = self.dash_scroll.clamp(0, max_scroll_logical);
+
         let mut rows = Vec::with_capacity(self.rows.len());
         for idx in 0..self.rows.len() {
-            let ly = list_top_l + 2 + (idx as i32) * 80 - self.dash_scroll;
+            let ly = list_top_l + 2 + (idx as i32) * 80 - eff_scroll;
             rows.push(DashRowLayout {
                 idx,
                 card_rc: rect_dpi(22, ly, 736, 72, d),
@@ -1392,15 +1841,35 @@ impl SettingsState {
             });
         }
 
-        let rc_bottom_bar = rect_dpi(22, 548, 736, 46, d);
-        let rc_toggle_startup = rect_dpi(212, 561, 40, 20, d);
-        let rc_toggle_notifs = rect_dpi(438, 561, 40, 20, d);
-        let rc_winfsp_btn = if is_winfsp_missing() {
-            Some(rect_dpi(504, 557, 116, 28, d))
+        let rc_scroll_track = RECT {
+            left: scale_dpi(762, d),
+            top: rc_list_clip.top + scale_dpi(4, d),
+            right: scale_dpi(772, d),
+            bottom: (rc_list_clip.bottom - scale_dpi(4, d))
+                .max(rc_list_clip.top + scale_dpi(24, d)),
+        };
+        let rc_scroll_thumb = if max_scroll_logical > 0 {
+            let view_logical = (content_h_logical - max_scroll_logical).max(1);
+            compute_scrollbar_thumb_rect(
+                rc_scroll_track,
+                content_h_logical,
+                view_logical,
+                eff_scroll,
+                scale_dpi(30, d),
+            )
         } else {
             None
         };
-        let rc_lang_dropdown = rect_dpi(628, 557, 118, 28, d);
+
+        let rc_bottom_bar = offset_rect_y(rect_dpi(22, 548, 736, 46, d), extra_h);
+        let rc_toggle_startup = offset_rect_y(rect_dpi(212, 561, 40, 20, d), extra_h);
+        let rc_toggle_notifs = offset_rect_y(rect_dpi(438, 561, 40, 20, d), extra_h);
+        let rc_winfsp_btn = if is_winfsp_missing() {
+            Some(offset_rect_y(rect_dpi(504, 557, 116, 28, d), extra_h))
+        } else {
+            None
+        };
+        let rc_lang_dropdown = offset_rect_y(rect_dpi(628, 557, 118, 28, d), extra_h);
 
         DashLayoutPlan {
             rc_caption_min,
@@ -1413,6 +1882,9 @@ impl SettingsState {
             rc_list_clip,
             rc_empty_add,
             rows,
+            rc_scroll_track,
+            rc_scroll_thumb,
+            max_scroll_logical,
             rc_bottom_bar,
             rc_toggle_startup,
             rc_toggle_notifs,
@@ -1545,6 +2017,18 @@ impl SettingsState {
         set_edit(self.ed_name, 356, cy, 384, 28, false);
 
         // Backend-specific rows (all strictly x = 200..740!)
+        let push_remote_browse_btn = |buttons: &mut Vec<ActionBtnSpec>, cy: i32| {
+            buttons.push(ActionBtnSpec {
+                spot: HotSpot::BtnBrowseRoot,
+                icon: "",
+                label: String::from(t("edit.btn.browse_remote")),
+                style: ButtonStyle::Secondary,
+                rc: rect_dpi(644, cy, 96, 28, d),
+                enabled: true,
+                bold: false,
+            });
+        };
+
         match kind {
             ProfileBackendKind::Sftp => {
                 let cy = add_row(t("edit.row.host_port"), false, &mut cur_y);
@@ -1552,7 +2036,8 @@ impl SettingsState {
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
                 let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let auths = auth_items();
                 let cy = add_row(t("edit.row.auth_method"), false, &mut cur_y);
@@ -1604,7 +2089,8 @@ impl SettingsState {
                 });
 
                 let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1615,7 +2101,8 @@ impl SettingsState {
                 set_edit(self.ed_host, 200, cy, 540, 28, false);
 
                 let cy = add_row(t("edit.row.remote_root"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1627,8 +2114,9 @@ impl SettingsState {
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
                 let cy = add_row(t("edit.row.smb_share_path"), false, &mut cur_y);
-                set_edit(self.ed_keypath, 200, cy, 264, 28, false);
-                set_edit(self.ed_path_or_root, 474, cy, 266, 28, false);
+                set_edit(self.ed_keypath, 200, cy, 214, 28, false);
+                set_edit(self.ed_path_or_root, 422, cy, 214, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.user_password"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1640,7 +2128,8 @@ impl SettingsState {
                 set_edit(self.ed_port, 654, cy, 86, 28, false);
 
                 let cy = add_row(t("edit.row.nfs_export"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.nfs_uid_gid"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1651,7 +2140,8 @@ impl SettingsState {
                 set_edit(self.ed_host, 200, cy, 540, 28, false);
 
                 let cy = add_row(t("edit.row.http_subpath"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.http_auth"), false, &mut cur_y);
                 set_edit(self.ed_user, 200, cy, 264, 28, false);
@@ -1663,8 +2153,9 @@ impl SettingsState {
                 set_edit(self.ed_port, 622, cy, 118, 28, false);
 
                 let cy = add_row(t("edit.row.s3_bucket_path"), false, &mut cur_y);
-                set_edit(self.ed_user, 200, cy, 264, 28, false);
-                set_edit(self.ed_path_or_root, 474, cy, 266, 28, false);
+                set_edit(self.ed_user, 200, cy, 214, 28, false);
+                set_edit(self.ed_path_or_root, 422, cy, 214, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
 
                 let cy = add_row(t("edit.row.s3_keys"), false, &mut cur_y);
                 set_edit(self.ed_keypath, 200, cy, 264, 28, false);
@@ -1722,7 +2213,8 @@ impl SettingsState {
                 set_edit(self.ed_hostkey_val, 458, cy, 282, 28, true);
 
                 let cy = add_row(t("edit.row.drive_start_path"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
             }
             ProfileBackendKind::OneDrive => {
                 let cy = add_row("OAuth Client ID", false, &mut cur_y);
@@ -1766,7 +2258,8 @@ impl SettingsState {
                 set_edit(self.ed_hostkey_val, 458, cy, 282, 28, true);
 
                 let cy = add_row(t("edit.row.drive_start_path"), false, &mut cur_y);
-                set_edit(self.ed_path_or_root, 200, cy, 540, 28, false);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
             }
             ProfileBackendKind::LocalFolder => {
                 let cy = add_row(t("edit.row.local_folder"), false, &mut cur_y);
@@ -1906,6 +2399,20 @@ impl SettingsState {
 
         let rc_adv_card = rect_dpi(22, adv_top, 736, cur_y - adv_top, d);
 
+        let rc_secret_eye = edits
+            .iter()
+            .find(|e| e.hwnd == self.ed_secret && e.visible)
+            .map(|ep| {
+                let btn_w = scale_dpi(26, d);
+                let btn_h = scale_dpi(22, d);
+                let right_inset = scale_dpi(3, d);
+                let left =
+                    (ep.box_rc.right - right_inset - btn_w).max(ep.box_rc.left + scale_dpi(24, d));
+                let top = ep.box_rc.top + ((ep.box_rc.bottom - ep.box_rc.top) - btn_h) / 2;
+                rect(left, top, btn_w, btn_h)
+            });
+
+        let extra_h = self.extra_height_px();
         let mut footer_buttons = Vec::new();
         if !is_mounted {
             footer_buttons.push(ActionBtnSpec {
@@ -1917,7 +2424,7 @@ impl SettingsState {
                     t("edit.save_connect")
                 }),
                 style: ButtonStyle::Accent,
-                rc: rect_dpi(424, 567, 152, 32, d),
+                rc: offset_rect_y(rect_dpi(424, 567, 152, 32, d), extra_h),
                 enabled: !is_busy_mount,
                 bold: true,
             });
@@ -1926,7 +2433,7 @@ impl SettingsState {
                 icon: "",
                 label: String::from(t("common.save")),
                 style: ButtonStyle::Secondary,
-                rc: rect_dpi(584, 567, 84, 32, d),
+                rc: offset_rect_y(rect_dpi(584, 567, 84, 32, d), extra_h),
                 enabled: true,
                 bold: true,
             });
@@ -1935,17 +2442,26 @@ impl SettingsState {
                 icon: "",
                 label: String::from(t("common.cancel")),
                 style: ButtonStyle::Secondary,
-                rc: rect_dpi(676, 567, 82, 32, d),
+                rc: offset_rect_y(rect_dpi(676, 567, 82, 32, d), extra_h),
                 enabled: true,
                 bold: false,
             });
         } else {
             footer_buttons.push(ActionBtnSpec {
+                spot: HotSpot::EditSaveAndReconnect,
+                icon: ICON_SYNC,
+                label: String::from(t("edit.save_reconnect")),
+                style: ButtonStyle::Accent,
+                rc: offset_rect_y(rect_dpi(406, 567, 170, 32, d), extra_h),
+                enabled: !is_busy_mount,
+                bold: true,
+            });
+            footer_buttons.push(ActionBtnSpec {
                 spot: HotSpot::EditSaveOnly,
                 icon: "",
-                label: String::from(t("common.save_changes")),
-                style: ButtonStyle::Accent,
-                rc: rect_dpi(538, 567, 130, 32, d),
+                label: String::from(t("common.save")),
+                style: ButtonStyle::Secondary,
+                rc: offset_rect_y(rect_dpi(584, 567, 84, 32, d), extra_h),
                 enabled: true,
                 bold: true,
             });
@@ -1954,7 +2470,7 @@ impl SettingsState {
                 icon: "",
                 label: String::from(t("common.back")),
                 style: ButtonStyle::Secondary,
-                rc: rect_dpi(676, 567, 82, 32, d),
+                rc: offset_rect_y(rect_dpi(676, 567, 82, 32, d), extra_h),
                 enabled: true,
                 bold: false,
             });
@@ -1971,6 +2487,7 @@ impl SettingsState {
             row_labels,
             dividers,
             edits,
+            rc_secret_eye,
             dropdowns,
             buttons,
             rc_opts_card,
@@ -2019,9 +2536,17 @@ impl SettingsState {
                     unsafe {
                         SendMessageW(ep.hwnd, EM_SETREADONLY, usize::from(ep.read_only), 0);
                         if ep.visible {
+                            let eye_reserve =
+                                if ep.hwnd == self.ed_secret && plan.rc_secret_eye.is_some() {
+                                    scale_dpi(24, d)
+                                } else {
+                                    0
+                                };
                             let ix = ep.box_rc.left + pad_x;
                             let iy = ep.box_rc.top + pad_y;
-                            let iw = ((ep.box_rc.right - ep.box_rc.left) - pad_x * 2).max(16);
+                            let iw =
+                                ((ep.box_rc.right - ep.box_rc.left) - pad_x * 2 - eye_reserve)
+                                    .max(16);
                             let ih = ((ep.box_rc.bottom - ep.box_rc.top) - pad_y * 2).max(14);
                             SetWindowPos(
                                 ep.hwnd,
@@ -2100,6 +2625,14 @@ impl SettingsState {
                 if let Some(empty_rc) = plan.rc_empty_add {
                     if pt_in_rect(empty_rc, x, y) {
                         return Some(HotSpot::DashEmptyAddDrive);
+                    }
+                }
+                if let Some(thumb_rc) = plan.rc_scroll_thumb {
+                    if pt_in_rect(thumb_rc, x, y) {
+                        return Some(HotSpot::DashScrollThumb);
+                    }
+                    if pt_in_rect(plan.rc_scroll_track, x, y) {
+                        return Some(HotSpot::DashScrollTrack);
                     }
                 }
                 if pt_in_rect(plan.rc_list_clip, x, y) {
@@ -2203,6 +2736,11 @@ impl SettingsState {
                         return Some(btn.spot);
                     }
                 }
+                if let Some(eye_rc) = plan.rc_secret_eye {
+                    if pt_in_rect(eye_rc, x, y) {
+                        return Some(HotSpot::BtnToggleSecretReveal);
+                    }
+                }
                 for ep in &plan.edits {
                     if ep.visible && pt_in_rect(ep.box_rc, x, y) {
                         return Some(HotSpot::InputBox(ep.hwnd));
@@ -2253,19 +2791,49 @@ impl SettingsState {
             BannerKind::Error => (p.danger_soft_bg, p.danger_border, p.danger_text, "✕  "),
         };
         cv.draw_card(banner_rc, scale_dpi(6, d) as f32, bg, bd);
-        let msg = format!("{prefix}{}", b.text);
-        cv.draw_text(
-            rect(
-                banner_rc.left + scale_dpi(12, d),
-                banner_rc.top,
-                (dismiss_rc.left - banner_rc.left - scale_dpi(16, d)).max(20),
-                banner_rc.bottom - banner_rc.top,
-            ),
-            &msg,
-            self.fonts.caption_bold,
-            fg,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        let show_spinner = b.kind == BannerKind::Info && self.has_active_spinner();
+        if show_spinner {
+            let track = if p.is_dark {
+                Color::rgba(255, 255, 255, 28)
+            } else {
+                Color::rgba(0, 0, 0, 24)
+            };
+            cv.draw_spinner_arc(
+                (banner_rc.left + scale_dpi(18, d)) as f32,
+                (banner_rc.top + banner_rc.bottom) as f32 * 0.5,
+                scale_dpi(6, d) as f32,
+                self.spinner_deg,
+                track,
+                fg,
+                scale_dpi(1, d).max(1) as f32 * 1.55,
+            );
+            cv.draw_text(
+                rect(
+                    banner_rc.left + scale_dpi(31, d),
+                    banner_rc.top,
+                    (dismiss_rc.left - banner_rc.left - scale_dpi(35, d)).max(20),
+                    banner_rc.bottom - banner_rc.top,
+                ),
+                &b.text,
+                self.fonts.caption_bold,
+                fg,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        } else {
+            let msg = format!("{prefix}{}", b.text);
+            cv.draw_text(
+                rect(
+                    banner_rc.left + scale_dpi(12, d),
+                    banner_rc.top,
+                    (dismiss_rc.left - banner_rc.left - scale_dpi(16, d)).max(20),
+                    banner_rc.bottom - banner_rc.top,
+                ),
+                &msg,
+                self.fonts.caption_bold,
+                fg,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
         cv.draw_button(
             dismiss_rc,
             "✕",
@@ -2415,24 +2983,16 @@ impl SettingsState {
             self.paint_banner(cv, b_rc, d_rc);
         }
 
-        // 2. Main Drive Cards Area
-        let saved = unsafe { SaveDC(cv.hdc) };
-        unsafe {
-            IntersectClipRect(
-                cv.hdc,
-                plan.rc_list_clip.left,
-                plan.rc_list_clip.top,
-                plan.rc_list_clip.right,
-                plan.rc_list_clip.bottom,
-            );
-        }
+        // 2. Main Drive Cards Area (synchronized GDI + GDI+ viewport clip!)
+        let saved = cv.set_clip_rect(plan.rc_list_clip);
 
         if self.rows.is_empty() {
-            let empty_card = rect_dpi(22, 108, 736, 260, d);
+            let empty_dy = self.extra_height_px() / 2;
+            let empty_card = offset_rect_y(rect_dpi(22, 108, 736, 260, d), empty_dy);
             cv.draw_card(empty_card, r_card, p.bg_card, p.border_card);
             if self.fonts.icon_lg != 0 {
                 cv.draw_text(
-                    rect_dpi(360, 152, 60, 44, d),
+                    offset_rect_y(rect_dpi(360, 152, 60, 44, d), empty_dy),
                     ICON_CLOUD,
                     self.fonts.icon_lg,
                     p.accent_indicator,
@@ -2440,14 +3000,14 @@ impl SettingsState {
                 );
             }
             cv.draw_text(
-                rect_dpi(120, 206, 540, 28, d),
+                offset_rect_y(rect_dpi(120, 206, 540, 28, d), empty_dy),
                 t("dash.empty_title"),
                 self.fonts.hero,
                 p.text_primary,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             cv.draw_text(
-                rect_dpi(70, 240, 640, 36, d),
+                offset_rect_y(rect_dpi(70, 240, 640, 36, d), empty_dy),
                 t("dash.empty_subtitle"),
                 self.fonts.body,
                 p.text_secondary,
@@ -2469,6 +3029,10 @@ impl SettingsState {
                 );
             }
         } else {
+            let reordering_src = match self.dash_drag {
+                Some(DashDragMode::ReorderingCard { from_idx, .. }) => Some(from_idx),
+                _ => None,
+            };
             for row in &plan.rows {
                 if row.card_rc.bottom < plan.rc_list_clip.top
                     || row.card_rc.top > plan.rc_list_clip.bottom
@@ -2478,22 +3042,48 @@ impl SettingsState {
                 let (prof, st) = &self.rows[row.idx];
                 let is_mounted = matches!(st, MountState::Mounted { .. });
                 let is_busy = matches!(st, MountState::Connecting | MountState::Unmounting);
-                let row_hovered = matches!(
-                    self.hovered,
-                    Some(HotSpot::DashRowBody(i))
-                        | Some(HotSpot::DashRowMount(i))
-                        | Some(HotSpot::DashRowExplore(i))
-                        | Some(HotSpot::DashRowEdit(i))
-                        | Some(HotSpot::DashRowDelete(i))
-                    if i == row.idx
-                );
+                let is_selected = self.selected_row == Some(row.idx);
+                let is_drag_source = reordering_src == Some(row.idx);
+                let row_hovered = reordering_src.is_none()
+                    && matches!(
+                        self.hovered,
+                        Some(HotSpot::DashRowBody(i))
+                            | Some(HotSpot::DashRowMount(i))
+                            | Some(HotSpot::DashRowExplore(i))
+                            | Some(HotSpot::DashRowEdit(i))
+                            | Some(HotSpot::DashRowDelete(i))
+                        if i == row.idx
+                    );
 
+                let card_border = if is_drag_source {
+                    p.accent_indicator
+                } else {
+                    p.border_card
+                };
                 cv.draw_card(
                     row.card_rc,
                     r_card,
-                    if row_hovered { p.bg_card_hover } else { p.bg_card },
-                    p.border_card,
+                    if row_hovered || is_drag_source {
+                        p.bg_card_hover
+                    } else {
+                        p.bg_card
+                    },
+                    card_border,
                 );
+                if is_selected {
+                    let pill_w = scale_dpi(3, d).max(2) as f32;
+                    let pill_h = scale_dpi(28, d) as f32;
+                    let pill_y =
+                        ((row.card_rc.top + row.card_rc.bottom) as f32 - pill_h) * 0.5;
+                    cv.fill_round_rect_f(
+                        (row.card_rc.left + scale_dpi(3, d)) as f32,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        pill_w * 0.5,
+                        p.accent_indicator,
+                    );
+                }
 
                 // Left Protocol Icon Tile (44x44)
                 let (proto_tag, proto_glyph, tile_bg, tile_fg) =
@@ -2660,7 +3250,7 @@ impl SettingsState {
                 } else if is_busy {
                     cv.draw_button(
                         row.btn_mount,
-                        t("dash.btn_busy"),
+                        "",
                         ButtonStyle::Secondary,
                         false,
                         false,
@@ -2668,6 +3258,32 @@ impl SettingsState {
                         self.fonts.caption_bold,
                         p,
                         d,
+                    );
+                    let track = if p.is_dark {
+                        Color::rgba(255, 255, 255, 28)
+                    } else {
+                        Color::rgba(0, 0, 0, 24)
+                    };
+                    cv.draw_spinner_arc(
+                        (row.btn_mount.left + scale_dpi(21, d)) as f32,
+                        (row.btn_mount.top + row.btn_mount.bottom) as f32 * 0.5,
+                        scale_dpi(6, d) as f32,
+                        self.spinner_deg,
+                        track,
+                        p.accent_indicator,
+                        scale_dpi(1, d).max(1) as f32 * 1.6,
+                    );
+                    cv.draw_text(
+                        rect(
+                            row.btn_mount.left + scale_dpi(33, d),
+                            row.btn_mount.top,
+                            (row.btn_mount.right - row.btn_mount.left - scale_dpi(39, d)).max(20),
+                            row.btn_mount.bottom - row.btn_mount.top,
+                        ),
+                        t("dash.btn_busy"),
+                        self.fonts.caption_bold,
+                        p.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
                 } else {
                     cv.draw_icon_text_button(
@@ -2722,16 +3338,51 @@ impl SettingsState {
                     d,
                 );
             }
+
+            // Drag-and-drop card reordering insertion guide line
+            if let Some(DashDragMode::ReorderingCard {
+                from_idx,
+                target_slot,
+            }) = self.dash_drag
+            {
+                if target_slot != from_idx && target_slot != from_idx + 1 && !plan.rows.is_empty() {
+                    let guide_y = if target_slot == 0 {
+                        plan.rows[0].card_rc.top - scale_dpi(3, d)
+                    } else if target_slot >= plan.rows.len() {
+                        plan.rows[plan.rows.len() - 1].card_rc.bottom + scale_dpi(3, d)
+                    } else {
+                        (plan.rows[target_slot - 1].card_rc.bottom
+                            + plan.rows[target_slot].card_rc.top)
+                            / 2
+                    };
+                    cv.draw_drop_indicator(
+                        scale_dpi(24, d),
+                        scale_dpi(756, d),
+                        guide_y,
+                        p.accent_indicator,
+                        d,
+                    );
+                }
+            }
+
+            // Slim Windows 11 overlay scrollbar when drive list overflows viewport
+            if let Some(thumb_rc) = plan.rc_scroll_thumb {
+                let sb_active = matches!(self.dash_drag, Some(DashDragMode::Scrollbar { .. }))
+                    || matches!(
+                        self.hovered,
+                        Some(HotSpot::DashScrollThumb | HotSpot::DashScrollTrack)
+                    );
+                cv.draw_scrollbar(plan.rc_scroll_track, thumb_rc, sb_active, p, d);
+            }
         }
 
-        unsafe {
-            RestoreDC(cv.hdc, saved);
-        }
+        cv.reset_clip(saved);
 
         // 3. Bottom System Preferences Bar (Startup | Tray Notifications | WinFsp / Language)
+        let extra_h = self.extra_height_px();
         cv.draw_card(plan.rc_bottom_bar, r_card, p.bg_card, p.border_card);
         cv.draw_text(
-            rect_dpi(38, 548, 170, 46, d),
+            offset_rect_y(rect_dpi(38, 548, 170, 46, d), extra_h),
             t("dash.opt_startup"),
             self.fonts.body,
             p.text_primary,
@@ -2747,12 +3398,12 @@ impl SettingsState {
         );
         cv.draw_vline(
             scale_dpi(266, d),
-            scale_dpi(558, d),
-            scale_dpi(584, d),
+            scale_dpi(558, d) + extra_h,
+            scale_dpi(584, d) + extra_h,
             p.border_divider,
         );
         cv.draw_text(
-            rect_dpi(282, 548, 152, 46, d),
+            offset_rect_y(rect_dpi(282, 548, 152, 46, d), extra_h),
             t("dash.opt_notifications"),
             self.fonts.body,
             p.text_primary,
@@ -2768,8 +3419,8 @@ impl SettingsState {
         );
         cv.draw_vline(
             scale_dpi(492, d),
-            scale_dpi(558, d),
-            scale_dpi(584, d),
+            scale_dpi(558, d) + extra_h,
+            scale_dpi(584, d) + extra_h,
             p.border_divider,
         );
 
@@ -2787,7 +3438,7 @@ impl SettingsState {
             );
         } else {
             cv.draw_text(
-                rect_dpi(504, 548, 114, 46, d),
+                offset_rect_y(rect_dpi(504, 548, 114, 46, d), extra_h),
                 t("lang.label"),
                 self.fonts.body,
                 p.text_secondary,
@@ -2856,23 +3507,59 @@ impl SettingsState {
             self.fonts.caption_bold,
         );
 
-        cv.draw_icon_text_button(
-            plan.rc_test_conn,
-            ICON_SYNC,
-            if self.test_conn_busy {
-                t("edit.test_busy")
+        if self.test_conn_busy {
+            cv.draw_button(
+                plan.rc_test_conn,
+                "",
+                ButtonStyle::Secondary,
+                false,
+                false,
+                false,
+                self.fonts.body,
+                p,
+                d,
+            );
+            let track = if p.is_dark {
+                Color::rgba(255, 255, 255, 28)
             } else {
-                t("edit.test_conn")
-            },
-            ButtonStyle::Secondary,
-            self.hovered == Some(HotSpot::EditTestConn),
-            self.pressed == Some(HotSpot::EditTestConn),
-            !self.test_conn_busy,
-            &self.fonts,
-            false,
-            p,
-            d,
-        );
+                Color::rgba(0, 0, 0, 24)
+            };
+            cv.draw_spinner_arc(
+                (plan.rc_test_conn.left + scale_dpi(18, d)) as f32,
+                (plan.rc_test_conn.top + plan.rc_test_conn.bottom) as f32 * 0.5,
+                scale_dpi(6, d) as f32,
+                self.spinner_deg,
+                track,
+                p.accent_indicator,
+                scale_dpi(1, d).max(1) as f32 * 1.55,
+            );
+            cv.draw_text(
+                rect(
+                    plan.rc_test_conn.left + scale_dpi(30, d),
+                    plan.rc_test_conn.top,
+                    (plan.rc_test_conn.right - plan.rc_test_conn.left - scale_dpi(36, d)).max(20),
+                    plan.rc_test_conn.bottom - plan.rc_test_conn.top,
+                ),
+                t("edit.test_busy"),
+                self.fonts.body,
+                p.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            cv.draw_icon_text_button(
+                plan.rc_test_conn,
+                ICON_SYNC,
+                t("edit.test_conn"),
+                ButtonStyle::Secondary,
+                self.hovered == Some(HotSpot::EditTestConn),
+                self.pressed == Some(HotSpot::EditTestConn),
+                true,
+                &self.fonts,
+                false,
+                p,
+                d,
+            );
+        }
         if let Some(dup_rc) = plan.rc_duplicate {
             cv.draw_icon_text_button(
                 dup_rc,
@@ -2935,8 +3622,20 @@ impl SettingsState {
             cv.draw_textbox_chrome(
                 ep.box_rc,
                 focused_hwnd == ep.hwnd && !ep.read_only,
-                self.hovered == Some(HotSpot::InputBox(ep.hwnd)),
+                self.hovered == Some(HotSpot::InputBox(ep.hwnd))
+                    || (ep.hwnd == self.ed_secret
+                        && self.hovered == Some(HotSpot::BtnToggleSecretReveal)),
                 !ep.read_only,
+                p,
+                d,
+            );
+        }
+        if let Some(eye_rc) = plan.rc_secret_eye {
+            cv.draw_password_eye_button(
+                eye_rc,
+                self.secret_revealed,
+                self.hovered == Some(HotSpot::BtnToggleSecretReveal),
+                self.pressed == Some(HotSpot::BtnToggleSecretReveal),
                 p,
                 d,
             );
@@ -3171,7 +3870,12 @@ impl SettingsState {
         }
 
         // 3. Fixed Bottom Action Bar
-        cv.draw_hline(0, scale_dpi(CLIENT_W, d), scale_dpi(558, d), p.border_divider);
+        cv.draw_hline(
+            0,
+            scale_dpi(CLIENT_W, d),
+            scale_dpi(558, d) + self.extra_height_px(),
+            p.border_divider,
+        );
 
         for btn in &plan.footer_buttons {
             if !btn.icon.is_empty() {
@@ -3210,45 +3914,106 @@ impl SettingsState {
 
     // ─── Dropdown Popup & Interaction Dispatch ────────────────────────────
 
-    fn show_dashboard_tools_menu(&mut self, hwnd: isize) {
-        let plan = self.compute_dashboard_layout();
-        let hmenu = unsafe { CreatePopupMenu() };
-        if hmenu == 0 {
-            return;
-        }
-        let w_export = to_wide(t("dash.tools.export"));
-        let w_import = to_wide(t("dash.tools.import"));
-        let cur_owner = self.manager.effective_lock_owner_label();
-        let w_owner = to_wide(&tf("dash.tools.lock_name", &[("owner", cur_owner.as_str())]));
+    fn run_popup_menu(
+        &mut self,
+        hwnd: isize,
+        anchor_screen_pt: POINT,
+        entries: &[PopupMenuEntry],
+        min_width_px: i32,
+    ) -> Option<usize> {
+        let _ = self.dismiss_tooltip();
+        let d = self.effective_dpi();
+        self.popup_menu_open = true;
+        let chosen = show_fluent_popup_menu(
+            hwnd,
+            anchor_screen_pt,
+            entries,
+            PopupMenuConfig {
+                min_width_px,
+                align_bottom: false,
+            },
+            d,
+        );
+        self.popup_menu_open = false;
+        self.hovered = None;
+        self.pressed = None;
         unsafe {
-            AppendMenuW(hmenu, MF_STRING, 1, w_export.as_ptr());
-            AppendMenuW(hmenu, MF_STRING, 2, w_import.as_ptr());
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-            AppendMenuW(hmenu, MF_STRING, 3, w_owner.as_ptr());
+            InvalidateRect(hwnd, core::ptr::null(), 0);
         }
+        chosen
+    }
+
+    fn show_dashboard_tools_menu(&mut self, hwnd: isize) {
+        let d = self.effective_dpi();
+        let plan = self.compute_dashboard_layout();
+        let mounted_cnt = self
+            .rows
+            .iter()
+            .filter(|(_, s)| matches!(s, MountState::Mounted { .. }))
+            .count();
+        let connectable_cnt = self
+            .rows
+            .iter()
+            .filter(|(_, s)| matches!(s, MountState::Stopped | MountState::Error(_)))
+            .count();
+
+        let cur_owner = self.manager.effective_lock_owner_label();
+        let entries = vec![
+            PopupMenuEntry::item(10, t("dash.tools.connect_all"))
+                .with_icon(ICON_PLAY)
+                .with_enabled(connectable_cnt > 0),
+            PopupMenuEntry::item(11, t("dash.tools.disconnect_all"))
+                .with_icon(ICON_STOP)
+                .with_enabled(mounted_cnt > 0),
+            PopupMenuEntry::item(12, t("dash.tools.refresh_all"))
+                .with_icon(ICON_SYNC)
+                .with_enabled(mounted_cnt > 0),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::item(1, t("dash.tools.export")).with_icon(ICON_COPY),
+            PopupMenuEntry::item(2, t("dash.tools.import")).with_icon(ICON_FOLDER_OPEN),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::item(
+                3,
+                tf("dash.tools.lock_name", &[("owner", cur_owner.as_str())]),
+            )
+            .with_icon(ICON_LOCK),
+        ];
+
         let mut pt = POINT {
             x: plan.rc_btn_tools.left,
-            y: plan.rc_btn_tools.bottom + 2,
+            y: plan.rc_btn_tools.bottom + scale_dpi(3, d),
         };
         unsafe {
             ClientToScreen(hwnd, &mut pt);
         }
-        let chosen = unsafe {
-            TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                core::ptr::null(),
-            )
-        } as usize;
-        unsafe {
-            DestroyMenu(hmenu);
-        }
+        let chosen = self
+            .run_popup_menu(hwnd, pt, &entries, scale_dpi(220, d))
+            .unwrap_or(0);
 
         match chosen {
+            10 => {
+                if is_winfsp_missing() {
+                    prompt_winfsp_install_guide(hwnd);
+                } else {
+                    self.banner = None;
+                    let _ = self.manager.connect_all_stopped_async();
+                    self.sync_spinner_timer();
+                }
+            }
+            11 => {
+                let _ = self.manager.disconnect_all_mounted_async();
+                self.sync_spinner_timer();
+            }
+            12 => {
+                let refreshed = self.manager.refresh_all_mounted_caches();
+                if refreshed > 0 {
+                    self.set_banner(
+                        BannerKind::Success,
+                        tf("banner.cache_refreshed_all", &[("count", &refreshed.to_string())]),
+                        6,
+                    );
+                }
+            }
             1 => {
                 if self.rows.is_empty() {
                     self.set_banner(BannerKind::Warning, t("banner.export_empty"), 6);
@@ -3328,51 +4093,661 @@ impl SettingsState {
         }
     }
 
+    fn show_card_context_menu(&mut self, hwnd: isize, idx: usize, screen_pt: POINT) {
+        let Some((prof, st)) = self.rows.get(idx).cloned() else {
+            return;
+        };
+        let _ = self.dismiss_tooltip();
+        self.selected_row = Some(idx);
+        unsafe {
+            InvalidateRect(hwnd, core::ptr::null(), 0);
+        }
+
+        let d = self.effective_dpi();
+        let total_rows = self.rows.len();
+        let is_mounted = matches!(st, MountState::Mounted { .. });
+        let is_busy = matches!(st, MountState::Connecting | MountState::Unmounting);
+        let can_up = idx > 0;
+        let can_down = idx + 1 < total_rows;
+
+        // Menu IDs:
+        // 1: Open in Explorer, 2: Connect/Disconnect, 3: Refresh Cache, 4: Manage Locks,
+        // 5: Settings, 6: Duplicate, 7: Move Up, 8: Move Down, 9: Delete
+        let mut entries = Vec::with_capacity(12);
+        if let MountState::Mounted { ref drive } = st {
+            entries.push(
+                PopupMenuEntry::item(
+                    1,
+                    tf("dash.ctx.open_explorer", &[("drive", drive.as_str())]),
+                )
+                .with_icon(ICON_FOLDER_OPEN),
+            );
+            entries.push(
+                PopupMenuEntry::item(2, t("dash.ctx.disconnect")).with_icon(ICON_STOP),
+            );
+            entries.push(PopupMenuEntry::Separator);
+            entries.push(
+                PopupMenuEntry::item(3, t("dash.ctx.refresh_cache")).with_icon(ICON_SYNC),
+            );
+            if prof.file_lock_enabled {
+                let lock_cnt = self.manager.profile_active_locks(&prof.id).len();
+                entries.push(
+                    PopupMenuEntry::item(
+                        4,
+                        tf("dash.ctx.manage_locks", &[("count", &lock_cnt.to_string())]),
+                    )
+                    .with_icon(ICON_LOCK),
+                );
+            }
+            entries.push(PopupMenuEntry::Separator);
+        } else if is_busy {
+            entries.push(PopupMenuEntry::item(0, t("dash.btn_busy")).with_enabled(false));
+            entries.push(PopupMenuEntry::Separator);
+        } else {
+            entries.push(PopupMenuEntry::item(2, t("dash.ctx.connect")).with_icon(ICON_PLAY));
+            entries.push(PopupMenuEntry::Separator);
+        }
+
+        entries.push(PopupMenuEntry::item(5, t("dash.ctx.edit")).with_icon(ICON_SETTINGS));
+        entries.push(PopupMenuEntry::item(6, t("dash.ctx.duplicate")).with_icon(ICON_COPY));
+        entries.push(PopupMenuEntry::Separator);
+        entries.push(PopupMenuEntry::item(7, t("dash.ctx.move_up")).with_enabled(can_up));
+        entries.push(PopupMenuEntry::item(8, t("dash.ctx.move_down")).with_enabled(can_down));
+        entries.push(PopupMenuEntry::Separator);
+        entries.push(
+            PopupMenuEntry::item(9, t("dash.ctx.delete"))
+                .with_icon(ICON_DELETE)
+                .with_enabled(!is_mounted && !is_busy)
+                .with_danger(true),
+        );
+
+        let chosen = self
+            .run_popup_menu(hwnd, screen_pt, &entries, scale_dpi(204, d))
+            .unwrap_or(0);
+
+        match chosen {
+            1 => {
+                if let Some(drv) = st.mounted_drive() {
+                    shell_open(&format!("{drv}\\"));
+                }
+            }
+            2 => {
+                self.handle_hotspot_click(hwnd, HotSpot::DashRowMount(idx));
+            }
+            3 => {
+                if let Some(drv) = st.mounted_drive() {
+                    if self.manager.refresh_profile_caches(&prof.id) {
+                        self.set_banner(
+                            BannerKind::Success,
+                            tf(
+                                "banner.cache_refreshed_one",
+                                &[("name", prof.name.as_str()), ("drive", drv)],
+                            ),
+                            6,
+                        );
+                    }
+                }
+            }
+            4 => {
+                if let Some(unlocked) = prompt_manage_profile_locks_modal(
+                    hwnd,
+                    &self.manager,
+                    &prof.id,
+                    &prof.name,
+                ) {
+                    self.set_banner(
+                        BannerKind::Success,
+                        tf(
+                            "banner.locks_unlocked",
+                            &[
+                                ("name", prof.name.as_str()),
+                                ("count", &unlocked.to_string()),
+                            ],
+                        ),
+                        6,
+                    );
+                }
+            }
+            5 => {
+                self.enter_edit_profile(prof, false);
+            }
+            6 => match self.manager.duplicate_profile(&prof.id) {
+                Ok(_) => {
+                    self.rows = self.manager.snapshot();
+                    let new_idx = self.rows.len().saturating_sub(1);
+                    self.selected_row = Some(new_idx);
+                    self.ensure_row_visible(new_idx);
+                    self.set_banner(
+                        BannerKind::Success,
+                        tf("banner.profile_duplicated_dash", &[("name", prof.name.as_str())]),
+                        6,
+                    );
+                }
+                Err(e) => self.set_banner(BannerKind::Error, e, 10),
+            },
+            7 => {
+                self.move_row_by_delta(hwnd, idx, -1);
+            }
+            8 => {
+                self.move_row_by_delta(hwnd, idx, 1);
+            }
+            9 => {
+                self.handle_hotspot_click(hwnd, HotSpot::DashRowDelete(idx));
+            }
+            _ => {}
+        }
+    }
+
+    fn move_row_by_delta(&mut self, hwnd: isize, idx: usize, delta: isize) {
+        let Some((prof, _)) = self.rows.get(idx) else {
+            return;
+        };
+        let pid = prof.id.clone();
+        match self.manager.move_profile_by_id(&pid, delta) {
+            Ok(Some(new_idx)) => {
+                self.rows = self.manager.snapshot();
+                self.selected_row = Some(new_idx);
+                self.ensure_row_visible(new_idx);
+                unsafe {
+                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.set_banner(BannerKind::Error, e, 10),
+        }
+    }
+
+    fn compute_drop_slot(&self, y: i32) -> usize {
+        let plan = self.compute_dashboard_layout();
+        for row in &plan.rows {
+            let mid_y = (row.card_rc.top + row.card_rc.bottom) / 2;
+            if y < mid_y {
+                return row.idx;
+            }
+        }
+        plan.rows.len()
+    }
+
+    fn resolve_tooltip(&self, x: i32, y: i32) -> Option<(TooltipKey, RECT, String)> {
+        let d = self.effective_dpi();
+        match self.view {
+            ViewMode::Dashboard => {
+                let plan = self.compute_dashboard_layout();
+                if pt_in_rect(plan.rc_btn_add, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::DashAddDrive),
+                        plan.rc_btn_add,
+                        String::from(t("tip.dash.add")),
+                    ));
+                }
+                if pt_in_rect(plan.rc_btn_tools, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::DashTools),
+                        plan.rc_btn_tools,
+                        String::from(t("tip.dash.tools")),
+                    ));
+                }
+                if pt_in_rect(plan.rc_btn_feedback, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::DashOpenFeedback),
+                        plan.rc_btn_feedback,
+                        String::from(t("tip.dash.feedback")),
+                    ));
+                }
+                if pt_in_rect(plan.rc_btn_about, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::DashOpenAbout),
+                        plan.rc_btn_about,
+                        String::from(t("tip.dash.about")),
+                    ));
+                }
+                if pt_in_rect(plan.rc_list_clip, x, y) {
+                    for row in &plan.rows {
+                        if !pt_in_rect(row.card_rc, x, y) {
+                            continue;
+                        }
+                        let (prof, st) = &self.rows[row.idx];
+                        let is_mounted = matches!(st, MountState::Mounted { .. });
+                        let is_busy = matches!(st, MountState::Connecting | MountState::Unmounting);
+                        if !is_busy && pt_in_rect(row.btn_mount, x, y) {
+                            let tip = if let Some(drv) = st.mounted_drive() {
+                                tf("tip.dash.disconnect", &[("drive", drv)])
+                            } else {
+                                String::from(t("tip.dash.connect"))
+                            };
+                            return Some((
+                                TooltipKey::Hot(HotSpot::DashRowMount(row.idx)),
+                                row.btn_mount,
+                                tip,
+                            ));
+                        }
+                        if pt_in_rect(row.btn_explore, x, y) {
+                            return if let Some(drv) = st.mounted_drive() {
+                                Some((
+                                    TooltipKey::Hot(HotSpot::DashRowExplore(row.idx)),
+                                    row.btn_explore,
+                                    tf("tip.dash.open", &[("drive", drv)]),
+                                ))
+                            } else {
+                                Some((
+                                    TooltipKey::DisabledExplore(row.idx),
+                                    row.btn_explore,
+                                    String::from(t("tip.dash.open_disabled")),
+                                ))
+                            };
+                        }
+                        if pt_in_rect(row.btn_edit, x, y) {
+                            return Some((
+                                TooltipKey::Hot(HotSpot::DashRowEdit(row.idx)),
+                                row.btn_edit,
+                                String::from(t("tip.dash.edit")),
+                            ));
+                        }
+                        if pt_in_rect(row.btn_delete, x, y) {
+                            return if !is_mounted && !is_busy {
+                                Some((
+                                    TooltipKey::Hot(HotSpot::DashRowDelete(row.idx)),
+                                    row.btn_delete,
+                                    String::from(t("tip.dash.delete")),
+                                ))
+                            } else {
+                                Some((
+                                    TooltipKey::DisabledDelete(row.idx),
+                                    row.btn_delete,
+                                    String::from(t("tip.dash.delete_disabled")),
+                                ))
+                            };
+                        }
+
+                        let title_rc = rect(
+                            row.card_rc.left + scale_dpi(120, d),
+                            row.card_rc.top + scale_dpi(11, d),
+                            scale_dpi(348, d),
+                            scale_dpi(24, d),
+                        );
+                        let title_str = if prof.read_only {
+                            format!("{}  [{}]", prof.name, t("common.read_only_tag"))
+                        } else {
+                            prof.name.clone()
+                        };
+                        if pt_in_rect(title_rc, x, y)
+                            && measure_singleline_text_px(&title_str, self.fonts.section)
+                                > (title_rc.right - title_rc.left)
+                        {
+                            return Some((TooltipKey::RowTitle(row.idx), title_rc, title_str));
+                        }
+
+                        let sub_rc = rect(
+                            row.card_rc.left + scale_dpi(70, d),
+                            row.card_rc.top + scale_dpi(39, d),
+                            scale_dpi(400, d),
+                            scale_dpi(20, d),
+                        );
+                        if pt_in_rect(sub_rc, x, y) {
+                            if let MountState::Error(err) = st {
+                                return Some((
+                                    TooltipKey::RowStatus(row.idx),
+                                    sub_rc,
+                                    tf("dash.status_error", &[("error", err.as_str())]),
+                                ));
+                            }
+                            let ep = format_profile_endpoint_summary(prof);
+                            let sub_line = match st {
+                                MountState::Mounted { .. } => {
+                                    let pending_up = self.manager.profile_pending_uploads(&prof.id);
+                                    if pending_up > 0 {
+                                        tf(
+                                            "dash.status_connected_uploading",
+                                            &[
+                                                ("count", &pending_up.to_string()),
+                                                ("endpoint", ep.as_str()),
+                                            ],
+                                        )
+                                    } else {
+                                        tf("dash.status_connected", &[("endpoint", ep.as_str())])
+                                    }
+                                }
+                                MountState::Connecting => {
+                                    tf("dash.status_connecting", &[("endpoint", ep.as_str())])
+                                }
+                                MountState::Unmounting => {
+                                    tf("dash.status_unmounting", &[("endpoint", ep.as_str())])
+                                }
+                                MountState::Error(_) | MountState::Stopped => ep,
+                            };
+                            if measure_singleline_text_px(&sub_line, self.fonts.caption)
+                                > (sub_rc.right - sub_rc.left)
+                            {
+                                return Some((TooltipKey::RowStatus(row.idx), sub_rc, sub_line));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            ViewMode::EditProfile { is_new } => {
+                let plan = self.compute_edit_layout(is_new);
+                if let Some(eye_rc) = plan.rc_secret_eye {
+                    if pt_in_rect(eye_rc, x, y) {
+                        let tip_txt = if self.secret_revealed {
+                            t("tip.edit.hide_secret")
+                        } else {
+                            t("tip.edit.show_secret")
+                        };
+                        return Some((
+                            TooltipKey::Hot(HotSpot::BtnToggleSecretReveal),
+                            eye_rc,
+                            String::from(tip_txt),
+                        ));
+                    }
+                }
+                if self.current_backend() != ProfileBackendKind::LocalFolder {
+                    if let Some(browse_btn) =
+                        plan.buttons.iter().find(|b| b.spot == HotSpot::BtnBrowseRoot)
+                    {
+                        if pt_in_rect(browse_btn.rc, x, y) {
+                            return Some((
+                                TooltipKey::Hot(HotSpot::BtnBrowseRoot),
+                                browse_btn.rc,
+                                String::from(t("tip.edit.browse_remote")),
+                            ));
+                        }
+                    }
+                }
+                if pt_in_rect(plan.rc_help_filelock, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::BtnFileLockHelp),
+                        plan.rc_help_filelock,
+                        String::from(t("tip.edit.file_lock_help")),
+                    ));
+                }
+                if let Some((_, _, help_rc)) = plan.adv_opt_switch {
+                    if pt_in_rect(help_rc, x, y) {
+                        let (_, short, _) = backend_opt_help_copy(self.current_backend());
+                        if !short.is_empty() {
+                            return Some((
+                                TooltipKey::Hot(HotSpot::BtnBackendOptHelp),
+                                help_rc,
+                                String::from(short),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn update_hover_tooltip(&mut self, hwnd: isize, x: i32, y: i32) {
+        self.last_mouse_pt = (x, y);
+        if self.dash_drag.is_some() || !self.window_active {
+            let _ = self.dismiss_tooltip();
+            return;
+        }
+        match self.resolve_tooltip(x, y) {
+            Some((key, anchor_rc, text)) => {
+                let mut show_immediately = false;
+                if let Some(ref mut cur) = self.tooltip {
+                    if cur.key == key {
+                        return;
+                    }
+                    let already_vis = cur.visible;
+                    *cur = ActiveTooltip {
+                        key,
+                        anchor_rc,
+                        text,
+                        visible: already_vis,
+                    };
+                    if already_vis {
+                        show_immediately = true;
+                    } else if hwnd != 0 {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_TOOLTIP_DELAY, 320, core::ptr::null());
+                        }
+                    }
+                } else {
+                    self.tooltip = Some(ActiveTooltip {
+                        key,
+                        anchor_rc,
+                        text,
+                        visible: false,
+                    });
+                    if hwnd != 0 {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_TOOLTIP_DELAY, 320, core::ptr::null());
+                        }
+                    }
+                }
+                if show_immediately {
+                    self.present_tooltip_popup();
+                }
+            }
+            None => {
+                let _ = self.dismiss_tooltip();
+            }
+        }
+    }
+
+    fn handle_dashboard_key(&mut self, hwnd: isize, vk: usize) -> bool {
+        let ctrl_down = (unsafe { GetKeyState(VK_CONTROL) } as u16 & 0x8000) != 0;
+        let alt_down = (unsafe { GetKeyState(VK_MENU) } as u16 & 0x8000) != 0;
+
+        if ctrl_down && vk == VK_N {
+            self.enter_edit_profile(DriveProfile::default(), true);
+            return true;
+        }
+
+        if vk == VK_F5 {
+            if let Some(idx) = self.selected_row {
+                if let Some((prof, MountState::Mounted { drive })) = self.rows.get(idx).cloned() {
+                    if self.manager.refresh_profile_caches(&prof.id) {
+                        self.set_banner(
+                            BannerKind::Success,
+                            tf(
+                                "banner.cache_refreshed_one",
+                                &[("name", prof.name.as_str()), ("drive", drive.as_str())],
+                            ),
+                            6,
+                        );
+                    }
+                    return true;
+                }
+            }
+            let refreshed = self.manager.refresh_all_mounted_caches();
+            if refreshed > 0 {
+                self.set_banner(
+                    BannerKind::Success,
+                    tf("banner.cache_refreshed_all", &[("count", &refreshed.to_string())]),
+                    6,
+                );
+            }
+            return true;
+        }
+
+        if alt_down && (vk == VK_UP || vk == VK_DOWN) {
+            if let Some(idx) = self.selected_row {
+                let delta = if vk == VK_UP { -1 } else { 1 };
+                self.move_row_by_delta(hwnd, idx, delta);
+            }
+            return true;
+        }
+
+        let count = self.rows.len();
+        match vk {
+            VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+                if count == 0 {
+                    return true;
+                }
+                let next_idx = match (self.selected_row, vk) {
+                    (_, VK_HOME) => 0,
+                    (_, VK_END) => count - 1,
+                    (None, VK_UP) => count - 1,
+                    (None, _) => 0,
+                    (Some(cur), VK_UP) => cur.saturating_sub(1),
+                    (Some(cur), VK_DOWN) => (cur + 1).min(count - 1),
+                    (Some(cur), VK_PRIOR) => cur.saturating_sub(5),
+                    (Some(cur), VK_NEXT) => (cur + 5).min(count - 1),
+                    (Some(cur), _) => cur,
+                };
+                if self.selected_row != Some(next_idx) {
+                    let _ = self.dismiss_tooltip();
+                    self.selected_row = Some(next_idx);
+                    self.ensure_row_visible(next_idx);
+                    unsafe {
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
+                }
+                true
+            }
+            VK_RETURN => {
+                if count == 0 {
+                    self.enter_edit_profile(DriveProfile::default(), true);
+                    return true;
+                }
+                let idx = self.selected_row.unwrap_or(0).min(count - 1);
+                self.selected_row = Some(idx);
+                if let Some((_, st)) = self.rows.get(idx).cloned() {
+                    if let Some(drv) = st.mounted_drive() {
+                        shell_open(&format!("{drv}\\"));
+                    } else if matches!(st, MountState::Stopped | MountState::Error(_)) {
+                        self.handle_hotspot_click(hwnd, HotSpot::DashRowMount(idx));
+                    }
+                }
+                true
+            }
+            VK_SPACE => {
+                if count > 0 {
+                    let idx = self.selected_row.unwrap_or(0).min(count - 1);
+                    self.selected_row = Some(idx);
+                    self.handle_hotspot_click(hwnd, HotSpot::DashRowMount(idx));
+                }
+                true
+            }
+            VK_DELETE => {
+                if let Some(idx) = self.selected_row {
+                    if let Some((_, st)) = self.rows.get(idx) {
+                        if matches!(st, MountState::Stopped | MountState::Error(_)) {
+                            self.handle_hotspot_click(hwnd, HotSpot::DashRowDelete(idx));
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn open_dropdown_menu(
-        &self,
+        &mut self,
         hwnd: isize,
         box_rc: RECT,
         items: &[&str],
         current: usize,
+        with_backend_badges: bool,
     ) -> Option<usize> {
-        let hmenu = unsafe { CreatePopupMenu() };
-        if hmenu == 0 {
-            return None;
-        }
-        for (i, label) in items.iter().enumerate() {
-            let w = to_wide(label);
-            let flags = MF_STRING | if i == current { MF_CHECKED } else { 0 };
-            unsafe {
-                AppendMenuW(hmenu, flags, 100 + i, w.as_ptr());
-            }
-        }
+        let is_dark = self.palette.is_dark;
+        let entries: Vec<PopupMenuEntry> = items
+            .iter()
+            .enumerate()
+            .map(|(i, &label)| {
+                let mut item = PopupMenuEntry::item(100 + i, label).with_checked(i == current);
+                if with_backend_badges {
+                    let (_, glyph, bg, fg) =
+                        backend_visual_spec(index_to_backend_kind(i), is_dark);
+                    item = item.with_icon(glyph).with_badge(bg, fg);
+                }
+                item
+            })
+            .collect();
+
         let d = self.effective_dpi();
         let mut pt = POINT {
             x: box_rc.left,
-            y: box_rc.bottom + scale_dpi(2, d),
+            y: box_rc.bottom + scale_dpi(3, d),
         };
         unsafe {
             ClientToScreen(hwnd, &mut pt);
         }
-        let chosen = unsafe {
-            TrackPopupMenu(
-                hmenu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                core::ptr::null(),
-            )
-        } as usize;
-        unsafe {
-            DestroyMenu(hmenu);
-        }
+        let min_w = (box_rc.right - box_rc.left).max(scale_dpi(120, d));
+        let chosen = self.run_popup_menu(hwnd, pt, &entries, min_w)?;
         if chosen >= 100 && (chosen - 100) < items.len() {
             Some(chosen - 100)
         } else {
             None
         }
+    }
+
+    fn precheck_remote_browse_ready(&self, p: &DriveProfile) -> Result<(), (isize, String)> {
+        match p.backend_kind {
+            ProfileBackendKind::Sftp => {
+                if p.sftp_host.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.sftp_host_user_required"))));
+                }
+                if p.sftp_user.trim().is_empty() {
+                    return Err((self.ed_user, String::from(t("err.sftp_host_user_required"))));
+                }
+                if p.sftp_auth_kind == SftpAuthKind::Password && !p.has_saved_secret() {
+                    return Err((self.ed_secret, String::from(t("err.sftp_password_required"))));
+                }
+            }
+            ProfileBackendKind::Ftp => {
+                if p.ftp_host.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.ftp_host_required"))));
+                }
+            }
+            ProfileBackendKind::WebDav => {
+                if p.webdav_endpoint.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.webdav_url_required"))));
+                }
+            }
+            ProfileBackendKind::Smb => {
+                if p.smb_host.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.smb_host_share_required"))));
+                }
+                if p.smb_share.trim().is_empty() {
+                    return Err((
+                        self.ed_keypath,
+                        String::from(t("err.smb_host_share_required")),
+                    ));
+                }
+                if p.smb_user.trim().is_empty() {
+                    return Err((self.ed_user, String::from(t("err.smb_user_required"))));
+                }
+            }
+            ProfileBackendKind::Nfs => {
+                if p.nfs_host.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.nfs_host_required"))));
+                }
+                if p.remote_root.trim().is_empty() || p.remote_root.trim() == "/" {
+                    return Err((
+                        self.ed_path_or_root,
+                        String::from(t("err.nfs_export_required")),
+                    ));
+                }
+            }
+            ProfileBackendKind::HttpDir => {
+                if p.http_endpoint.trim().is_empty() {
+                    return Err((self.ed_host, String::from(t("err.http_url_required"))));
+                }
+            }
+            ProfileBackendKind::S3 => {
+                if p.s3_bucket.trim().is_empty() {
+                    return Err((self.ed_user, String::from(t("err.s3_bucket_required"))));
+                }
+            }
+            ProfileBackendKind::GoogleDrive => {
+                if !p.has_saved_secret() && !p.has_saved_oauth_refresh_token() {
+                    return Err((0, String::from(t("err.gdrive_token_required"))));
+                }
+            }
+            ProfileBackendKind::OneDrive => {
+                if !p.has_saved_secret() && !p.has_saved_oauth_refresh_token() {
+                    return Err((0, String::from(t("err.onedrive_token_required"))));
+                }
+            }
+            ProfileBackendKind::LocalFolder => {}
+        }
+        Ok(())
     }
 
     fn handle_hotspot_click(&mut self, hwnd: isize, spot: HotSpot) {
@@ -3404,20 +4779,27 @@ impl SettingsState {
             HotSpot::DashOpenAbout => {
                 show_about_window(hwnd, self.app_icon);
             }
-            HotSpot::DashRowBody(_) => {}
+            HotSpot::DashRowBody(idx) => {
+                self.selected_row = Some(idx);
+            }
+            HotSpot::DashScrollThumb | HotSpot::DashScrollTrack => {}
             HotSpot::DashRowMount(idx) => {
+                self.selected_row = Some(idx);
                 if let Some((prof, st)) = self.rows.get(idx).cloned() {
                     if matches!(st, MountState::Mounted { .. }) {
                         self.manager.start_unmount_async(&prof.id);
+                        self.sync_spinner_timer();
                     } else if is_winfsp_missing() {
                         prompt_winfsp_install_guide(hwnd);
                     } else {
                         self.banner = None;
                         self.manager.start_mount_async(&prof.id);
+                        self.sync_spinner_timer();
                     }
                 }
             }
             HotSpot::DashRowExplore(idx) => {
+                self.selected_row = Some(idx);
                 if let Some((_, st)) = self.rows.get(idx) {
                     if let Some(drv) = st.mounted_drive() {
                         shell_open(&format!("{drv}\\"));
@@ -3425,6 +4807,7 @@ impl SettingsState {
                 }
             }
             HotSpot::DashRowEdit(idx) => {
+                self.selected_row = Some(idx);
                 if let Some((prof, _)) = self.rows.get(idx).cloned() {
                     self.enter_edit_profile(prof, false);
                 }
@@ -3436,6 +4819,12 @@ impl SettingsState {
                         match self.manager.delete_profile(&prof.id) {
                             Ok(()) => {
                                 self.rows = self.manager.snapshot();
+                                if self.rows.is_empty() {
+                                    self.selected_row = None;
+                                } else if let Some(sel) = self.selected_row {
+                                    self.selected_row = Some(sel.min(self.rows.len() - 1));
+                                }
+                                self.clamp_dash_scroll();
                                 self.set_banner(BannerKind::Info, t("banner.profile_deleted"), 6);
                             }
                             Err(e) => self.set_banner(BannerKind::Error, e, 10),
@@ -3470,7 +4859,7 @@ impl SettingsState {
                     .unwrap_or(0);
                 let labels: Vec<&str> = options.iter().map(|(_, lbl)| lbl.as_str()).collect();
                 if let Some(chosen_idx) =
-                    self.open_dropdown_menu(hwnd, plan.rc_lang_dropdown, &labels, cur_idx)
+                    self.open_dropdown_menu(hwnd, plan.rc_lang_dropdown, &labels, cur_idx, false)
                 {
                     let (chosen_code, _) = options[chosen_idx];
                     if let Err(e) = self.manager.set_language_preference(chosen_code) {
@@ -3484,7 +4873,7 @@ impl SettingsState {
 
             // ─── EditProfile Actions ─────────────────────────────────────
             HotSpot::EditBack | HotSpot::EditCancel => {
-                self.enter_dashboard();
+                let _ = self.try_leave_edit_profile(hwnd);
             }
             HotSpot::EditTestConn => {
                 self.start_connection_test(hwnd);
@@ -3514,10 +4903,48 @@ impl SettingsState {
                         prompt_winfsp_install_guide(hwnd);
                     } else {
                         self.manager.start_mount_async(&saved_id);
+                        self.sync_spinner_timer();
                     }
                 }
                 Err(e) => self.set_banner(BannerKind::Error, e, 12),
             },
+            HotSpot::EditSaveAndReconnect => match self.collect_and_save(hwnd) {
+                Ok(saved_id) => {
+                    let prof_name = self.editing_profile.name.clone();
+                    self.enter_dashboard();
+                    if is_winfsp_missing() {
+                        prompt_winfsp_install_guide(hwnd);
+                    } else {
+                        self.set_banner(
+                            BannerKind::Info,
+                            tf("banner.reconnecting", &[("name", prof_name.as_str())]),
+                            8,
+                        );
+                        self.manager.restart_mount_async(&saved_id);
+                        self.sync_spinner_timer();
+                    }
+                }
+                Err(e) => self.set_banner(BannerKind::Error, e, 12),
+            },
+            HotSpot::BtnToggleSecretReveal => {
+                let next = !self.secret_revealed;
+                self.set_secret_revealed(next);
+                if let Some((key, anchor_rc, text)) =
+                    self.resolve_tooltip(self.last_mouse_pt.0, self.last_mouse_pt.1)
+                {
+                    if let Some(ref mut cur) = self.tooltip {
+                        cur.key = key;
+                        cur.anchor_rc = anchor_rc;
+                        cur.text = text;
+                        if cur.visible {
+                            self.present_tooltip_popup();
+                        }
+                    }
+                }
+                unsafe {
+                    SetFocus(self.ed_secret);
+                }
+            }
             HotSpot::ToggleAutoMount => {
                 self.val_automount = !self.val_automount;
             }
@@ -3562,9 +4989,10 @@ impl SettingsState {
                 };
                 let backends = backend_items();
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, &backends, self.sel_backend_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &backends, self.sel_backend_idx, true)
                 {
                     if new_idx != self.sel_backend_idx {
+                        self.set_secret_revealed(false);
                         let prev_kind = self.current_backend();
                         let new_kind = index_to_backend_kind(new_idx);
                         let mut snapshot = self.editing_profile.clone();
@@ -3604,7 +5032,7 @@ impl SettingsState {
                     .collect();
                 let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, &refs, self.sel_drive_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &refs, self.sel_drive_idx, false)
                 {
                     self.sel_drive_idx = new_idx;
                 }
@@ -3623,7 +5051,7 @@ impl SettingsState {
                     auth_items()
                 };
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_auth_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_auth_idx, false)
                 {
                     self.sel_auth_idx = new_idx;
                     if self.current_backend() == ProfileBackendKind::Ftp {
@@ -3664,7 +5092,7 @@ impl SettingsState {
                     tls_trust_items()
                 };
                 if let Some(new_idx) =
-                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_hostkey_idx)
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &items, self.sel_hostkey_idx, false)
                 {
                     self.sel_hostkey_idx = new_idx;
                     if is_sftp {
@@ -3770,6 +5198,30 @@ impl SettingsState {
                     if let Some(dir) = pick_folder(hwnd, t("modal.pick_local_folder")) {
                         set_control_text(self.ed_path_or_root, &dir.to_string_lossy());
                     }
+                } else {
+                    let _ = self.dismiss_tooltip();
+                    let _ = self.apply_smart_address_if_needed();
+                    let draft = match self.collect_draft_profile(hwnd, false) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.set_banner(BannerKind::Warning, e, 10);
+                            return;
+                        }
+                    };
+                    if let Err((focus_h, msg)) = self.precheck_remote_browse_ready(&draft) {
+                        if focus_h != 0 {
+                            unsafe {
+                                SetFocus(focus_h);
+                            }
+                        }
+                        self.set_banner(BannerKind::Warning, msg, 10);
+                        return;
+                    }
+                    if let Some(chosen_path) =
+                        prompt_remote_folder_modal(hwnd, self.app_icon, draft)
+                    {
+                        set_control_text(self.ed_path_or_root, &chosen_path);
+                    }
                 }
             }
             HotSpot::BtnOAuthImportJson => {
@@ -3804,11 +5256,9 @@ impl SettingsState {
         hwnd: isize,
         clear_secret_box: bool,
     ) -> Result<DriveProfile, String> {
+        let _ = self.apply_smart_address_if_needed();
         let mut p = self.editing_profile.clone();
-        p.name = get_control_text(self.ed_name).trim().to_string();
-        if p.name.is_empty() {
-            p.name = String::from(t("err.test_drive_placeholder"));
-        }
+        let typed_name = get_control_text(self.ed_name).trim().to_string();
         p.backend_kind = self.current_backend();
         p.drive_letter = self
             .drive_choices
@@ -3818,9 +5268,15 @@ impl SettingsState {
         p.volume_label = get_control_text(self.ed_label).trim().to_string();
         p.auto_mount = self.val_automount;
         p.read_only = self.val_readonly;
-        p.file_lock_enabled = self.val_file_lock && !self.val_readonly && p.backend_kind != ProfileBackendKind::HttpDir;
+        p.file_lock_enabled =
+            self.val_file_lock && !self.val_readonly && p.backend_kind != ProfileBackendKind::HttpDir;
 
         self.capture_current_backend_fields_into(&mut p);
+        p.name = if typed_name.is_empty() {
+            suggest_profile_display_name(&p)
+        } else {
+            typed_name
+        };
 
         let typed_secret = get_control_text(self.ed_secret);
         if !typed_secret.is_empty() {
@@ -3894,17 +5350,16 @@ impl SettingsState {
     }
 
     fn collect_and_save(&mut self, hwnd: isize) -> Result<String, String> {
-        if get_control_text(self.ed_name).trim().is_empty() {
-            unsafe {
-                SetFocus(self.ed_name);
-            }
-            return Err(String::from(t("err.drive_name_required")));
-        }
+        self.set_secret_revealed(false);
         let p = self.collect_draft_profile(hwnd, true)?;
+        if get_control_text(self.ed_name).trim().is_empty() {
+            set_control_text(self.ed_name, &p.name);
+        }
         let saved_id = p.id.clone();
         self.manager.upsert_profile(p.clone())?;
         self.editing_profile = p;
         self.rows = self.manager.snapshot();
+        self.initial_edit_fingerprint = self.compute_form_fingerprint();
         Ok(saved_id)
     }
 
@@ -3921,6 +5376,7 @@ impl SettingsState {
         };
 
         self.test_conn_busy = true;
+        self.sync_spinner_timer();
         self.set_banner(BannerKind::Info, t("banner.testing_connection"), 30);
 
         let res_slot = self.test_conn_result.clone();
@@ -3940,6 +5396,7 @@ impl SettingsState {
 
     fn handle_connection_test_finished(&mut self) {
         self.test_conn_busy = false;
+        self.sync_spinner_timer();
         let Some(outcome) = self
             .test_conn_result
             .lock()
@@ -4009,6 +5466,7 @@ impl SettingsState {
     fn start_or_cancel_oauth_login(&mut self, hwnd: isize, kind: ProfileBackendKind) {
         if let Some(cancel_flag) = self.oauth_cancel.take() {
             cancel_flag.store(true, Ordering::Release);
+            self.sync_spinner_timer();
             self.set_banner(BannerKind::Info, t("banner.oauth_cancelled"), 6);
             return;
         }
@@ -4058,6 +5516,7 @@ impl SettingsState {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.oauth_cancel = Some(cancel.clone());
+        self.sync_spinner_timer();
         self.set_banner(
             BannerKind::Info,
             tf(
@@ -4090,6 +5549,7 @@ impl SettingsState {
 
     fn handle_oauth_finished(&mut self, hwnd: isize) {
         self.oauth_cancel = None;
+        self.sync_spinner_timer();
         let payload = self
             .oauth_result
             .lock()
@@ -4185,7 +5645,7 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_NCACTIVATE => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
-                    st.window_active = (w_param & 0xFFFF) != 0;
+                    st.window_active = (w_param & 0xFFFF) != 0 || st.popup_menu_open;
                     unsafe {
                         InvalidateRect(hwnd, core::ptr::null(), 0);
                     }
@@ -4197,7 +5657,10 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_ACTIVATE => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
-                    let active = (w_param & 0xFFFF) != 0;
+                    let active = (w_param & 0xFFFF) != 0 || st.popup_menu_open;
+                    if !active {
+                        let _ = st.dismiss_tooltip();
+                    }
                     if st.window_active != active {
                         st.window_active = active;
                         unsafe {
@@ -4207,8 +5670,44 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
+            0x0003 /* WM_MOVE */ | 0x00A1 /* WM_NCLBUTTONDOWN */ => {
+                if !ptr.is_null() {
+                    let _ = unsafe { &mut *ptr }.dismiss_tooltip();
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            WM_GETMINMAXINFO => {
+                if l_param != 0 {
+                    let dpi = unsafe {
+                        let d = if hwnd != 0 { GetDpiForWindow(hwnd) } else { 0 };
+                        if d == 0 { GetDpiForSystem().max(96) } else { d }
+                    };
+                    let (fixed_w, min_h) = outer_size_for_client(dpi, CLIENT_W, CLIENT_H);
+                    let mmi = unsafe { &mut *(l_param as *mut MINMAXINFO) };
+                    mmi.pt_min_track_size.x = fixed_w;
+                    mmi.pt_max_track_size.x = fixed_w;
+                    mmi.pt_min_track_size.y = min_h;
+                    return 0;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            WM_SIZE => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    let _ = st.dismiss_tooltip();
+                    st.clamp_dash_scroll();
+                    st.sync_edit_controls();
+                }
+                0
+            }
             WM_NCHITTEST => {
                 let def_ht = unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
+                match def_ht {
+                    HTLEFT | HTRIGHT => return HTBORDER,
+                    HTTOPLEFT | HTTOPRIGHT => return HTTOP,
+                    HTBOTTOMLEFT | HTBOTTOMRIGHT => return HTBOTTOM,
+                    _ => {}
+                }
                 if def_ht != HTCLIENT || ptr.is_null() {
                     return def_ht;
                 }
@@ -4220,11 +5719,20 @@ unsafe extern "system" fn settings_wnd_proc(
                 unsafe {
                     ScreenToClient(hwnd, &mut pt);
                 }
+                let d = st.effective_dpi();
+                if pt.y >= 0
+                    && pt.y < scale_dpi(5, d)
+                    && pt.x >= scale_dpi(40, d)
+                    && pt.x < scale_dpi(688, d)
+                {
+                    return HTTOP;
+                }
                 st.hit_test_nc_zone(pt.x, pt.y)
             }
             WM_NCMOUSEMOVE => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
+                    let _ = st.dismiss_tooltip();
                     if st.hovered.take().is_some() {
                         unsafe {
                             InvalidateRect(hwnd, core::ptr::null(), 0);
@@ -4268,6 +5776,7 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_SETTINGCHANGE => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
+                    let _ = st.dismiss_tooltip();
                     st.palette = FluentPalette::from_system();
                     st.brushes = FluentBrushes::new(&st.palette);
                     enable_win11_custom_titlebar(hwnd, &st.palette);
@@ -4278,15 +5787,54 @@ unsafe extern "system" fn settings_wnd_proc(
                 0
             }
             WM_TIMER => {
-                if !ptr.is_null() && w_param == TIMER_STATUS_REFRESH {
+                if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
-                    if st
-                        .banner
-                        .as_ref()
-                        .is_some_and(|b| Instant::now() >= b.expires_at)
-                    {
-                        st.banner = None;
-                        st.sync_edit_controls();
+                    if w_param == TIMER_STATUS_REFRESH {
+                        let mut needs_repaint = false;
+                        if st
+                            .banner
+                            .as_ref()
+                            .is_some_and(|b| Instant::now() >= b.expires_at)
+                        {
+                            st.banner = None;
+                            st.clamp_dash_scroll();
+                            st.sync_edit_controls();
+                        }
+                        if st.view == ViewMode::Dashboard {
+                            let cur_uploads = st.manager.total_pending_uploads();
+                            if cur_uploads != st.last_pending_uploads {
+                                st.last_pending_uploads = cur_uploads;
+                                needs_repaint = true;
+                            }
+                        }
+                        if needs_repaint {
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                        }
+                    } else if w_param == TIMER_BUSY_SPINNER {
+                        if st.has_active_spinner() {
+                            st.spinner_deg = (st.spinner_deg + 30.0) % 360.0;
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                        } else {
+                            st.sync_spinner_timer();
+                        }
+                    } else if w_param == TIMER_TOOLTIP_DELAY {
+                        unsafe {
+                            KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+                        }
+                        let mut should_show = false;
+                        if let Some(ref mut tip) = st.tooltip {
+                            if !tip.visible {
+                                tip.visible = true;
+                                should_show = true;
+                            }
+                        }
+                        if should_show {
+                            st.present_tooltip_popup();
+                        }
                     }
                 }
                 0
@@ -4311,7 +5859,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             HotSpot::CaptionMinimize
                             | HotSpot::CaptionClose
                             | HotSpot::InputBox(_)
-                            | HotSpot::DashRowBody(_) => IDC_ARROW,
+                            | HotSpot::DashRowBody(_)
+                            | HotSpot::DashScrollThumb
+                            | HotSpot::DashScrollTrack => IDC_ARROW,
                             _ => IDC_HAND,
                         };
                         unsafe {
@@ -4339,7 +5889,78 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     let x = (l_param & 0xFFFF) as i16 as i32;
                     let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+
+                    match st.dash_drag {
+                        Some(DashDragMode::Scrollbar { grab_offset_y }) => {
+                            let plan = st.compute_dashboard_layout();
+                            if let Some(thumb_rc) = plan.rc_scroll_thumb {
+                                let track_h = plan.rc_scroll_track.bottom - plan.rc_scroll_track.top;
+                                let thumb_h = thumb_rc.bottom - thumb_rc.top;
+                                let avail = (track_h - thumb_h).max(1);
+                                let rel_y = (y - grab_offset_y - plan.rc_scroll_track.top)
+                                    .clamp(0, avail);
+                                let next = ((rel_y as i64 * plan.max_scroll_logical as i64)
+                                    / (avail as i64))
+                                    as i32;
+                                if next != st.dash_scroll {
+                                    st.dash_scroll = next.clamp(0, plan.max_scroll_logical);
+                                    unsafe {
+                                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                                    }
+                                }
+                            }
+                            return 0;
+                        }
+                        Some(DashDragMode::PendingCard { row_idx, start_y }) => {
+                            let thresh = scale_dpi(8, st.effective_dpi());
+                            if (y - start_y).abs() >= thresh {
+                                st.pressed = None;
+                                let _ = st.dismiss_tooltip();
+                                let slot = st.compute_drop_slot(y);
+                                st.dash_drag = Some(DashDragMode::ReorderingCard {
+                                    from_idx: row_idx,
+                                    target_slot: slot,
+                                });
+                                unsafe {
+                                    SetCapture(hwnd);
+                                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                                }
+                                return 0;
+                            }
+                        }
+                        Some(DashDragMode::ReorderingCard {
+                            from_idx,
+                            target_slot,
+                        }) => {
+                            let d = st.effective_dpi();
+                            let plan = st.compute_dashboard_layout();
+                            let edge_zone = scale_dpi(22, d);
+                            if plan.max_scroll_logical > 0 {
+                                if y < plan.rc_list_clip.top + edge_zone {
+                                    st.dash_scroll =
+                                        (st.dash_scroll - 18).clamp(0, plan.max_scroll_logical);
+                                } else if y > plan.rc_list_clip.bottom - edge_zone {
+                                    st.dash_scroll =
+                                        (st.dash_scroll + 18).clamp(0, plan.max_scroll_logical);
+                                }
+                            }
+                            let next_slot = st.compute_drop_slot(y);
+                            if next_slot != target_slot {
+                                st.dash_drag = Some(DashDragMode::ReorderingCard {
+                                    from_idx,
+                                    target_slot: next_slot,
+                                });
+                            }
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                            return 0;
+                        }
+                        None => {}
+                    }
+
                     let next = st.hit_test(x, y);
+                    st.update_hover_tooltip(hwnd, x, y);
                     if next != st.hovered {
                         st.hovered = next;
                         unsafe {
@@ -4353,6 +5974,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     st.tracking_mouse = false;
+                    let _ = st.dismiss_tooltip();
                     if st.hovered.take().is_some() {
                         unsafe {
                             InvalidateRect(hwnd, core::ptr::null(), 0);
@@ -4365,8 +5987,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     if st.view == ViewMode::Dashboard {
+                        let _ = st.dismiss_tooltip();
                         let delta = ((w_param >> 16) & 0xFFFF) as i16 as i32;
-                        let max_scroll = ((st.rows.len() as i32) * 80 - 460).max(0);
+                        let max_scroll = st.compute_dashboard_layout().max_scroll_logical;
                         let next = (st.dash_scroll - (delta / 120) * 44).clamp(0, max_scroll);
                         if next != st.dash_scroll {
                             st.dash_scroll = next;
@@ -4378,17 +6001,62 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 0
             }
+            WM_CAPTURECHANGED => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if st.dash_drag.take().is_some() {
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
+                    }
+                }
+                0
+            }
             WM_LBUTTONDOWN => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
+                    let _ = st.dismiss_tooltip();
                     let x = (l_param & 0xFFFF) as i16 as i32;
                     let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
                     let hit = st.hit_test(x, y);
                     st.pressed = hit;
-                    if let Some(HotSpot::InputBox(ed_h)) = hit {
-                        unsafe {
+                    match hit {
+                        Some(HotSpot::InputBox(ed_h)) => unsafe {
                             SetFocus(ed_h);
+                        },
+                        Some(HotSpot::DashScrollThumb) => {
+                            let plan = st.compute_dashboard_layout();
+                            if let Some(thumb_rc) = plan.rc_scroll_thumb {
+                                st.dash_drag = Some(DashDragMode::Scrollbar {
+                                    grab_offset_y: y - thumb_rc.top,
+                                });
+                                unsafe {
+                                    SetCapture(hwnd);
+                                }
+                            }
                         }
+                        Some(HotSpot::DashScrollTrack) => {
+                            let plan = st.compute_dashboard_layout();
+                            if let Some(thumb_rc) = plan.rc_scroll_thumb {
+                                let page = 240;
+                                let next = if y < thumb_rc.top {
+                                    st.dash_scroll - page
+                                } else {
+                                    st.dash_scroll + page
+                                };
+                                st.dash_scroll = next.clamp(0, plan.max_scroll_logical);
+                            }
+                        }
+                        Some(HotSpot::DashRowBody(idx)) => {
+                            st.selected_row = Some(idx);
+                            if st.rows.len() >= 2 {
+                                st.dash_drag = Some(DashDragMode::PendingCard {
+                                    row_idx: idx,
+                                    start_y: y,
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                     unsafe {
                         InvalidateRect(hwnd, core::ptr::null(), 0);
@@ -4399,11 +6067,19 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_LBUTTONDBLCLK => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
+                    st.dash_drag = None;
+                    let _ = st.dismiss_tooltip();
                     let x = (l_param & 0xFFFF) as i16 as i32;
                     let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
                     if let Some(HotSpot::DashRowBody(idx)) = st.hit_test(x, y) {
-                        if let Some((prof, _)) = st.rows.get(idx).cloned() {
-                            st.enter_edit_profile(prof, false);
+                        st.selected_row = Some(idx);
+                        if let Some((prof, mount_st)) = st.rows.get(idx).cloned() {
+                            if let Some(drv) = mount_st.mounted_drive() {
+                                shell_open(&format!("{drv}\\"));
+                            } else if matches!(mount_st, MountState::Stopped | MountState::Error(_))
+                            {
+                                st.enter_edit_profile(prof, false);
+                            }
                         }
                     }
                 }
@@ -4414,6 +6090,49 @@ unsafe extern "system" fn settings_wnd_proc(
                     let st = unsafe { &mut *ptr };
                     let x = (l_param & 0xFFFF) as i16 as i32;
                     let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                    match st.dash_drag.take() {
+                        Some(DashDragMode::Scrollbar { .. }) => {
+                            st.pressed = None;
+                            unsafe {
+                                ReleaseCapture();
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                            return 0;
+                        }
+                        Some(DashDragMode::ReorderingCard {
+                            from_idx,
+                            target_slot,
+                        }) => {
+                            st.pressed = None;
+                            unsafe {
+                                ReleaseCapture();
+                            }
+                            if target_slot != from_idx
+                                && target_slot != from_idx + 1
+                                && !st.rows.is_empty()
+                            {
+                                let dest_idx = if target_slot > from_idx {
+                                    target_slot - 1
+                                } else {
+                                    target_slot
+                                }
+                                .min(st.rows.len() - 1);
+                                match st.manager.reorder_profile(from_idx, dest_idx) {
+                                    Ok(true) => {
+                                        st.rows = st.manager.snapshot();
+                                        st.selected_row = Some(dest_idx);
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => st.set_banner(BannerKind::Error, e, 10),
+                                }
+                            }
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                            return 0;
+                        }
+                        Some(DashDragMode::PendingCard { .. }) | None => {}
+                    }
                     let hit = st.hit_test(x, y);
                     let was = st.pressed.take();
                     if let Some(spot) = hit.filter(|_| hit == was) {
@@ -4427,11 +6146,77 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 0
             }
+            WM_RBUTTONUP => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if st.view == ViewMode::Dashboard {
+                        st.dash_drag = None;
+                        let x = (l_param & 0xFFFF) as i16 as i32;
+                        let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                        let plan = st.compute_dashboard_layout();
+                        if pt_in_rect(plan.rc_list_clip, x, y) {
+                            if let Some(row) = plan
+                                .rows
+                                .iter()
+                                .find(|r| pt_in_rect(r.card_rc, x, y))
+                            {
+                                let row_idx = row.idx;
+                                let mut spt = POINT { x, y };
+                                unsafe {
+                                    ClientToScreen(hwnd, &mut spt);
+                                }
+                                st.show_card_context_menu(hwnd, row_idx, spt);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                0
+            }
+            WM_CONTEXTMENU => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if st.view == ViewMode::Dashboard && l_param == -1 {
+                        if let Some(idx) = st.selected_row {
+                            let plan = st.compute_dashboard_layout();
+                            if let Some(row) = plan.rows.get(idx) {
+                                let mut spt = POINT {
+                                    x: row.card_rc.left + scale_dpi(40, st.effective_dpi()),
+                                    y: row.card_rc.bottom - scale_dpi(8, st.effective_dpi()),
+                                };
+                                unsafe {
+                                    ClientToScreen(hwnd, &mut spt);
+                                }
+                                st.show_card_context_menu(hwnd, idx, spt);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if st.view == ViewMode::Dashboard && st.handle_dashboard_key(hwnd, w_param) {
+                        return 0;
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
             WM_COMMAND => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     let id = w_param & 0xFFFF;
                     let code = ((w_param >> 16) & 0xFFFF) as u16;
+                    if code == EN_KILLFOCUS && id == IDC_EDIT_HOST {
+                        if !st.apply_smart_address_if_needed() {
+                            unsafe {
+                                InvalidateRect(hwnd, core::ptr::null(), 0);
+                            }
+                        }
+                        return 0;
+                    }
                     if code == EN_SETFOCUS || code == EN_KILLFOCUS {
                         unsafe {
                             InvalidateRect(hwnd, core::ptr::null(), 0);
@@ -4444,7 +6229,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.banner = None;
                             st.sync_edit_controls();
                         } else if matches!(st.view, ViewMode::EditProfile { .. }) {
-                            st.enter_dashboard();
+                            let _ = st.try_leave_edit_profile(hwnd);
                         } else {
                             unsafe {
                                 DestroyWindow(hwnd);
@@ -4456,6 +6241,14 @@ unsafe extern "system" fn settings_wnd_proc(
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
             WM_CLOSE => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if st.is_edit_form_dirty()
+                        && !ask_yes_no(hwnd, t("modal.unsaved_body"), t("modal.unsaved_title"))
+                    {
+                        return 0;
+                    }
+                }
                 unsafe {
                     DestroyWindow(hwnd);
                 }
@@ -4465,6 +6258,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 SETTINGS_HWND.store(0, Ordering::Release);
                 unsafe {
                     KillTimer(hwnd, TIMER_STATUS_REFRESH);
+                    KillTimer(hwnd, TIMER_TOOLTIP_DELAY);
+                    KillTimer(hwnd, TIMER_BUSY_SPINNER);
                 }
                 let raw =
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SettingsState;
@@ -5053,6 +6848,15 @@ mod tests {
                                 active_boxes.push(ep.box_rc);
                             }
                         }
+                        for btn in &plan.buttons {
+                            for prev in &active_boxes {
+                                assert!(
+                                    !rects_overlap(*prev, btn.rc),
+                                    "Button {:?} overlapped EDIT box on {kind:?} (lang={lang_code}, banner={with_banner}, adv={advanced})",
+                                    btn.spot
+                                );
+                            }
+                        }
                         assert_eq!(is_ctrl_visible(st.ed_cache_mib), advanced);
                     }
                 }
@@ -5130,11 +6934,17 @@ mod tests {
                 check_icon_btn_fits(loc.code, empty_rc, t("dash.empty_add"), true);
             }
 
-            // Dashboard drive row action button
+            // Dashboard drive row action button (including spinner-offset busy label)
             let row_mount_rc = rect_dpi(500, 0, 112, 34, d);
             check_icon_btn_fits(loc.code, row_mount_rc, t("dash.btn_connect"), true);
             check_icon_btn_fits(loc.code, row_mount_rc, t("dash.btn_disconnect"), true);
-            check_text_fits(loc.code, row_mount_rc, t("dash.btn_busy"), st.fonts.caption_bold, 8);
+            check_text_fits(
+                loc.code,
+                rect_dpi(0, 0, 73, 34, d),
+                t("dash.btn_busy"),
+                st.fonts.caption_bold,
+                4,
+            );
 
             // Dashboard bottom bar labels & WinFsp / Language controls
             check_text_fits(loc.code, rect_dpi(38, 548, 170, 46, d), t("dash.opt_startup"), st.fonts.body, 4);
@@ -5202,9 +7012,28 @@ mod tests {
                 }
             }
 
-            // Mounted footer buttons, OAuth cancel button, Card 2 option labels & About buttons
-            check_text_fits(loc.code, rect_dpi(538, 567, 130, 32, d), t("common.save_changes"), st.fonts.body_bold, 8);
+            // Mounted footer buttons (`Save & Reconnect` + `Save` + `Back`), OAuth cancel button, Card 2 option labels & About buttons
+            check_icon_btn_fits(
+                loc.code,
+                rect_dpi(406, 567, 170, 32, d),
+                t("edit.save_reconnect"),
+                true,
+            );
+            check_text_fits(
+                loc.code,
+                rect_dpi(584, 567, 84, 32, d),
+                t("common.save"),
+                st.fonts.body_bold,
+                8,
+            );
             check_text_fits(loc.code, rect_dpi(676, 567, 82, 32, d), t("common.back"), st.fonts.body, 8);
+            check_text_fits(
+                loc.code,
+                rect_dpi(0, 0, 108, 28, d),
+                t("edit.test_busy"),
+                st.fonts.body,
+                4,
+            );
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
             check_text_fits(loc.code, rect_dpi(36, 0, 174, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
             check_text_fits(loc.code, rect_dpi(280, 0, 174, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
@@ -5451,5 +7280,617 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn dashboard_scrollbar_tooltips_vertical_resize_and_keyboard_navigation_work_cleanly() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
+        init_modern_visual_styles_and_dpi();
+
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager, 0, false);
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+        let d = st.effective_dpi();
+
+        // Populate 8 rows (1 mounted, 1 errored, 6 stopped) to trigger overflow scrollbar
+        st.rows = (0..8)
+            .map(|i| {
+                let prof = DriveProfile {
+                    id: format!("dash-ux-{i}"),
+                    name: format!("테스트 드라이브 #{i}"),
+                    drive_letter: String::from("Z:"),
+                    ..DriveProfile::default()
+                };
+                let state = match i {
+                    0 => MountState::Mounted {
+                        drive: String::from("Z:"),
+                    },
+                    1 => MountState::Error(String::from(
+                        "서버 호스트 키 지문이 이전 기록과 일치하지 않습니다.",
+                    )),
+                    _ => MountState::Stopped,
+                };
+                (prof, state)
+            })
+            .collect();
+
+        let plan = st.compute_dashboard_layout();
+        assert!(plan.max_scroll_logical > 0, "8 rows must exceed 608px viewport");
+        let thumb_rc = plan
+            .rc_scroll_thumb
+            .expect("overflowing dashboard must expose scrollbar thumb");
+        assert!(!rects_overlap(plan.rows[0].card_rc, plan.rc_scroll_track));
+        assert_eq!(
+            st.hit_test(
+                (thumb_rc.left + thumb_rc.right) / 2,
+                (thumb_rc.top + thumb_rc.bottom) / 2
+            ),
+            Some(HotSpot::DashScrollThumb)
+        );
+
+        // Hover tooltips: disabled Delete on mounted row 0, disabled Open on stopped row 2, full Error on row 1
+        let r0_del = plan.rows[0].btn_delete;
+        let (k_del_dis, _, tip_del_dis) = st
+            .resolve_tooltip((r0_del.left + r0_del.right) / 2, (r0_del.top + r0_del.bottom) / 2)
+            .expect("mounted row disabled delete button must explain why");
+        assert_eq!(k_del_dis, TooltipKey::DisabledDelete(0));
+        assert!(tip_del_dis.contains("연결을 먼저 끊은 뒤"));
+
+        let r2_open = plan.rows[2].btn_explore;
+        let (k_open_dis, _, tip_open_dis) = st
+            .resolve_tooltip(
+                (r2_open.left + r2_open.right) / 2,
+                (r2_open.top + r2_open.bottom) / 2,
+            )
+            .expect("stopped row disabled open button must explain why");
+        assert_eq!(k_open_dis, TooltipKey::DisabledExplore(2));
+        assert!(tip_open_dis.contains("탐색기"));
+
+        let r1 = &plan.rows[1];
+        let (_, _, err_tip) = st
+            .resolve_tooltip(
+                r1.card_rc.left + scale_dpi(120, d),
+                r1.card_rc.top + scale_dpi(48, d),
+            )
+            .expect("error status line must show full error tooltip");
+        assert!(err_tip.contains("일치하지 않습니다"));
+
+        // Drag-drop slot calculation
+        assert_eq!(st.compute_drop_slot(plan.rows[0].card_rc.top + 2), 0);
+        assert_eq!(
+            st.compute_drop_slot((plan.rows[2].card_rc.top + plan.rows[2].card_rc.bottom) / 2 + 4),
+            3
+        );
+
+        // Keyboard arrow navigation & automatic scroll tracking
+        assert!(st.handle_dashboard_key(hwnd, VK_END));
+        assert_eq!(st.selected_row, Some(7));
+        assert!(st.dash_scroll > 0, "VK_END must auto-scroll to reveal last card");
+        assert!(st.handle_dashboard_key(hwnd, VK_HOME));
+        assert_eq!(st.selected_row, Some(0));
+        assert_eq!(st.dash_scroll, 0);
+
+        // Vertical window resize expands viewport while keeping width strictly locked to CLIENT_W
+        let (fixed_w, taller_h) = outer_size_for_client(d, CLIENT_W, CLIENT_H + 220);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                fixed_w + scale_dpi(140, d), // Attempt wider width -> WM_GETMINMAXINFO locks it
+                taller_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let mut crc = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut crc);
+        }
+        assert_eq!(
+            crc.right,
+            scale_dpi(CLIENT_W, d),
+            "horizontal width must remain locked to CLIENT_W"
+        );
+        assert!(
+            crc.bottom > scale_dpi(CLIENT_H, d),
+            "vertical client height must expand cleanly"
+        );
+        let tall_plan = st.compute_dashboard_layout();
+        assert!(
+            tall_plan.rc_scroll_thumb.is_none(),
+            "taller resized window fits all 8 cards without needing a scrollbar"
+        );
+        assert!(tall_plan.rc_bottom_bar.top > plan.rc_bottom_bar.top);
+
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(settings_window_hwnd(), 0);
+    }
+
+    #[test]
+    fn tooltip_popup_is_owned_above_child_edits_preserves_focus_and_destroys_cleanly() {
+        use crate::win32_ui::{
+            GetWindowRect, PrintWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+        const GWL_EXSTYLE: i32 = -20;
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
+        init_modern_visual_styles_and_dpi();
+
+        let dump_opt = std::env::var("VELOMOUNT_DUMP_VERIFY_PNG").ok();
+        let manager = MountManager::new(AppConfig::default());
+        // Stay hidden during normal `cargo test` so windows never flash on the developer's desktop!
+        let hwnd = create_settings_window_inner(manager, 0, dump_opt.is_some());
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+        st.window_active = true;
+
+        // Reproduce the exact scenario from the user's screenshot:
+        // SFTP EditProfile with Advanced expanded (`256` & `8` child EDIT HWNDs visible right below `[?]`)
+        st.enter_edit_profile(DriveProfile::default(), false);
+        st.advanced_open = true;
+        st.sync_edit_controls();
+        unsafe {
+            SetFocus(st.ed_cache_mib);
+        }
+        assert!(is_ctrl_visible(st.ed_cache_mib));
+        assert!(is_ctrl_visible(st.ed_concurrency));
+        let focus_before = unsafe { GetFocus() };
+
+        let plan = st.compute_edit_layout(false);
+        let (_, _, help_rc) = plan
+            .adv_opt_switch
+            .expect("SFTP advanced card must expose low-spec [?] button");
+        let hx = (help_rc.left + help_rc.right) / 2;
+        let hy = (help_rc.top + help_rc.bottom) / 2;
+
+        // Trigger hover + fire tooltip delay timer
+        st.update_hover_tooltip(hwnd, hx, hy);
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, TIMER_TOOLTIP_DELAY, 0);
+        }
+
+        let tip_h = st.tooltip_popup.hwnd();
+        assert_ne!(tip_h, 0, "tooltip must materialize as an independent WS_POPUP HWND");
+        assert!(is_ctrl_visible(tip_h), "tooltip popup HWND must be visible");
+
+        // 1. Verify exact Win32 style / Z-order flags preventing child EDIT punch-through
+        let tip_style = unsafe { GetWindowLongPtrW(tip_h, GWL_STYLE) } as u32;
+        let tip_ex = unsafe { GetWindowLongPtrW(tip_h, GWL_EXSTYLE) } as u32;
+        assert_ne!(tip_style & crate::win32_ui::WS_POPUP, 0);
+        assert_ne!(tip_ex & WS_EX_NOACTIVATE, 0, "tooltip must never steal focus");
+        assert_ne!(tip_ex & WS_EX_TRANSPARENT, 0, "tooltip must pass mouse hit-testing through");
+        assert_ne!(tip_ex & WS_EX_TOOLWINDOW, 0, "tooltip must hide from taskbar/Alt-Tab");
+        assert_eq!(
+            unsafe { IsChild(hwnd, tip_h) },
+            0,
+            "tooltip must NOT be a child HWND clipped by parent's WS_CLIPCHILDREN"
+        );
+
+        // 2. Showing the tooltip must never steal keyboard focus from the child EDIT box
+        assert_eq!(unsafe { GetFocus() }, focus_before);
+
+        // 3. Verify geometry: tooltip stays horizontally inside the owner window frame and sits above EDITs
+        let mut main_scr = RECT::default();
+        let mut tip_scr = RECT::default();
+        let mut ed_scr = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut main_scr);
+            GetWindowRect(tip_h, &mut tip_scr);
+            GetWindowRect(st.ed_concurrency, &mut ed_scr);
+        }
+        assert!(
+            tip_scr.left >= main_scr.left && tip_scr.right <= main_scr.right,
+            "tooltip for right-edge [?] must clamp cleanly within parent window bounds: tip={:?} main={:?}",
+            (tip_scr.left, tip_scr.right),
+            (main_scr.left, main_scr.right)
+        );
+        assert!(
+            rects_overlap(tip_scr, ed_scr),
+            "tooltip popup naturally sits over the concurrency EDIT row in screen space"
+        );
+
+        // 4. Verify `PrintWindow` rendering of the independent tooltip popup succeeds cleanly
+        let tip_w = tip_scr.right - tip_scr.left;
+        let tip_h_px = tip_scr.bottom - tip_scr.top;
+        assert!(tip_w > 120 && tip_h_px >= 24);
+        let tip_cv = FluentCanvas::new(0, tip_w, tip_h_px).expect("tooltip capture canvas");
+        let pw_ok = unsafe { PrintWindow(tip_h, tip_cv.hdc, 2) };
+        assert_ne!(pw_ok, 0, "PrintWindow(PW_RENDERFULLCONTENT) on tooltip popup must succeed");
+
+        // Optional isolated window-only composite dump (`PrintWindow` ONLY — never touches desktop DC)
+        if let Some(dump_path) = dump_opt {
+            unsafe {
+                UpdateWindow(hwnd);
+                UpdateWindow(tip_h);
+            }
+            let mw = main_scr.right - main_scr.left;
+            let mh = main_scr.bottom - main_scr.top;
+            if let Some(comp_cv) = FluentCanvas::new(0, mw, mh) {
+                unsafe {
+                    let _ = PrintWindow(hwnd, comp_cv.hdc, 2);
+                    let _ = PrintWindow(tip_h, tip_cv.hdc, 2);
+                    let _ = crate::win32_ui::BitBlt(
+                        comp_cv.hdc,
+                        tip_scr.left - main_scr.left,
+                        tip_scr.top - main_scr.top,
+                        tip_w,
+                        tip_h_px,
+                        tip_cv.hdc,
+                        0,
+                        0,
+                        crate::win32_ui::SRCCOPY,
+                    );
+                }
+                let _ = comp_cv.save_rounded_window_png(
+                    std::path::Path::new(&dump_path),
+                    0.0,
+                    crate::fluent_ui::Color::rgb(64, 64, 64),
+                );
+            }
+
+            // Also capture Dashboard with 8 drives (slim scrollbar + selected row + disabled Delete tooltip)
+            if let Ok(dash_dump) = std::env::var("VELOMOUNT_DUMP_DASH_PNG") {
+                st.enter_dashboard();
+                st.rows = (0..8)
+                    .map(|i| {
+                        let p = DriveProfile {
+                            id: format!("d-{i}"),
+                            name: format!("시놀로지 NAS 볼륨 #{i}"),
+                            drive_letter: String::from("Z:"),
+                            sftp_host: String::from("192.168.1.10"),
+                            sftp_user: String::from("admin"),
+                            remote_root: String::from("/volume1/media"),
+                            ..DriveProfile::default()
+                        };
+                        let s = if i == 0 {
+                            MountState::Mounted {
+                                drive: String::from("Z:"),
+                            }
+                        } else if i == 1 {
+                            MountState::Error(String::from("연결 시간 초과 (192.168.1.10:22)"))
+                        } else {
+                            MountState::Stopped
+                        };
+                        (p, s)
+                    })
+                    .collect();
+                st.selected_row = Some(0);
+                let dplan = st.compute_dashboard_layout();
+                let del0 = dplan.rows[0].btn_delete;
+                st.update_hover_tooltip(
+                    hwnd,
+                    (del0.left + del0.right) / 2,
+                    (del0.top + del0.bottom) / 2,
+                );
+                unsafe {
+                    InvalidateRect(hwnd, core::ptr::null(), 0);
+                    UpdateWindow(hwnd);
+                    SendMessageW(hwnd, WM_TIMER, TIMER_TOOLTIP_DELAY, 0);
+                }
+                let dt_h = st.tooltip_popup.hwnd();
+                let mut dt_scr = RECT::default();
+                unsafe {
+                    UpdateWindow(dt_h);
+                    GetWindowRect(dt_h, &mut dt_scr);
+                }
+                let dw = dt_scr.right - dt_scr.left;
+                let dh = dt_scr.bottom - dt_scr.top;
+                if let (Some(d_comp), Some(dt_cv)) =
+                    (FluentCanvas::new(0, mw, mh), FluentCanvas::new(0, dw, dh))
+                {
+                    unsafe {
+                        let _ = PrintWindow(hwnd, d_comp.hdc, 2);
+                        let _ = PrintWindow(dt_h, dt_cv.hdc, 2);
+                        let _ = crate::win32_ui::BitBlt(
+                            d_comp.hdc,
+                            dt_scr.left - main_scr.left,
+                            dt_scr.top - main_scr.top,
+                            dw,
+                            dh,
+                            dt_cv.hdc,
+                            0,
+                            0,
+                            crate::win32_ui::SRCCOPY,
+                        );
+                    }
+                    let _ = d_comp.save_rounded_window_png(
+                        std::path::Path::new(&dash_dump),
+                        0.0,
+                        crate::fluent_ui::Color::rgb(64, 64, 64),
+                    );
+                }
+            }
+        }
+
+        // 5. Dismissing hides popup; destroying parent SettingsWindow destroys popup HWND (zero leak)
+        st.dismiss_tooltip();
+        assert!(!is_ctrl_visible(tip_h));
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(
+            unsafe { IsWindow(tip_h) },
+            0,
+            "closing SettingsWindow must destroy the owned tooltip popup HWND completely"
+        );
+    }
+
+    #[test]
+    fn phase_b_auto_name_smart_address_eye_toggle_dirty_check_reconnect_and_spinners_work_cleanly()
+    {
+        use crate::popup_menu::{
+            compute_popup_menu_metrics, paint_popup_menu_canvas, PopupPaintState,
+        };
+        use crate::win32_ui::{GetWindowRect, PrintWindow};
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
+        init_modern_visual_styles_and_dpi();
+
+        let verify_dir = std::env::var("VELOMOUNT_VERIFY_UI_DIR").ok();
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager, 0, verify_dir.is_some());
+        assert_ne!(hwnd, 0);
+
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+        let d = st.effective_dpi();
+
+        // 1. Entering `+ Add Drive` clears default literal `"새 원격 드라이브"` and starts clean (not dirty)
+        st.enter_edit_profile(DriveProfile::default(), true);
+        assert_eq!(
+            get_control_text(st.ed_name),
+            "",
+            "new profile must start with an empty name box instead of literal placeholder text"
+        );
+        assert!(!st.is_edit_form_dirty(), "freshly opened form must not be dirty");
+        assert!(
+            !st.spinner_timer_active,
+            "idle form must not run spinner timer (0% idle CPU)"
+        );
+
+        // 2. Smart URI auto-parser splits `sftp://user@host:2222/volume1/media` into individual boxes
+        //    and leaving `ed_name` blank auto-generates `"192.168.219.102 (SFTP)"`
+        set_control_text(
+            st.ed_host,
+            "sftp://nana41na@192.168.219.102:2222/volume1/media",
+        );
+        assert!(st.is_edit_form_dirty(), "typing host must mark form dirty");
+        assert!(st.apply_smart_address_if_needed());
+        assert_eq!(get_control_text(st.ed_host), "192.168.219.102");
+        assert_eq!(get_control_text(st.ed_port), "2222");
+        assert_eq!(get_control_text(st.ed_user), "nana41na");
+        assert_eq!(get_control_text(st.ed_path_or_root), "/volume1/media");
+        assert!(
+            !st.apply_smart_address_if_needed(),
+            "already-split plain host must be idempotent"
+        );
+
+        set_control_text(st.ed_secret, "top_secret_pw!");
+        let draft = st
+            .collect_draft_profile(hwnd, false)
+            .expect("draft collection must succeed with auto-generated drive name");
+        assert_eq!(draft.name, "192.168.219.102 (SFTP)");
+        assert_eq!(draft.sftp_port, 2222);
+        assert_eq!(draft.remote_root, "/volume1/media");
+
+        // 3. Pasting a Windows UNC path while on SFTP switches backend to SMB and fills share & subpath
+        set_control_text(st.ed_host, r"\\192.168.1.10\Media\Movies");
+        assert!(st.apply_smart_address_if_needed());
+        assert_eq!(st.current_backend(), ProfileBackendKind::Smb);
+        assert_eq!(get_control_text(st.ed_host), "192.168.1.10");
+        assert_eq!(get_control_text(st.ed_keypath), "Media");
+        assert_eq!(get_control_text(st.ed_path_or_root), "/Movies");
+
+        // 4. Password reveal eye button (`BtnToggleSecretReveal`) never overlaps `ed_secret` child HWND
+        //    and toggles `EM_GETPASSWORDCHAR` cleanly
+        let plan_smb = st.compute_edit_layout(true);
+        let eye_rc = plan_smb
+            .rc_secret_eye
+            .expect("visible secret field must expose password eye button");
+        let mut ed_sec_scr = RECT::default();
+        let mut eye_tl = POINT {
+            x: eye_rc.left,
+            y: eye_rc.top,
+        };
+        unsafe {
+            GetWindowRect(st.ed_secret, &mut ed_sec_scr);
+            ClientToScreen(hwnd, &mut eye_tl);
+        }
+        assert!(
+            ed_sec_scr.right <= eye_tl.x,
+            "child ed_secret HWND right ({}) must end before eye button left ({})",
+            ed_sec_scr.right,
+            eye_tl.x
+        );
+
+        let masked_before = unsafe { SendMessageW(st.ed_secret, EM_GETPASSWORDCHAR, 0, 0) };
+        assert_ne!(masked_before, 0, "ed_secret must start masked");
+        st.handle_hotspot_click(hwnd, HotSpot::BtnToggleSecretReveal);
+        assert!(st.secret_revealed);
+        assert_eq!(
+            unsafe { SendMessageW(st.ed_secret, EM_GETPASSWORDCHAR, 0, 0) },
+            0,
+            "clicking eye button must reveal typed password"
+        );
+
+        // 5. Remote folder browser button (`BtnBrowseRoot`) exists across all 10 backends
+        for kind in [
+            ProfileBackendKind::Sftp,
+            ProfileBackendKind::Ftp,
+            ProfileBackendKind::WebDav,
+            ProfileBackendKind::Smb,
+            ProfileBackendKind::Nfs,
+            ProfileBackendKind::HttpDir,
+            ProfileBackendKind::S3,
+            ProfileBackendKind::OneDrive,
+            ProfileBackendKind::GoogleDrive,
+            ProfileBackendKind::LocalFolder,
+        ] {
+            st.sel_backend_idx = backend_kind_to_index(kind);
+            st.editing_profile.backend_kind = kind;
+            let p = st.compute_edit_layout(false);
+            assert!(
+                p.buttons.iter().any(|b| b.spot == HotSpot::BtnBrowseRoot),
+                "{kind:?} must expose [Browse] button on its start path row"
+            );
+        }
+
+        // 6. Mounted drive footer exposes `[저장 후 재연결]` (`EditSaveAndReconnect`) + `[저장]` + `[목록으로]`,
+        //    and busy connection test activates & cleans up the spinner timer
+        let mounted_prof = DriveProfile {
+            id: String::from("mounted-sftp-1"),
+            name: String::from("192.168.219.102 (SFTP)"),
+            drive_letter: String::from("Z:"),
+            backend_kind: ProfileBackendKind::Sftp,
+            sftp_host: String::from("192.168.219.102"),
+            sftp_port: 22,
+            sftp_user: String::from("nana41na"),
+            remote_root: String::from("/volume1/media"),
+            encrypted_secret_hex: String::from("01"),
+            ..DriveProfile::default()
+        };
+        st.enter_edit_profile(mounted_prof.clone(), false);
+        assert!(
+            !st.secret_revealed,
+            "loading another profile must automatically re-mask ed_secret"
+        );
+        st.rows = vec![(
+            mounted_prof,
+            MountState::Mounted {
+                drive: String::from("Z:"),
+            },
+        )];
+        let mounted_plan = st.compute_edit_layout(false);
+        assert_eq!(mounted_plan.footer_buttons.len(), 3);
+        assert_eq!(
+            mounted_plan.footer_buttons[0].spot,
+            HotSpot::EditSaveAndReconnect
+        );
+        assert!(!rects_overlap(
+            mounted_plan.footer_buttons[0].rc,
+            mounted_plan.footer_buttons[1].rc
+        ));
+        assert!(!rects_overlap(
+            mounted_plan.footer_buttons[1].rc,
+            mounted_plan.footer_buttons[2].rc
+        ));
+
+        st.test_conn_busy = true;
+        st.sync_spinner_timer();
+        assert!(st.spinner_timer_active);
+        st.test_conn_busy = false;
+        st.sync_spinner_timer();
+        assert!(!st.spinner_timer_active);
+
+        // Optional isolated visual render dump for verification (`VELOMOUNT_VERIFY_UI_DIR`)
+        if let Some(dir_str) = verify_dir {
+            let dir = std::path::PathBuf::from(dir_str);
+            let _ = std::fs::create_dir_all(&dir);
+
+            // (a) PrintWindow capture of Mounted EditProfile with `[폴더 선택]` + `👁` eye + `[저장 후 재연결]` + active spinner
+            st.palette = FluentPalette::dark();
+            st.brushes = FluentBrushes::new(&st.palette);
+            enable_win11_custom_titlebar(hwnd, &st.palette);
+            set_control_text(st.ed_secret, "my_secret_pw");
+            st.test_conn_busy = true;
+            st.spinner_deg = 120.0;
+            st.banner = Some(InlineBanner {
+                kind: BannerKind::Info,
+                text: String::from(t("banner.testing_connection")),
+                expires_at: Instant::now() + Duration::from_secs(30),
+            });
+            st.sync_edit_controls();
+            unsafe {
+                UpdateWindow(hwnd);
+            }
+            let mut wrc = RECT::default();
+            unsafe {
+                GetWindowRect(hwnd, &mut wrc);
+            }
+            if let Some(cv_pw) = FluentCanvas::new(0, wrc.right - wrc.left, wrc.bottom - wrc.top) {
+                unsafe {
+                    let _ = PrintWindow(hwnd, cv_pw.hdc, 2);
+                }
+                let _ = cv_pw.save_rounded_window_png(
+                    &dir.join("edit_mounted_eye_browse.png"),
+                    0.0,
+                    Color::rgb(64, 64, 64),
+                );
+            }
+            st.test_conn_busy = false;
+
+            // (b) Offscreen render of Dark 10-Protocol `FluentPopupMenu` with colored protocol badges
+            let backends = backend_items();
+            let proto_entries: Vec<PopupMenuEntry> = backends
+                .iter()
+                .enumerate()
+                .map(|(i, &lbl)| {
+                    let (_, glyph, bg, fg) =
+                        backend_visual_spec(index_to_backend_kind(i), true);
+                    PopupMenuEntry::item(100 + i, lbl)
+                        .with_icon(glyph)
+                        .with_badge(bg, fg)
+                        .with_checked(i == 0)
+                })
+                .collect();
+            let proto_metrics = compute_popup_menu_metrics(
+                &proto_entries,
+                PopupMenuConfig {
+                    min_width_px: scale_dpi(540, d),
+                    align_bottom: false,
+                },
+                &st.fonts,
+                rect(0, 0, 1920, 1080),
+                POINT { x: 100, y: 100 },
+                d,
+            );
+            let pw = proto_metrics.win_rc.right - proto_metrics.win_rc.left;
+            let ph = proto_metrics.win_rc.bottom - proto_metrics.win_rc.top;
+            if let Some(cv_pop) = FluentCanvas::new(0, pw, ph) {
+                paint_popup_menu_canvas(
+                    &cv_pop,
+                    &PopupPaintState {
+                        entries: &proto_entries,
+                        metrics: &proto_metrics,
+                        scroll_y: 0,
+                        hovered_idx: Some(3),
+                        pressed_idx: None,
+                        scrollbar_active: false,
+                        palette: &st.palette,
+                        fonts: &st.fonts,
+                        dpi: d,
+                    },
+                );
+                let _ = cv_pop.save_rounded_window_png(
+                    &dir.join("popup_protocols_dark.png"),
+                    scale_dpi(8, d) as f32,
+                    st.palette.tooltip_border,
+                );
+            }
+        }
+
+        st.enter_dashboard();
+        assert!(!st.secret_revealed);
+        crate::i18n::set_language_preference(&prev_lang);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(settings_window_hwnd(), 0);
     }
 }

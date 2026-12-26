@@ -4,29 +4,36 @@
 //! Lightweight resident Win32 System Tray host (`Shell_NotifyIconW`).
 
 use core::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
+use crate::fluent_ui::{
+    backend_visual_spec, is_system_dark_mode, ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN,
+    ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+};
 use crate::i18n::{t, tf};
-use crate::manager::{MountManager, MountState, NoticeLevel};
+use crate::manager::{
+    prompt_manage_profile_locks_modal, MountManager, MountState, NoticeLevel,
+};
+use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::settings_wnd::{
-    close_settings_if_open, refresh_settings_if_open, settings_window_hwnd, show_settings_window,
+    close_settings_if_open, pre_translate_settings_message, refresh_settings_if_open,
+    settings_window_hwnd, show_settings_window,
 };
 use crate::win32_ui::{
     catch_wndproc, copy_wide_fixed, create_brand_icon, is_windows_startup_enabled,
-    is_winfsp_missing, prompt_winfsp_install_guide, set_windows_startup_enabled, shell_open,
-    show_tray_balloon, to_wide, trim_working_set, AppendMenuW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetModuleHandleW, GetWindowLongPtrW, IsDialogMessageW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, Shell_NotifyIconW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, IDYES,
-    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, POINT, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION, WM_APP_SHOW_SETTINGS, WM_APP_TRAY_ICON, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW,
+    is_winfsp_missing, prompt_winfsp_install_guide, scale_dpi, set_windows_startup_enabled,
+    shell_open, show_tray_balloon, to_wide, trim_working_set, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos, GetDpiForSystem, GetMessageW,
+    GetModuleHandleW, GetWindowLongPtrW, IsDialogMessageW, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
+    Shell_NotifyIconW, TranslateMessage, GWLP_USERDATA, MSG, NIF_ICON, NIF_MESSAGE, NIF_TIP,
+    NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, POINT, WM_APP_MOUNT_UPDATED,
+    WM_APP_NOTIFICATION, WM_APP_SHOW_SETTINGS, WM_APP_TRAY_ICON, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 pub const TRAY_HOST_CLASS_NAME: &str = "VeloMountTrayHostWnd";
@@ -56,6 +63,31 @@ struct TrayProcState {
     icon_idle: isize,
     icon_active: isize,
     taskbar_created_msg: u32,
+    register_shell_icon: bool,
+    last_uploading_count: AtomicUsize,
+}
+
+const TIMER_TRAY_UPLOAD_SYNC: usize = 91;
+
+fn compute_tray_icon_and_tip(st: &TrayProcState) -> (isize, String) {
+    let active = st.manager.active_mount_count();
+    if active > 0 {
+        let uploading = st.manager.total_pending_uploads();
+        let tip = if uploading > 0 {
+            tf(
+                "tray.tip.active_uploading",
+                &[
+                    ("count", &active.to_string()),
+                    ("uploading", &uploading.to_string()),
+                ],
+            )
+        } else {
+            tf("tray.tip.active", &[("count", &active.to_string())])
+        };
+        (st.icon_active, tip)
+    } else {
+        (st.icon_idle, String::from(t("tray.tip.idle")))
+    }
 }
 
 impl TrayHost {
@@ -116,9 +148,14 @@ impl TrayHost {
             icon_idle,
             icon_active,
             taskbar_created_msg,
+            register_shell_icon,
+            last_uploading_count: AtomicUsize::new(0),
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, proc_state as isize);
+            if register_shell_icon {
+                SetTimer(hwnd, TIMER_TRAY_UPLOAD_SYNC, 1500, core::ptr::null());
+            }
         }
 
         if register_shell_icon {
@@ -161,8 +198,13 @@ impl TrayHost {
                 break;
             }
             let settings_h = settings_window_hwnd();
-            if settings_h != 0 && unsafe { IsDialogMessageW(settings_h, &mut msg) } != 0 {
-                continue;
+            if settings_h != 0 {
+                if pre_translate_settings_message(settings_h, &msg) {
+                    continue;
+                }
+                if unsafe { IsDialogMessageW(settings_h, &mut msg) } != 0 {
+                    continue;
+                }
             }
             unsafe {
                 TranslateMessage(&msg);
@@ -187,6 +229,9 @@ impl TrayHost {
         }
 
         if self.hwnd != 0 {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_TRAY_UPLOAD_SYNC);
+            }
             let raw =
                 unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) } as *mut TrayProcState;
             if !raw.is_null() {
@@ -227,11 +272,6 @@ fn update_tray_icon(hwnd: isize, hicon: isize, tooltip: &str, is_add: bool) {
 }
 
 fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
-    let hmenu = unsafe { CreatePopupMenu() };
-    if hmenu == 0 {
-        return;
-    }
-
     let snap = st.manager.snapshot();
     let active_cnt = st.manager.active_mount_count();
     let total_uploading = st.manager.total_pending_uploads();
@@ -246,13 +286,14 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
     } else {
         tf("tray.menu.header", &[("count", &active_cnt.to_string())])
     };
-    let header = to_wide(&header_text);
-    unsafe {
-        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-    }
+
+    let is_dark = is_system_dark_mode();
+    let mut entries = Vec::with_capacity(snap.len() * 3 + 12);
+    entries.push(PopupMenuEntry::Header { label: header_text });
+    entries.push(PopupMenuEntry::Separator);
 
     for (idx, (prof, state)) in snap.iter().enumerate().take(50) {
+        let (_, glyph, bg, fg) = backend_visual_spec(prof.backend_kind, is_dark);
         match state {
             MountState::Mounted { drive } => {
                 let ro_tag = if prof.read_only {
@@ -260,154 +301,134 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                 } else {
                     String::new()
                 };
-                let item = to_wide(&tf(
-                    "tray.menu.unmount_item",
-                    &[("name", &prof.name), ("drive", drive), ("ro", &ro_tag)],
-                ));
-                let open_item = to_wide(&tf("tray.menu.open_explorer", &[("drive", drive)]));
-                let refresh_item = to_wide(t("tray.menu.refresh_cache"));
-                unsafe {
-                    AppendMenuW(
-                        hmenu,
-                        MF_STRING | MF_CHECKED,
+                entries.push(
+                    PopupMenuEntry::item(
                         IDM_PROFILE_TOGGLE_BASE + idx,
-                        item.as_ptr(),
-                    );
-                    AppendMenuW(
-                        hmenu,
-                        MF_STRING,
+                        tf(
+                            "tray.menu.unmount_item",
+                            &[("name", &prof.name), ("drive", drive), ("ro", &ro_tag)],
+                        ),
+                    )
+                    .with_icon(glyph)
+                    .with_badge(bg, fg)
+                    .with_checked(true),
+                );
+                entries.push(
+                    PopupMenuEntry::item(
                         IDM_PROFILE_EXPLORE_BASE + idx,
-                        open_item.as_ptr(),
-                    );
-                    AppendMenuW(
-                        hmenu,
-                        MF_STRING,
+                        tf("tray.menu.open_explorer", &[("drive", drive)]),
+                    )
+                    .with_icon(ICON_FOLDER_OPEN),
+                );
+                entries.push(
+                    PopupMenuEntry::item(
                         IDM_PROFILE_REFRESH_CACHE_BASE + idx,
-                        refresh_item.as_ptr(),
-                    );
-                }
+                        t("tray.menu.refresh_cache"),
+                    )
+                    .with_icon(ICON_SYNC),
+                );
                 if prof.file_lock_enabled {
                     let lock_cnt = st.manager.profile_active_locks(&prof.id).len();
-                    let locks_item = to_wide(&tf(
-                        "tray.menu.manage_locks",
-                        &[("count", &lock_cnt.to_string())],
-                    ));
-                    unsafe {
-                        AppendMenuW(
-                            hmenu,
-                            MF_STRING,
+                    entries.push(
+                        PopupMenuEntry::item(
                             IDM_PROFILE_LOCKS_BASE + idx,
-                            locks_item.as_ptr(),
-                        );
-                    }
+                            tf(
+                                "tray.menu.manage_locks",
+                                &[("count", &lock_cnt.to_string())],
+                            ),
+                        )
+                        .with_icon(ICON_LOCK),
+                    );
                 }
                 let pending_up = st.manager.profile_pending_uploads(&prof.id);
                 if pending_up > 0 {
-                    let up_item = to_wide(&tf(
-                        "tray.menu.uploading_item",
-                        &[("count", &pending_up.to_string())],
-                    ));
-                    unsafe {
-                        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, up_item.as_ptr());
-                    }
+                    entries.push(
+                        PopupMenuEntry::item(
+                            0,
+                            tf(
+                                "tray.menu.uploading_item",
+                                &[("count", &pending_up.to_string())],
+                            ),
+                        )
+                        .with_enabled(false),
+                    );
                 }
             }
             MountState::Connecting | MountState::Unmounting => {
-                let item = to_wide(&format!("{} ({})", prof.name, state.display_label()));
-                unsafe {
-                    AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, item.as_ptr());
-                }
+                entries.push(
+                    PopupMenuEntry::item(0, format!("{} ({})", prof.name, state.display_label()))
+                        .with_icon(glyph)
+                        .with_badge(bg, fg)
+                        .with_enabled(false),
+                );
             }
             MountState::Stopped | MountState::Error(_) => {
-                let item = to_wide(&tf("tray.menu.mount_item", &[("name", &prof.name)]));
-                unsafe {
-                    AppendMenuW(
-                        hmenu,
-                        MF_STRING,
+                entries.push(
+                    PopupMenuEntry::item(
                         IDM_PROFILE_TOGGLE_BASE + idx,
-                        item.as_ptr(),
-                    );
-                }
+                        tf("tray.menu.mount_item", &[("name", &prof.name)]),
+                    )
+                    .with_icon(ICON_PLAY)
+                    .with_badge(bg, fg),
+                );
             }
         }
     }
 
     if !snap.is_empty() {
-        unsafe {
-            AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-        }
+        entries.push(PopupMenuEntry::Separator);
     }
 
-    let w_settings = to_wide(t("tray.menu.settings"));
-    let w_feedback = to_wide(t("tray.menu.feedback"));
-    let w_about = to_wide(t("tray.menu.about"));
-    let w_startup = to_wide(t("tray.menu.startup"));
-    let w_notifs = to_wide(t("tray.menu.notifications"));
-    let w_unmount_all = to_wide(t("tray.menu.unmount_all"));
-    let w_exit = to_wide(t("tray.menu.exit"));
-
-    let startup_flag = if is_windows_startup_enabled() {
-        MF_CHECKED
-    } else {
-        0
-    };
-    let notif_flag = if st.manager.notifications_enabled() {
-        MF_CHECKED
-    } else {
-        0
-    };
-
-    unsafe {
-        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_SETTINGS, w_settings.as_ptr());
-        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FEEDBACK, w_feedback.as_ptr());
-        AppendMenuW(hmenu, MF_STRING, IDM_OPEN_ABOUT, w_about.as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-        AppendMenuW(
-            hmenu,
-            MF_STRING | startup_flag,
-            IDM_TOGGLE_STARTUP,
-            w_startup.as_ptr(),
-        );
-        AppendMenuW(
-            hmenu,
-            MF_STRING | notif_flag,
-            IDM_TOGGLE_NOTIFICATIONS,
-            w_notifs.as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-        AppendMenuW(
-            hmenu,
-            MF_STRING | if active_cnt == 0 { MF_GRAYED } else { 0 },
-            IDM_UNMOUNT_ALL,
-            w_unmount_all.as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-        AppendMenuW(hmenu, MF_STRING, IDM_EXIT_APP, w_exit.as_ptr());
-    }
+    entries.push(
+        PopupMenuEntry::item(IDM_OPEN_SETTINGS, t("tray.menu.settings")).with_icon(ICON_SETTINGS),
+    );
+    entries.push(
+        PopupMenuEntry::item(IDM_OPEN_FEEDBACK, t("tray.menu.feedback")).with_icon(ICON_FEEDBACK),
+    );
+    entries.push(PopupMenuEntry::item(IDM_OPEN_ABOUT, t("tray.menu.about")).with_icon(ICON_INFO));
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(
+        PopupMenuEntry::item(IDM_TOGGLE_STARTUP, t("tray.menu.startup"))
+            .with_checked(is_windows_startup_enabled()),
+    );
+    entries.push(
+        PopupMenuEntry::item(IDM_TOGGLE_NOTIFICATIONS, t("tray.menu.notifications"))
+            .with_checked(st.manager.notifications_enabled()),
+    );
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(
+        PopupMenuEntry::item(IDM_UNMOUNT_ALL, t("tray.menu.unmount_all"))
+            .with_icon(ICON_STOP)
+            .with_enabled(active_cnt > 0),
+    );
+    entries.push(PopupMenuEntry::Separator);
+    entries.push(
+        PopupMenuEntry::item(IDM_EXIT_APP, t("tray.menu.exit"))
+            .with_icon(ICON_CLOSE)
+            .with_danger(true),
+    );
 
     let mut pt = POINT::default();
-    unsafe {
+    let dpi = unsafe {
         GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
-    }
-    let chosen = unsafe {
-        TrackPopupMenu(
-            hmenu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            core::ptr::null(),
-        )
-    } as usize;
+        GetDpiForSystem().max(96)
+    };
+    let chosen = show_fluent_popup_menu(
+        hwnd,
+        pt,
+        &entries,
+        PopupMenuConfig {
+            min_width_px: scale_dpi(244, dpi),
+            align_bottom: true,
+        },
+        dpi,
+    );
     unsafe {
-        PostMessageW(hwnd, 0, 0, 0); // Standard Win32 tray menu focus-dismissal post
-        DestroyMenu(hmenu);
+        PostMessageW(hwnd, 0, 0, 0);
     }
 
-    if chosen != 0 {
-        handle_tray_command(hwnd, st, chosen, &snap);
+    if let Some(cmd) = chosen.filter(|&c| c != 0) {
+        handle_tray_command(hwnd, st, cmd, &snap);
     }
 }
 
@@ -491,54 +512,12 @@ fn handle_tray_command(
         id if id >= IDM_PROFILE_LOCKS_BASE => {
             let idx = id - IDM_PROFILE_LOCKS_BASE;
             if let Some((prof, MountState::Mounted { .. })) = snap.get(idx) {
-                let locks = st.manager.profile_active_locks(&prof.id);
-                let title_w = to_wide(&tf("modal.locks_title", &[("name", &prof.name)]));
-                if locks.is_empty() {
-                    let body_w = to_wide(t("modal.locks_empty"));
-                    unsafe {
-                        MessageBoxW(
-                            settings_window_hwnd(),
-                            body_w.as_ptr(),
-                            title_w.as_ptr(),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                } else {
-                    let mut lines = Vec::with_capacity(locks.len() + 2);
-                    for l in &locks {
-                        let line = if l.is_mine {
-                            tf("modal.locks_summary_mine", &[("path", &l.path)])
-                        } else {
-                            tf(
-                                "modal.locks_summary_peer",
-                                &[("path", &l.path), ("owner", &l.owner)],
-                            )
-                        };
-                        lines.push(line);
-                    }
-                    lines.push(String::new());
-                    lines.push(String::from(t("modal.locks_confirm_unlock")));
-                    let body_w = to_wide(&lines.join("\n"));
-                    let ans = unsafe {
-                        MessageBoxW(
-                            settings_window_hwnd(),
-                            body_w.as_ptr(),
-                            title_w.as_ptr(),
-                            MB_YESNO | MB_ICONINFORMATION,
-                        )
-                    };
-                    if ans == IDYES {
-                        let unlocked = st.manager.force_unlock_profile_locks(&prof.id);
-                        st.manager.push_notice(
-                            t("notice.locks_unlocked_title"),
-                            tf(
-                                "notice.locks_unlocked_body",
-                                &[("name", &prof.name), ("count", &unlocked.to_string())],
-                            ),
-                            NoticeLevel::Info,
-                        );
-                    }
-                }
+                let _ = prompt_manage_profile_locks_modal(
+                    settings_window_hwnd(),
+                    &st.manager,
+                    &prof.id,
+                    &prof.name,
+                );
             }
         }
         _ => {}
@@ -570,18 +549,27 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_APP_MOUNT_UPDATED => {
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
-                    let active = st.manager.active_mount_count();
-                    let (icon, tip) = if active > 0 {
-                        (
-                            st.icon_active,
-                            tf("tray.tip.active", &[("count", &active.to_string())]),
-                        )
-                    } else {
-                        (st.icon_idle, String::from(t("tray.tip.idle")))
-                    };
-                    update_tray_icon(hwnd, icon, &tip, false);
+                    st.last_uploading_count
+                        .store(st.manager.total_pending_uploads(), Ordering::Relaxed);
+                    if st.register_shell_icon {
+                        let (icon, tip) = compute_tray_icon_and_tip(st);
+                        update_tray_icon(hwnd, icon, &tip, false);
+                    }
                 }
                 refresh_settings_if_open();
+                0
+            }
+            WM_TIMER => {
+                if !ptr.is_null() && w_param == TIMER_TRAY_UPLOAD_SYNC {
+                    let st = unsafe { &*ptr };
+                    let cur_up = st.manager.total_pending_uploads();
+                    if st.last_uploading_count.swap(cur_up, Ordering::Relaxed) != cur_up
+                        && st.register_shell_icon
+                    {
+                        let (icon, tip) = compute_tray_icon_and_tip(st);
+                        update_tray_icon(hwnd, icon, &tip, false);
+                    }
+                }
                 0
             }
             WM_APP_NOTIFICATION => {
@@ -658,15 +646,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
                     if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
-                        let active = st.manager.active_mount_count();
-                        let (icon, tip) = if active > 0 {
-                            (
-                                st.icon_active,
-                                tf("tray.tip.active", &[("count", &active.to_string())]),
-                            )
-                        } else {
-                            (st.icon_idle, String::from(t("tray.tip.idle")))
-                        };
+                        let (icon, tip) = compute_tray_icon_and_tip(st);
                         update_tray_icon(hwnd, icon, &tip, true);
                         return 0;
                     }

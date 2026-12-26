@@ -18,6 +18,8 @@ mod drive_icon;
 mod fluent_ui;
 mod i18n;
 mod manager;
+mod popup_menu;
+mod remote_browser;
 mod settings_wnd;
 mod tray;
 mod win32_ui;

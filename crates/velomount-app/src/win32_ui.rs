@@ -33,6 +33,7 @@ pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 // ─── Standard Win32 Window Constants ─────────────────────────────────────────
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
 pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
@@ -42,6 +43,7 @@ pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_NOTIFY: u32 = 0x004E;
 pub const WM_NCDESTROY: u32 = 0x0082;
@@ -49,6 +51,8 @@ pub const WM_NCCALCSIZE: u32 = 0x0083;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const WM_NCACTIVATE: u32 = 0x0086;
 pub const WM_NCMOUSEMOVE: u32 = 0x00A0;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -59,6 +63,7 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const PBT_APMRESUMESUSPEND: usize = 0x0007;
 pub const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -69,6 +74,7 @@ pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WS_OVERLAPPED: u32 = 0x0000_0000;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
 pub const WS_SYSMENU: u32 = 0x0008_0000;
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
@@ -81,9 +87,12 @@ pub const WS_POPUP: u32 = 0x8000_0000;
 
 pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 pub const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
 pub const HWND_TOPMOST: isize = -1;
 pub const SWP_NOSIZE: u32 = 0x0001;
@@ -91,10 +100,36 @@ pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
 
+pub const HTTRANSPARENT: isize = -1;
 pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: isize = 2;
 pub const HTSYSMENU: isize = 3;
+pub const HTLEFT: isize = 10;
+pub const HTRIGHT: isize = 11;
+pub const HTTOP: isize = 12;
+pub const HTTOPLEFT: isize = 13;
+pub const HTTOPRIGHT: isize = 14;
+pub const HTBOTTOM: isize = 15;
+pub const HTBOTTOMLEFT: isize = 16;
+pub const HTBOTTOMRIGHT: isize = 17;
+
+// Virtual-key codes
+pub const VK_RETURN: usize = 0x0D;
+pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
+pub const VK_ESCAPE: usize = 0x1B;
+pub const VK_SPACE: usize = 0x20;
+pub const VK_PRIOR: usize = 0x21;
+pub const VK_NEXT: usize = 0x22;
+pub const VK_END: usize = 0x23;
+pub const VK_HOME: usize = 0x24;
+pub const VK_UP: usize = 0x26;
+pub const VK_DOWN: usize = 0x28;
+pub const VK_DELETE: usize = 0x2E;
+pub const VK_N: usize = 0x4E;
+pub const VK_F5: usize = 0x74;
 
 // ComCtl32 Tooltip constants (`tooltips_class32`)
 pub const WM_USER: u32 = 0x0400;
@@ -170,9 +205,11 @@ pub const LVN_ITEMCHANGED: i32 = -101;
 
 // ShowWindow / Menu / MessageBox / Shell_NotifyIcon constants
 pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOW: i32 = 5;
 pub const SW_MINIMIZE: i32 = 6;
 pub const SW_RESTORE: i32 = 9;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const COLOR_WINDOW: isize = 5;
 pub const COLOR_BTNFACE: isize = 15;
 pub const IDC_ARROW: *const u16 = 32512usize as *const u16;
@@ -255,7 +292,7 @@ pub struct POINT {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -267,6 +304,25 @@ pub struct RECT {
 pub struct NCCALCSIZE_PARAMS {
     pub rgrc: [RECT; 3],
     pub lppos: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MINMAXINFO {
+    pub pt_reserved: POINT,
+    pub pt_max_size: POINT,
+    pub pt_max_position: POINT,
+    pub pt_min_track_size: POINT,
+    pub pt_max_track_size: POINT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MONITORINFO {
+    pub cb_size: u32,
+    pub rc_monitor: RECT,
+    pub rc_work: RECT,
+    pub dw_flags: u32,
 }
 
 #[repr(C)]
@@ -522,6 +578,8 @@ const _: () = {
     assert!(size_of::<PAINTSTRUCT>() == 72);
     assert!(size_of::<TRACKMOUSEEVENT>() == 24);
     assert!(size_of::<NCCALCSIZE_PARAMS>() == 56);
+    assert!(size_of::<MINMAXINFO>() == 40);
+    assert!(size_of::<MONITORINFO>() == 40);
 };
 
 // ─── External Win32 Libraries ────────────────────────────────────────────────
@@ -592,7 +650,13 @@ extern "system" {
     pub fn UpdateWindow(h_wnd: isize) -> i32;
     pub fn SetForegroundWindow(h_wnd: isize) -> i32;
     pub fn IsWindow(h_wnd: isize) -> i32;
+    pub fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
     pub fn IsZoomed(h_wnd: isize) -> i32;
+    pub fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    pub fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MONITORINFO) -> i32;
+    pub fn PrintWindow(hwnd: isize, hdc_blt: isize, n_flags: u32) -> i32;
+    pub fn GetDC(h_wnd: isize) -> isize;
+    pub fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
     pub fn GetWindowRect(h_wnd: isize, lp_rect: *mut RECT) -> i32;
     pub fn GetClientRect(h_wnd: isize, lp_rect: *mut RECT) -> i32;
     pub fn ClientToScreen(h_wnd: isize, lp_point: *mut POINT) -> i32;
@@ -615,6 +679,9 @@ extern "system" {
     ) -> i32;
     pub fn GetFocus() -> isize;
     pub fn SetFocus(h_wnd: isize) -> isize;
+    pub fn GetKeyState(n_virt_key: i32) -> i16;
+    pub fn SetCapture(h_wnd: isize) -> isize;
+    pub fn ReleaseCapture() -> i32;
     pub fn SetCursor(h_cursor: isize) -> isize;
     pub fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> i32;
     pub fn EnableWindow(h_wnd: isize, b_enable: i32) -> i32;
