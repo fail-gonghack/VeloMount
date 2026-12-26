@@ -13,18 +13,21 @@ use std::time::Duration;
 
 use velomount_core::{
     winfsp_dl::{FileSystemHost, MountOptions},
-    ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, FtpBackend, FtpConfig,
-    FtpEncoding, FtpSecurityMode, HostKeyPolicy, HttpDirAuth, HttpDirBackend, HttpDirConfig,
-    LocalBackend, NfsBackend, NfsConfig, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig,
-    StagingConfig, StorageBackend, TlsCertPolicy, UploadErrorHook, VeloVfs, VeloVfsConfig,
+    ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, FileLockConfig, FileLockMode,
+    FileLockNoticeHook, FtpBackend, FtpConfig, FtpEncoding, FtpSecurityMode, HostKeyPolicy,
+    HttpDirAuth, HttpDirBackend, HttpDirConfig, LocalBackend, LockSnapshotEntry, NfsBackend,
+    NfsConfig, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig, StagingConfig,
+    StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook, VeloVfs, VeloVfsConfig,
     WriteStrategy,
 };
 
-use crate::about_wnd::refresh_about_if_open;
+use crate::about_wnd::{refresh_about_if_open, velomount_file_lock_guide_url};
 use crate::config::{
-    default_known_hosts_path, default_known_tls_certs_path, AppConfig, DriveProfile,
-    FtpSecurityKind, HostKeyMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    default_known_hosts_path, default_known_tls_certs_path, export_profiles_to_json_file,
+    import_profiles_from_json_file, AppConfig, DriveProfile, FtpSecurityKind, HostKeyMode,
+    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
+use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{PostMessageW, WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION};
 
@@ -42,6 +45,7 @@ pub struct TrayNotice {
     pub title: String,
     pub body: String,
     pub level: NoticeLevel,
+    pub action_url: Option<String>,
 }
 
 /// Live runtime status of a `DriveProfile`.
@@ -85,11 +89,17 @@ pub struct ConnectionTestReport {
 /// Polymorphic live mount guard erasing the concrete `StorageBackend` type.
 trait ActiveMountHandle: Send {
     fn refresh_caches(&self);
+    fn active_locks(&self) -> Vec<LockSnapshotEntry>;
+    fn pending_uploads(&self) -> usize;
+    fn force_unlock_all(&self) -> usize;
     fn flush_and_unmount(&mut self);
 }
 
 struct HostedVfs<B: StorageBackend> {
     host: FileSystemHost<VeloVfs<B>>,
+    /// Kept AFTER `host` so Rust's declaration-order drop always unmounts WinFsp first
+    /// and cleans up the per-drive Explorer icon registration immediately afterward.
+    drive_icon: Option<DriveIconGuard>,
 }
 
 impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
@@ -97,13 +107,79 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
         self.host.fs().clear_caches();
     }
 
+    fn active_locks(&self) -> Vec<LockSnapshotEntry> {
+        self.host.fs().active_locks_snapshot()
+    }
+
+    fn pending_uploads(&self) -> usize {
+        self.host.fs().pending_upload_count()
+    }
+
+    fn force_unlock_all(&self) -> usize {
+        let locks = self.host.fs().active_locks_snapshot();
+        let mut unlocked = 0usize;
+        for entry in locks {
+            if self.host.fs().force_unlock(&entry.path).is_ok() {
+                unlocked += 1;
+            }
+        }
+        unlocked
+    }
+
     fn flush_and_unmount(&mut self) {
         let _ = self
             .host
             .fs()
-            .flush_pending_uploads(Duration::from_secs(10));
+            .flush_pending_uploads(Duration::from_secs(15));
+        self.host.fs().file_lock().release_all_owned();
         self.host.unmount();
+        self.drive_icon.take();
     }
+}
+
+/// Mounts `vfs` via WinFsp and binds a clean RAII File Explorer drive icon guard for single-letter drives.
+fn mount_vfs_host<B: StorageBackend + 'static>(
+    vfs: VeloVfs<B>,
+    options: MountOptions,
+    mp_arg: Option<&str>,
+    apply_drive_icon: bool,
+) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
+    let mut host = FileSystemHost::new(vfs, options).map_err(|e| {
+        let err = e.to_string();
+        tf("err.winfsp_host_failed", &[("error", err.as_str())])
+    })?;
+
+    // If an explicit drive letter is requested and currently free, pre-register VeloMount's logo
+    // right before `host.mount` so Explorer paints our logo on the very first arrival notification.
+    // If `host.mount` fails, `pre_icon_guard` drops uncommitted and cleanly restores prior state.
+    let mut pre_icon_guard = if apply_drive_icon {
+        mp_arg
+            .and_then(extract_drive_letter)
+            .filter(|&letter| !is_drive_letter_in_use(letter))
+            .and_then(DriveIconGuard::register)
+    } else {
+        None
+    };
+
+    let actual_mp = host.mount(mp_arg).map_err(|e| {
+        let err = e.to_string();
+        tf("err.mount_failed", &[("error", err.as_str())])
+    })?;
+
+    let drive_icon = if apply_drive_icon {
+        let mut guard = match pre_icon_guard.take() {
+            Some(g) => Some(g),
+            None => extract_drive_letter(&actual_mp).and_then(DriveIconGuard::register),
+        };
+        if let Some(ref mut g) = guard {
+            g.commit_and_notify();
+        }
+        guard
+    } else {
+        None
+    };
+
+    Ok((actual_mp, Box::new(HostedVfs { host, drive_icon })))
 }
 
 struct ManagerInner {
@@ -111,6 +187,7 @@ struct ManagerInner {
     states: HashMap<String, MountState>,
     active_hosts: HashMap<String, Box<dyn ActiveMountHandle>>,
     pending_notices: VecDeque<TrayNotice>,
+    last_notice_url: Option<String>,
     notify_hwnd: isize,
 }
 
@@ -127,6 +204,7 @@ impl MountManager {
                 states: HashMap::new(),
                 active_hosts: HashMap::new(),
                 pending_notices: VecDeque::new(),
+                last_notice_url: None,
                 notify_hwnd: 0,
             }),
         })
@@ -166,11 +244,88 @@ impl MountManager {
         Ok(())
     }
 
+    /// Returns the user's custom shared-file-lock display name (empty means OS `USERNAME@COMPUTERNAME`).
+    pub fn lock_owner_name(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .lock_owner_name
+            .clone()
+    }
+
+    /// Returns the effective display label shown to teammates for shared file locks.
+    pub fn effective_lock_owner_label(&self) -> String {
+        let custom = self.lock_owner_name();
+        if custom.trim().is_empty() {
+            velomount_core::default_lock_owner_label()
+        } else {
+            custom.trim().to_string()
+        }
+    }
+
+    /// Persists an optional custom display name for shared file locks (empty reverts to OS default).
+    pub fn set_lock_owner_name(&self, name: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config.lock_owner_name = name.trim().to_string();
+        guard.config.save_default()
+    }
+
+    /// Exports all saved profiles to a secret-free shareable JSON template file.
+    pub fn export_profiles_to_file(&self, path: &std::path::Path) -> Result<usize, String> {
+        let profiles = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .profiles
+            .clone();
+        export_profiles_to_json_file(&profiles, path)
+    }
+
+    /// Imports sanitized profile templates from a JSON file and saves them cleanly.
+    pub fn import_profiles_from_file(&self, path: &std::path::Path) -> Result<usize, String> {
+        let mut imported = import_profiles_from_json_file(path)?;
+        if imported.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &mut imported {
+            let letter = p.drive_letter.trim();
+            if !letter.is_empty() && letter != "*" {
+                let clash = guard
+                    .config
+                    .profiles
+                    .iter()
+                    .any(|e| e.drive_letter.eq_ignore_ascii_case(letter));
+                if clash {
+                    p.drive_letter = String::from("*");
+                }
+            }
+            guard.config.profiles.push(p.clone());
+        }
+        let count = imported.len();
+        guard.config.save_default()?;
+        drop(guard);
+        self.post_ui_update();
+        Ok(count)
+    }
+
     pub fn push_notice(
         &self,
         title: impl Into<String>,
         body: impl Into<String>,
         level: NoticeLevel,
+    ) {
+        self.push_notice_with_url(title, body, level, None);
+    }
+
+    pub fn push_notice_with_url(
+        &self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        level: NoticeLevel,
+        action_url: Option<String>,
     ) {
         let hwnd = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,6 +339,7 @@ impl MountManager {
                 title: title.into(),
                 body: body.into(),
                 level,
+                action_url,
             });
             guard.notify_hwnd
         };
@@ -197,6 +353,21 @@ impl MountManager {
     pub fn drain_notices(&self) -> Vec<TrayNotice> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.pending_notices.drain(..).collect()
+    }
+
+    pub fn set_last_notice_url(&self, url: Option<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_notice_url = url;
+    }
+
+    pub fn take_last_notice_url(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_notice_url
+            .take()
     }
 
     fn post_ui_update(&self) {
@@ -279,7 +450,7 @@ impl MountManager {
 
     /// Starts mounting `profile_id` asynchronously on a background worker thread.
     pub fn start_mount_async(self: &Arc<Self>, profile_id: &str) {
-        let profile = {
+        let (profile, lock_owner_override) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_hosts.contains_key(profile_id)
                 || matches!(
@@ -298,10 +469,11 @@ impl MountManager {
             else {
                 return;
             };
+            let owner = guard.config.lock_owner_name.clone();
             guard
                 .states
                 .insert(prof.id.clone(), MountState::Connecting);
-            prof
+            (prof, owner)
         };
         self.post_ui_update();
 
@@ -310,7 +482,16 @@ impl MountManager {
             .name(format!("velomount-connect-{}", profile.id))
             .spawn(move || {
                 let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
-                let res = build_and_mount_profile(&profile, Some(upload_hook));
+                let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
+                let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
+                let res = build_and_mount_profile(
+                    &profile,
+                    Some(upload_hook),
+                    Some(conflict_hook),
+                    Some(lock_hook),
+                    &lock_owner_override,
+                    true,
+                );
                 let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let notice = match res {
                     Ok((drive, handle)) => {
@@ -380,9 +561,54 @@ impl MountManager {
         })
     }
 
+    fn make_upload_conflict_hook(self: &Arc<Self>, profile_name: String) -> UploadConflictHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |orig_path, backup_path, _reason| {
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let orig_name = orig_path.rsplit('/').next().unwrap_or(orig_path);
+                let backup_name = backup_path.rsplit('/').next().unwrap_or(backup_path);
+                mgr.push_notice_with_url(
+                    t("notice.conflict_backup_title"),
+                    tf(
+                        "notice.conflict_backup_body",
+                        &[
+                            ("name", profile_name.as_str()),
+                            ("file", orig_name),
+                            ("backup", backup_name),
+                        ],
+                    ),
+                    NoticeLevel::Warning,
+                    Some(velomount_file_lock_guide_url(Some("conflict-backup"))),
+                );
+            }
+        })
+    }
+
+    fn make_file_lock_notice_hook(self: &Arc<Self>, profile_name: String) -> FileLockNoticeHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |remote_path, owner| {
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let file_name = remote_path.rsplit('/').next().unwrap_or(remote_path);
+                mgr.push_notice_with_url(
+                    t("notice.file_locked_title"),
+                    tf(
+                        "notice.file_locked_body",
+                        &[
+                            ("name", profile_name.as_str()),
+                            ("file", file_name),
+                            ("owner", owner),
+                        ],
+                    ),
+                    NoticeLevel::Info,
+                    Some(velomount_file_lock_guide_url(Some("locked-readonly"))),
+                );
+            }
+        })
+    }
+
     /// Synchronously mounts `profile_id` (used for `--self-test` deterministic verification).
     pub fn mount_blocking(self: &Arc<Self>, profile_id: &str) -> Result<String, String> {
-        let profile = {
+        let (profile, lock_owner_override) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_hosts.contains_key(profile_id) {
                 return Err(String::from("already mounted"));
@@ -394,14 +620,24 @@ impl MountManager {
                 .find(|p| p.id == profile_id)
                 .cloned()
                 .ok_or_else(|| String::from("profile not found"))?;
+            let owner = guard.config.lock_owner_name.clone();
             guard
                 .states
                 .insert(prof.id.clone(), MountState::Connecting);
-            prof
+            (prof, owner)
         };
 
         let upload_hook = self.make_upload_error_hook(profile.name.clone());
-        match build_and_mount_profile(&profile, Some(upload_hook)) {
+        let conflict_hook = self.make_upload_conflict_hook(profile.name.clone());
+        let lock_hook = self.make_file_lock_notice_hook(profile.name.clone());
+        match build_and_mount_profile(
+            &profile,
+            Some(upload_hook),
+            Some(conflict_hook),
+            Some(lock_hook),
+            &lock_owner_override,
+            false,
+        ) {
             Ok((drive, handle)) => {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_hosts.insert(profile.id.clone(), handle);
@@ -471,6 +707,55 @@ impl MountManager {
         }
     }
 
+    /// Refreshes metadata, read chunks, and cached peer locks on ALL mounted drives
+    /// (called automatically after Windows system sleep/resume).
+    pub fn refresh_all_mounted_caches(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in guard.active_hosts.values() {
+            handle.refresh_caches();
+        }
+        guard.active_hosts.len()
+    }
+
+    /// Returns the number of background staged uploads currently queued/in-flight for `profile_id`.
+    pub fn profile_pending_uploads(&self, profile_id: &str) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .get(profile_id)
+            .map_or(0, |h| h.pending_uploads())
+    }
+
+    /// Returns total background staged uploads queued/in-flight across all mounted drives.
+    pub fn total_pending_uploads(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .values()
+            .map(|h| h.pending_uploads())
+            .sum()
+    }
+
+    /// Returns a snapshot of active file locks (owned and observed from peers) for a mounted profile.
+    pub fn profile_active_locks(&self, profile_id: &str) -> Vec<LockSnapshotEntry> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .get(profile_id)
+            .map(|h| h.active_locks())
+            .unwrap_or_default()
+    }
+
+    /// Releases/force-unlocks all active locks currently tracked on a mounted profile.
+    pub fn force_unlock_profile_locks(&self, profile_id: &str) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .get(profile_id)
+            .map(|h| h.force_unlock_all())
+            .unwrap_or(0)
+    }
+
     /// Flushes and unmounts ALL active drives synchronously (called on Tray `Exit` or `Unmount All`).
     pub fn unmount_all_blocking(&self) {
         let handles: Vec<(String, Box<dyn ActiveMountHandle>)> = {
@@ -490,6 +775,10 @@ impl MountManager {
 fn build_and_mount_profile(
     prof: &DriveProfile,
     upload_error_hook: Option<UploadErrorHook>,
+    upload_conflict_hook: Option<UploadConflictHook>,
+    file_lock_notice_hook: Option<FileLockNoticeHook>,
+    lock_owner_override: &str,
+    apply_drive_icon: bool,
 ) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
     let chunk_bytes = prof.chunk_size_mib.clamp(1, 16) * 1024 * 1024;
     let max_cache_bytes = prof.max_cache_mib.max(prof.chunk_size_mib).clamp(16, 4096) * 1024 * 1024;
@@ -497,6 +786,16 @@ fn build_and_mount_profile(
     let is_sftp_low_spec =
         prof.backend_kind == ProfileBackendKind::Sftp && prof.sftp_low_spec_server;
     let effective_read_only = prof.read_only || prof.backend_kind == ProfileBackendKind::HttpDir;
+    let lock_mode = if prof.file_lock_enabled && !effective_read_only {
+        FileLockMode::Auto
+    } else {
+        FileLockMode::Off
+    };
+    let owner_label = if lock_owner_override.trim().is_empty() {
+        velomount_core::default_lock_owner_label()
+    } else {
+        lock_owner_override.trim().to_string()
+    };
     let default_cc = ChunkCacheConfig::default();
     let vfs_cfg = VeloVfsConfig {
         volume_label: if prof.volume_label.trim().is_empty() {
@@ -527,7 +826,14 @@ fn build_and_mount_profile(
         },
         staging: StagingConfig {
             on_upload_error: upload_error_hook,
+            on_upload_conflict: upload_conflict_hook,
             ..StagingConfig::default()
+        },
+        file_lock: FileLockConfig {
+            mode: lock_mode,
+            owner_label,
+            on_locked_by_other: file_lock_notice_hook,
+            ..FileLockConfig::default()
         },
         ..VeloVfsConfig::default()
     };
@@ -561,22 +867,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", spec.share_tag)
                     .with_file_system_name(spec.fs_name)
                     .with_read_only(prof.read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::LocalFolder => {
             let path_str = clean_user_path(&prof.local_backing_path);
@@ -597,22 +895,14 @@ fn build_and_mount_profile(
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
             let share_tag = sanitize_share_tag(&prof.name);
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloFS")
                     .with_read_only(prof.read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Ftp => {
             let (ftp_cfg, share_tag) = build_ftp_config_for_profile(prof, remote_root)?;
@@ -627,22 +917,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloFTP")
                     .with_read_only(effective_read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Smb => {
             let (smb_cfg, share_tag) = build_smb_config_for_profile(prof, remote_root)?;
@@ -657,22 +939,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloSMB")
                     .with_read_only(effective_read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Nfs => {
             let (nfs_cfg, share_tag) = build_nfs_config_for_profile(prof, remote_root)?;
@@ -684,22 +958,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloNFS")
                     .with_read_only(effective_read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::HttpDir => {
             let (http_cfg, share_tag) = build_http_dir_config_for_profile(prof, remote_root)?;
@@ -711,22 +977,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloHTTP")
                     .with_read_only(true),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
         ProfileBackendKind::Sftp => {
             let (sftp_cfg, share_tag) = build_sftp_config_for_profile(prof, remote_root)?;
@@ -741,22 +999,14 @@ fn build_and_mount_profile(
                 let err = e.to_string();
                 tf("err.vfs_init_failed", &[("error", err.as_str())])
             })?;
-            let mut host = FileSystemHost::new(
+            mount_vfs_host(
                 vfs,
                 MountOptions::network("velomount", share_tag)
                     .with_file_system_name("VeloSFTP")
                     .with_read_only(prof.read_only),
+                mp_arg,
+                apply_drive_icon,
             )
-            .map_err(|e| {
-                let err = e.to_string();
-                tf("err.winfsp_host_failed", &[("error", err.as_str())])
-            })?;
-
-            let actual_mp = host.mount(mp_arg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.mount_failed", &[("error", err.as_str())])
-            })?;
-            Ok((actual_mp, Box::new(HostedVfs { host })))
         }
     }
 }

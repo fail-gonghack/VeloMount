@@ -4,14 +4,17 @@
 //! VeloMount lightweight Win32 System Tray & On-Demand Settings GUI executable.
 //!
 //! Usage:
-//!   velomount.exe                # Start in system tray (opens Settings on first run)
-//!   velomount.exe --settings     # Start and open Settings window immediately
+//!   velomount.exe                # Start and open main Dashboard window (stays in tray when closed)
+//!   velomount.exe --minimized    # Start quietly in system tray (used by Windows logon auto-start)
+//!   velomount.exe --settings     # Start (or focus existing instance) and open Dashboard window
+//!   velomount.exe --quit         # Gracefully unmount all drives and exit running tray instance
 //!   velomount.exe --self-test    # Automated E2E verification of DPAPI, Tray, On-Demand GUI, About FLOSS notice, and live mount
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_wnd;
 mod config;
+mod drive_icon;
 mod fluent_ui;
 mod i18n;
 mod manager;
@@ -31,10 +34,10 @@ use manager::{test_profile_connection, MountManager};
 use settings_wnd::{close_settings_if_open, settings_window_hwnd, show_settings_window};
 use tray::{TrayHost, TRAY_HOST_CLASS_NAME};
 use win32_ui::{
-    current_working_set_mib, get_control_text, init_modern_visual_styles_and_dpi, to_wide,
-    CloseHandle, CreateMutexW, DispatchMessageW, FindWindowW, GetLastError, PeekMessageW,
-    PostMessageW, TranslateMessage, ERROR_ALREADY_EXISTS, MSG, WM_APP_SHOW_SETTINGS, WM_CLOSE,
-    WM_QUIT,
+    current_working_set_mib, ensure_startup_minimized_flag, get_control_text,
+    init_modern_visual_styles_and_dpi, to_wide, CloseHandle, CreateMutexW, DispatchMessageW,
+    FindWindowW, GetLastError, PeekMessageW, PostMessageW, TranslateMessage, ERROR_ALREADY_EXISTS,
+    MSG, WM_APP_SHOW_SETTINGS, WM_CLOSE, WM_QUIT,
 };
 
 fn pump_pending_messages() {
@@ -97,7 +100,12 @@ fn run_self_test() -> Result<(), String> {
             .expose(),
         "MySftpSecret#2026"
     );
-    println!("[1/6] Verified Windows DPAPI secret encryption & zero-plaintext JSON persistence");
+    println!("[1/7] Verified Windows DPAPI secret encryption & zero-plaintext JSON persistence");
+
+    let embedded_icon = drive_icon::resolve_current_exe_icon_spec().ok_or_else(|| {
+        String::from("velomount.exe must embed a valid multi-size .ico resource for mounted drive icons")
+    })?;
+    println!("[1b/7] Verified embedded multi-size .ico drive logo resource: {embedded_icon}");
 
     // 2. Create MountManager + TrayHost (never touches user's real %APPDATA% profiles.json)
     let live_prof = DriveProfile {
@@ -277,15 +285,21 @@ fn main() {
         return;
     }
 
-    // Single-instance check: if another VeloMount tray instance is running, pop open its Settings window!
+    let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--tray");
+    let open_settings = !start_minimized || args.iter().any(|a| a == "--settings");
+
+    // Single-instance check: if another VeloMount tray instance is running, pop open its Dashboard window
+    // unless launched silently via `--minimized` (e.g. duplicate Windows startup trigger).
     let mutex_name = to_wide("Local\\VeloMount_Tray_Singleton");
     let mutex_handle = unsafe { CreateMutexW(core::ptr::null(), 0, mutex_name.as_ptr()) };
     if mutex_handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let cls_w = to_wide(TRAY_HOST_CLASS_NAME);
-        let existing_hwnd = unsafe { FindWindowW(cls_w.as_ptr(), core::ptr::null()) };
-        if existing_hwnd != 0 {
-            unsafe {
-                PostMessageW(existing_hwnd, WM_APP_SHOW_SETTINGS, 0, 0);
+        if open_settings {
+            let cls_w = to_wide(TRAY_HOST_CLASS_NAME);
+            let existing_hwnd = unsafe { FindWindowW(cls_w.as_ptr(), core::ptr::null()) };
+            if existing_hwnd != 0 {
+                unsafe {
+                    PostMessageW(existing_hwnd, WM_APP_SHOW_SETTINGS, 0, 0);
+                }
             }
         }
         unsafe {
@@ -295,8 +309,11 @@ fn main() {
     }
 
     init_modern_visual_styles_and_dpi();
+    // Self-heal any orphaned Explorer drive icon registrations left if a prior run crashed.
+    let _ = drive_icon::cleanup_stale_drive_icons();
+    // Ensure pre-v0.1.3 Windows startup entries pass `--minimized` so logon stays unobtrusive.
+    ensure_startup_minimized_flag();
 
-    let open_settings = args.iter().any(|a| a == "--settings");
     let cfg = AppConfig::load_default();
     i18n::set_language_preference(&cfg.language);
     let manager = MountManager::new(cfg);

@@ -26,7 +26,9 @@ use velomount_core::{
     OAuthTokenResult,
 };
 
-use crate::about_wnd::{show_about_window, VELOMOUNT_FEEDBACK_URL};
+use crate::about_wnd::{
+    show_about_window, velomount_file_lock_guide_url, VELOMOUNT_FEEDBACK_URL,
+};
 use crate::config::{
     default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
     SftpAuthKind, TlsTrustKind,
@@ -44,23 +46,23 @@ use crate::manager::{
 };
 use crate::win32_ui::{
     available_drive_letters, catch_wndproc, get_control_text, is_windows_startup_enabled,
-    is_winfsp_missing, pick_folder, pick_open_file, prompt_winfsp_install_guide, scale_dpi,
-    set_control_text, set_edit_cue_banner, set_windows_startup_enabled, shell_open, to_wide,
-    trim_working_set, AdjustWindowRectEx, AppendMenuW, BeginPaint, ClientToScreen,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EnableWindow, EndPaint, GetClientRect, GetDpiForSystem, GetDpiForWindow,
-    GetFocus, GetMessageW, GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW,
-    IntersectClipRect, InvalidateRect, IsWindow, IsZoomed, KillTimer, LoadCursorW, MessageBoxW,
-    PostMessageW, RegisterClassExW, RestoreDC, SaveDC, ScreenToClient, SendMessageW, SetBkColor,
-    SetCursor, SetFocus, SetForegroundWindow, SetTextColor, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackMouseEvent, TrackPopupMenu, TranslateMessage, UpdateWindow,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
-    ES_WANTRETURN, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTSYSMENU, IDC_ARROW, IDC_HAND, IDYES,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_STRING, MSG,
-    NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TRACKMOUSEEVENT, WM_ACTIVATE, WM_APP_OAUTH_DONE,
+    is_winfsp_missing, pick_folder, pick_open_file, pick_open_json_file, pick_save_json_file,
+    prompt_winfsp_install_guide, scale_dpi, set_control_text, set_edit_cue_banner,
+    set_windows_startup_enabled, shell_open, to_wide, trim_working_set, AdjustWindowRectEx,
+    AppendMenuW, BeginPaint, ClientToScreen, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EnableWindow, EndPaint, GetClientRect,
+    GetDpiForSystem, GetDpiForWindow, GetFocus, GetMessageW, GetModuleHandleW, GetSystemMetrics,
+    GetWindowLongPtrW, IntersectClipRect, InvalidateRect, IsWindow, IsZoomed, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, RestoreDC, SaveDC, ScreenToClient,
+    SendMessageW, SetBkColor, SetCursor, SetFocus, SetForegroundWindow, SetTextColor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackMouseEvent, TrackPopupMenu, TranslateMessage,
+    UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, HTCAPTION, HTCLIENT, HTSYSMENU, IDC_ARROW, IDC_HAND,
+    IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TRACKMOUSEEVENT, WM_ACTIVATE, WM_APP_OAUTH_DONE,
     WM_APP_TEST_CONN_DONE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
     WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE,
@@ -195,6 +197,7 @@ enum HotSpot {
     // Dashboard view hotspots
     DashAddDrive,
     DashEmptyAddDrive,
+    DashTools,
     DashOpenFeedback,
     DashOpenAbout,
     DashRowMount(usize),
@@ -226,6 +229,8 @@ enum HotSpot {
     BtnOAuthLogin,
     ToggleAutoMount,
     ToggleReadOnly,
+    ToggleFileLock,
+    BtnFileLockHelp,
     AccordionAdvanced,
     ToggleBackendOpt,
     BtnBackendOptHelp,
@@ -299,6 +304,8 @@ struct EditLayoutPlan {
     rc_opts_card: RECT,
     rc_toggle_automount: RECT,
     rc_toggle_readonly: RECT,
+    rc_help_filelock: RECT,
+    rc_toggle_filelock: RECT,
 
     rc_adv_card: RECT,
     rc_adv_header: RECT,
@@ -312,6 +319,7 @@ struct DashLayoutPlan {
     rc_caption_min: RECT,
     rc_caption_close: RECT,
     rc_btn_add: RECT,
+    rc_btn_tools: RECT,
     rc_btn_feedback: RECT,
     rc_btn_about: RECT,
     rc_banner: Option<(RECT, RECT)>,
@@ -351,6 +359,7 @@ struct SettingsState {
     val_notifications: bool,
     val_automount: bool,
     val_readonly: bool,
+    val_file_lock: bool,
     val_backend_opt: bool,
     advanced_open: bool,
 
@@ -603,6 +612,7 @@ fn create_settings_window_inner(
         val_notifications: true,
         val_automount: false,
         val_readonly: false,
+        val_file_lock: false,
         val_backend_opt: false,
         advanced_open: false,
         hovered: None,
@@ -823,6 +833,7 @@ impl SettingsState {
 
         self.val_automount = prof.auto_mount;
         self.val_readonly = prof.read_only;
+        self.val_file_lock = prof.file_lock_enabled;
 
         set_control_text(self.ed_chunk_mib, &prof.chunk_size_mib.to_string());
         set_control_text(self.ed_cache_mib, &prof.max_cache_mib.to_string());
@@ -1347,9 +1358,10 @@ impl SettingsState {
         let d = self.effective_dpi();
         let rc_caption_min = rect_dpi(688, 0, 46, TITLEBAR_H, d);
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
-        let rc_btn_add = rect_dpi(354, 7, 124, 28, d);
-        let rc_btn_feedback = rect_dpi(484, 7, 98, 28, d);
-        let rc_btn_about = rect_dpi(586, 7, 84, 28, d);
+        let rc_btn_add = rect_dpi(270, 7, 124, 28, d);
+        let rc_btn_tools = rect_dpi(400, 7, 82, 28, d);
+        let rc_btn_feedback = rect_dpi(486, 7, 98, 28, d);
+        let rc_btn_about = rect_dpi(588, 7, 84, 28, d);
 
         let (rc_banner, list_top_l) = if self.banner.is_some() {
             (
@@ -1394,6 +1406,7 @@ impl SettingsState {
             rc_caption_min,
             rc_caption_close,
             rc_btn_add,
+            rc_btn_tools,
             rc_btn_feedback,
             rc_btn_about,
             rc_banner,
@@ -1772,11 +1785,13 @@ impl SettingsState {
 
         let rc_conn_card = rect_dpi(22, card1_top, 736, cur_y - card1_top, d);
 
-        // Card 2: Mount Options (Auto-mount | Read-only protection)
+        // Card 2: Mount Options (Auto-mount | Read-only protection | Shared file lock)
         cur_y += 8;
         let rc_opts_card = rect_dpi(22, cur_y, 736, 42, d);
-        let rc_toggle_automount = rect_dpi(330, cur_y + 11, 40, 20, d);
-        let rc_toggle_readonly = rect_dpi(700, cur_y + 11, 40, 20, d);
+        let rc_toggle_automount = rect_dpi(214, cur_y + 11, 40, 20, d);
+        let rc_toggle_readonly = rect_dpi(458, cur_y + 11, 40, 20, d);
+        let rc_help_filelock = rect_dpi(672, cur_y + 9, 24, 24, d);
+        let rc_toggle_filelock = rect_dpi(702, cur_y + 11, 40, 20, d);
         cur_y += 50;
 
         // Card 3: Collapsible Advanced Expander
@@ -1961,6 +1976,8 @@ impl SettingsState {
             rc_opts_card,
             rc_toggle_automount,
             rc_toggle_readonly,
+            rc_help_filelock,
+            rc_toggle_filelock,
             rc_adv_card,
             rc_adv_header,
             adv_opt_switch,
@@ -2066,6 +2083,9 @@ impl SettingsState {
                 if pt_in_rect(plan.rc_btn_add, x, y) {
                     return Some(HotSpot::DashAddDrive);
                 }
+                if pt_in_rect(plan.rc_btn_tools, x, y) {
+                    return Some(HotSpot::DashTools);
+                }
                 if pt_in_rect(plan.rc_btn_feedback, x, y) {
                     return Some(HotSpot::DashOpenFeedback);
                 }
@@ -2160,6 +2180,12 @@ impl SettingsState {
                 }
                 if pt_in_rect(plan.rc_toggle_readonly, x, y) {
                     return Some(HotSpot::ToggleReadOnly);
+                }
+                if pt_in_rect(plan.rc_help_filelock, x, y) {
+                    return Some(HotSpot::BtnFileLockHelp);
+                }
+                if pt_in_rect(plan.rc_toggle_filelock, x, y) {
+                    return Some(HotSpot::ToggleFileLock);
                 }
                 if pt_in_rect(plan.rc_adv_header, x, y) {
                     return Some(HotSpot::AccordionAdvanced);
@@ -2342,6 +2368,19 @@ impl SettingsState {
             true,
             &self.fonts,
             true,
+            p,
+            d,
+        );
+        cv.draw_icon_text_button(
+            plan.rc_btn_tools,
+            ICON_SETTINGS,
+            t("dash.tools"),
+            ButtonStyle::Ghost,
+            self.hovered == Some(HotSpot::DashTools),
+            self.pressed == Some(HotSpot::DashTools),
+            true,
+            &self.fonts,
+            false,
             p,
             d,
         );
@@ -2547,13 +2586,29 @@ impl SettingsState {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
 
-                // Second line: Endpoint + Live Status
+                // Second line: Endpoint + Live Status (including active staged upload count)
                 let ep_summary = format_profile_endpoint_summary(prof);
                 let (sub_line, sub_col) = match st {
-                    MountState::Mounted { .. } => (
-                        tf("dash.status_connected", &[("endpoint", ep_summary.as_str())]),
-                        p.text_secondary,
-                    ),
+                    MountState::Mounted { .. } => {
+                        let pending_up = self.manager.profile_pending_uploads(&prof.id);
+                        if pending_up > 0 {
+                            (
+                                tf(
+                                    "dash.status_connected_uploading",
+                                    &[
+                                        ("count", &pending_up.to_string()),
+                                        ("endpoint", ep_summary.as_str()),
+                                    ],
+                                ),
+                                p.warning_text,
+                            )
+                        } else {
+                            (
+                                tf("dash.status_connected", &[("endpoint", ep_summary.as_str())]),
+                                p.text_secondary,
+                            )
+                        }
+                    }
                     MountState::Connecting => (
                         tf(
                             "dash.status_connecting",
@@ -2943,11 +2998,11 @@ impl SettingsState {
             }
         }
 
-        // Card 2 contents: Auto-Mount | Read-Only Protection
+        // Card 2 contents: Auto-Mount | Read-Only Protection | Shared File Lock
         let oy = plan.rc_opts_card.top;
         let oh = plan.rc_opts_card.bottom - oy;
         cv.draw_text(
-            rect(scale_dpi(40, d), oy, scale_dpi(280, d), oh),
+            rect(scale_dpi(36, d), oy, scale_dpi(174, d), oh),
             t("edit.opt.auto_mount"),
             self.fonts.body,
             p.text_primary,
@@ -2962,13 +3017,13 @@ impl SettingsState {
             d,
         );
         cv.draw_vline(
-            scale_dpi(390, d),
+            scale_dpi(266, d),
             oy + scale_dpi(9, d),
             oy + oh - scale_dpi(9, d),
             p.border_divider,
         );
         cv.draw_text(
-            rect(scale_dpi(410, d), oy, scale_dpi(280, d), oh),
+            rect(scale_dpi(280, d), oy, scale_dpi(174, d), oh),
             t("edit.opt.read_only"),
             self.fonts.body,
             p.text_primary,
@@ -2979,6 +3034,43 @@ impl SettingsState {
             self.val_readonly,
             self.hovered == Some(HotSpot::ToggleReadOnly),
             true,
+            p,
+            d,
+        );
+        cv.draw_vline(
+            scale_dpi(512, d),
+            oy + scale_dpi(9, d),
+            oy + oh - scale_dpi(9, d),
+            p.border_divider,
+        );
+        let lock_enabled_ui = !self.val_readonly && cur_kind != ProfileBackendKind::HttpDir;
+        cv.draw_text(
+            rect(scale_dpi(526, d), oy, scale_dpi(142, d), oh),
+            t("edit.opt.file_lock"),
+            self.fonts.body,
+            if lock_enabled_ui {
+                p.text_primary
+            } else {
+                p.text_muted
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        cv.draw_button(
+            plan.rc_help_filelock,
+            "?",
+            ButtonStyle::Secondary,
+            self.hovered == Some(HotSpot::BtnFileLockHelp),
+            self.pressed == Some(HotSpot::BtnFileLockHelp),
+            true,
+            self.fonts.caption_bold,
+            p,
+            d,
+        );
+        cv.draw_toggle_switch(
+            plan.rc_toggle_filelock,
+            self.val_file_lock && lock_enabled_ui,
+            self.hovered == Some(HotSpot::ToggleFileLock),
+            lock_enabled_ui,
             p,
             d,
         );
@@ -3118,6 +3210,124 @@ impl SettingsState {
 
     // ─── Dropdown Popup & Interaction Dispatch ────────────────────────────
 
+    fn show_dashboard_tools_menu(&mut self, hwnd: isize) {
+        let plan = self.compute_dashboard_layout();
+        let hmenu = unsafe { CreatePopupMenu() };
+        if hmenu == 0 {
+            return;
+        }
+        let w_export = to_wide(t("dash.tools.export"));
+        let w_import = to_wide(t("dash.tools.import"));
+        let cur_owner = self.manager.effective_lock_owner_label();
+        let w_owner = to_wide(&tf("dash.tools.lock_name", &[("owner", cur_owner.as_str())]));
+        unsafe {
+            AppendMenuW(hmenu, MF_STRING, 1, w_export.as_ptr());
+            AppendMenuW(hmenu, MF_STRING, 2, w_import.as_ptr());
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
+            AppendMenuW(hmenu, MF_STRING, 3, w_owner.as_ptr());
+        }
+        let mut pt = POINT {
+            x: plan.rc_btn_tools.left,
+            y: plan.rc_btn_tools.bottom + 2,
+        };
+        unsafe {
+            ClientToScreen(hwnd, &mut pt);
+        }
+        let chosen = unsafe {
+            TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                core::ptr::null(),
+            )
+        } as usize;
+        unsafe {
+            DestroyMenu(hmenu);
+        }
+
+        match chosen {
+            1 => {
+                if self.rows.is_empty() {
+                    self.set_banner(BannerKind::Warning, t("banner.export_empty"), 6);
+                    return;
+                }
+                if let Some(path) = pick_save_json_file(
+                    hwnd,
+                    t("modal.export_profiles_title"),
+                    "velomount-profiles.json",
+                ) {
+                    match self.manager.export_profiles_to_file(&path) {
+                        Ok(n) => self.set_banner(
+                            BannerKind::Success,
+                            tf("banner.export_success", &[("count", &n.to_string())]),
+                            8,
+                        ),
+                        Err(e) => self.set_banner(
+                            BannerKind::Error,
+                            tf("banner.export_failed", &[("error", e.as_str())]),
+                            10,
+                        ),
+                    }
+                }
+            }
+            2 => {
+                if let Some(path) = pick_open_json_file(hwnd, t("modal.import_profiles_title")) {
+                    match self.manager.import_profiles_from_file(&path) {
+                        Ok(0) => self.set_banner(BannerKind::Warning, t("banner.import_empty"), 6),
+                        Ok(n) => {
+                            self.rows = self.manager.snapshot();
+                            self.set_banner(
+                                BannerKind::Success,
+                                tf("banner.import_success", &[("count", &n.to_string())]),
+                                10,
+                            );
+                        }
+                        Err(e) => self.set_banner(
+                            BannerKind::Error,
+                            tf("banner.import_failed", &[("error", e.as_str())]),
+                            10,
+                        ),
+                    }
+                }
+            }
+            3 => {
+                let current_custom = self.manager.lock_owner_name();
+                if let Some(new_name) = prompt_text_modal(
+                    hwnd,
+                    self.app_icon,
+                    t("modal.lock_owner_title"),
+                    t("modal.lock_owner_hint"),
+                    &current_custom,
+                ) {
+                    let trimmed = new_name.trim().to_string();
+                    match self.manager.set_lock_owner_name(&trimmed) {
+                        Ok(()) => {
+                            if trimmed.is_empty() {
+                                let fallback = self.manager.effective_lock_owner_label();
+                                self.set_banner(
+                                    BannerKind::Success,
+                                    tf("banner.lock_owner_reset", &[("owner", fallback.as_str())]),
+                                    8,
+                                );
+                            } else {
+                                self.set_banner(
+                                    BannerKind::Success,
+                                    tf("banner.lock_owner_saved", &[("owner", trimmed.as_str())]),
+                                    8,
+                                );
+                            }
+                        }
+                        Err(e) => self.set_banner(BannerKind::Error, e, 10),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn open_dropdown_menu(
         &self,
         hwnd: isize,
@@ -3184,6 +3394,9 @@ impl SettingsState {
             // ─── Dashboard Actions ───────────────────────────────────────
             HotSpot::DashAddDrive | HotSpot::DashEmptyAddDrive => {
                 self.enter_edit_profile(DriveProfile::default(), true);
+            }
+            HotSpot::DashTools => {
+                self.show_dashboard_tools_menu(hwnd);
             }
             HotSpot::DashOpenFeedback => {
                 shell_open(VELOMOUNT_FEEDBACK_URL);
@@ -3310,6 +3523,21 @@ impl SettingsState {
             }
             HotSpot::ToggleReadOnly => {
                 self.val_readonly = !self.val_readonly;
+            }
+            HotSpot::ToggleFileLock => {
+                if !self.val_readonly && self.current_backend() != ProfileBackendKind::HttpDir {
+                    self.val_file_lock = !self.val_file_lock;
+                }
+            }
+            HotSpot::BtnFileLockHelp => {
+                let body = format!(
+                    "{}\n\n{}",
+                    t("help.file_lock.body"),
+                    t("help.file_lock.open_guide")
+                );
+                if ask_yes_no_info(hwnd, &body, t("help.file_lock.title")) {
+                    shell_open(&velomount_file_lock_guide_url(None));
+                }
             }
             HotSpot::AccordionAdvanced => {
                 self.advanced_open = !self.advanced_open;
@@ -3590,6 +3818,7 @@ impl SettingsState {
         p.volume_label = get_control_text(self.ed_label).trim().to_string();
         p.auto_mount = self.val_automount;
         p.read_only = self.val_readonly;
+        p.file_lock_enabled = self.val_file_lock && !self.val_readonly && p.backend_kind != ProfileBackendKind::HttpDir;
 
         self.capture_current_backend_fields_into(&mut p);
 
@@ -4336,6 +4565,27 @@ fn prompt_secret_modal(
     description: &str,
     require_pem_header: bool,
 ) -> Option<String> {
+    prompt_modal_inner(owner_hwnd, app_icon, title, description, require_pem_header, "")
+}
+
+fn prompt_text_modal(
+    owner_hwnd: isize,
+    app_icon: isize,
+    title: &str,
+    description: &str,
+    initial_text: &str,
+) -> Option<String> {
+    prompt_modal_inner(owner_hwnd, app_icon, title, description, false, initial_text)
+}
+
+fn prompt_modal_inner(
+    owner_hwnd: isize,
+    app_icon: isize,
+    title: &str,
+    description: &str,
+    require_pem_header: bool,
+    initial_text: &str,
+) -> Option<String> {
     let h_inst = unsafe { GetModuleHandleW(core::ptr::null()) };
     let cls_w = to_wide(SECRET_MODAL_CLASS);
 
@@ -4440,6 +4690,9 @@ fn prompt_secret_modal(
     if ed_text != 0 {
         unsafe {
             SendMessageW(ed_text, WM_SETFONT, fonts.body as usize, 1);
+        }
+        if !initial_text.is_empty() {
+            set_control_text(ed_text, initial_text);
         }
     }
 
@@ -4706,6 +4959,7 @@ mod tests {
 
     #[test]
     fn dashboard_and_edit_view_align_cleanly_across_all_backends_banner_and_accordion_states() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
         let prev_lang = crate::i18n::current_preference();
         init_modern_visual_styles_and_dpi();
         let manager = MountManager::new(AppConfig::default());
@@ -4726,8 +4980,11 @@ mod tests {
         assert_eq!(crc.right, scale_dpi(CLIENT_W, d));
         assert_eq!(crc.bottom, scale_dpi(CLIENT_H, d));
         assert_eq!(st.hit_test_nc_zone(scale_dpi(20, d), scale_dpi(20, d)), HTSYSMENU);
-        assert_eq!(st.hit_test_nc_zone(scale_dpi(320, d), scale_dpi(20, d)), HTCAPTION);
-        assert_eq!(st.hit_test_nc_zone(scale_dpi(520, d), scale_dpi(20, d)), HTCLIENT); // + Add Drive
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(90, d), scale_dpi(20, d)), HTCAPTION); // Title area drag
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(258, d), scale_dpi(20, d)), HTCAPTION); // Open drag gap
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(320, d), scale_dpi(20, d)), HTCLIENT); // + Add Drive
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(440, d), scale_dpi(20, d)), HTCLIENT); // Tools menu
+        assert_eq!(st.hit_test_nc_zone(scale_dpi(520, d), scale_dpi(20, d)), HTCLIENT); // Feedback
         assert_eq!(st.hit_test_nc_zone(scale_dpi(710, d), scale_dpi(20, d)), HTCLIENT); // Minimize `—`
         assert_eq!(st.hit_test_nc_zone(scale_dpi(756, d), scale_dpi(20, d)), HTCLIENT); // Close `✕`
 
@@ -4736,7 +4993,8 @@ mod tests {
         assert!(!is_ctrl_visible(st.ed_name));
         assert!(!is_ctrl_visible(st.ed_host));
         let dash = st.compute_dashboard_layout();
-        assert!(!rects_overlap(dash.rc_btn_add, dash.rc_btn_feedback));
+        assert!(!rects_overlap(dash.rc_btn_add, dash.rc_btn_tools));
+        assert!(!rects_overlap(dash.rc_btn_tools, dash.rc_btn_feedback));
         assert!(!rects_overlap(dash.rc_btn_feedback, dash.rc_btn_about));
         assert!(!rects_overlap(dash.rc_toggle_startup, dash.rc_toggle_notifs));
         assert!(!rects_overlap(dash.rc_toggle_notifs, dash.rc_lang_dropdown));
@@ -4814,6 +5072,7 @@ mod tests {
 
     #[test]
     fn all_localized_buttons_and_labels_fit_without_clipping() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
         let prev_lang = crate::i18n::current_preference();
         init_modern_visual_styles_and_dpi();
         let manager = MountManager::new(AppConfig::default());
@@ -4857,6 +5116,7 @@ mod tests {
 
             // Dashboard header & empty state
             check_icon_btn_fits(loc.code, dash.rc_btn_add, t("dash.add_drive"), true);
+            check_icon_btn_fits(loc.code, dash.rc_btn_tools, t("dash.tools"), false);
             check_icon_btn_fits(loc.code, dash.rc_btn_feedback, t("dash.feedback"), false);
             check_icon_btn_fits(loc.code, dash.rc_btn_about, t("dash.about"), false);
             check_text_fits(
@@ -4946,8 +5206,11 @@ mod tests {
             check_text_fits(loc.code, rect_dpi(538, 567, 130, 32, d), t("common.save_changes"), st.fonts.body_bold, 8);
             check_text_fits(loc.code, rect_dpi(676, 567, 82, 32, d), t("common.back"), st.fonts.body, 8);
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
-            check_text_fits(loc.code, rect_dpi(40, 0, 280, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
-            check_text_fits(loc.code, rect_dpi(410, 0, 280, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(36, 0, 174, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(280, 0, 174, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(526, 0, 142, 42, d), t("edit.opt.file_lock"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(368, 23, 122, 26, d), t("about.btn_check_update"), st.fonts.caption_bold, 8);
+            check_text_fits(loc.code, rect_dpi(368, 23, 122, 26, d), t("about.btn_checking_update"), st.fonts.caption_bold, 8);
             check_text_fits(loc.code, rect_dpi(18, 292, 134, 34, d), t("about.btn_velomount_github"), st.fonts.body, 8);
             check_text_fits(loc.code, rect_dpi(158, 292, 118, 34, d), t("about.btn_feedback"), st.fonts.body, 8);
             check_text_fits(loc.code, rect_dpi(282, 292, 116, 34, d), t("about.btn_github"), st.fonts.body, 8);

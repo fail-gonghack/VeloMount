@@ -653,6 +653,7 @@ impl StorageBackend for NfsBackend {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 }
             }))
         })
@@ -688,6 +689,7 @@ impl StorageBackend for NfsBackend {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 }
             }))
         })
@@ -754,6 +756,7 @@ impl StorageBackend for NfsBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     })
                 }
             }
@@ -1244,6 +1247,7 @@ fn read_fattr3(r: &mut XdrReader<'_>) -> BackendResult<RemoteMetadata> {
         creation_time: nfstime3_to_filetime(csec, cnsec),
         last_access_time: nfstime3_to_filetime(asec, ansec),
         last_write_time: nfstime3_to_filetime(msec, mnsec),
+        etag: None,
     })
 }
 

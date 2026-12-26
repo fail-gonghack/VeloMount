@@ -681,6 +681,7 @@ impl StorageBackend for FtpBackend {
                 creation_time: now,
                 last_access_time: now,
                 last_write_time: now,
+                etag: None,
             });
         }
         let full_path = self.resolve_path(rel_path)?;
@@ -709,6 +710,7 @@ impl StorageBackend for FtpBackend {
                             creation_time: mtime,
                             last_access_time: mtime,
                             last_write_time: mtime,
+                            etag: None,
                         });
                     }
                 }
@@ -731,6 +733,7 @@ impl StorageBackend for FtpBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     });
                 }
 
@@ -980,6 +983,7 @@ impl StorageBackend for FtpBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     });
                 }
                 Err(MetaAttemptErr::Fatal(map_ftp_code(
@@ -1237,6 +1241,7 @@ impl StorageBackend for FtpBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     })
                 }
                 .await;
@@ -1420,6 +1425,7 @@ fn parse_mlsd_line(line: &str) -> Option<(String, RemoteMetadata)> {
             creation_time: mtime,
             last_access_time: mtime,
             last_write_time: mtime,
+            etag: None,
         },
     ))
 }
@@ -1459,6 +1465,7 @@ fn parse_list_line(line: &str) -> Option<(String, RemoteMetadata)> {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 },
             ));
         } else {
@@ -1474,6 +1481,7 @@ fn parse_list_line(line: &str) -> Option<(String, RemoteMetadata)> {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 },
             ));
         }
@@ -1519,6 +1527,7 @@ fn parse_list_line(line: &str) -> Option<(String, RemoteMetadata)> {
             creation_time: now,
             last_access_time: now,
             last_write_time: now,
+            etag: None,
         },
     ))
 }

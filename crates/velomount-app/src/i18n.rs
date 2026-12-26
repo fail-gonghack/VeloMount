@@ -198,6 +198,12 @@ pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_ui_locale_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -263,6 +269,7 @@ mod tests {
 
     #[test]
     fn switching_language_and_fallback_work_cleanly() {
+        let _guard = test_ui_locale_lock();
         let prev = current_preference();
 
         assert_eq!(set_language_preference("en"), "en");

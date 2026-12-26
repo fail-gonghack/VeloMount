@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winfsp_dl::now_filetime;
 
@@ -31,6 +31,95 @@ static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Callback invoked when a background staged upload fails (`(remote_rel_path, error)`).
 pub type UploadErrorHook = Arc<dyn Fn(&str, &BackendError) + Send + Sync>;
 
+/// Callback invoked when a remote conflict or lock prevents overwriting the original file
+/// and VeloMount preserves the user's edits as a conflict backup copy:
+/// `(original_remote_path, backup_remote_path, reason)`.
+pub type UploadConflictHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// Callback returning the active protocol lock token owned by this client for `canonical_path`,
+/// if any (e.g. RFC 4918 WebDAV `opaquelocktoken:...` for `If` headers).
+pub type LockTokenLookupHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Callback invoked whenever a background upload settles (uploaded, conflict-backed-up, or failed)
+/// so deferred file locks can be released promptly after upload completion.
+pub type UploadFinishedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Returns a filesystem-safe host label used when naming conflict backup copies.
+pub fn default_conflict_host_tag() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| String::from("PC"));
+    sanitize_filename_tag(&raw)
+}
+
+fn sanitize_filename_tag(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(32));
+    for ch in raw.trim().chars() {
+        if out.len() >= 32 {
+            break;
+        }
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c == ' ' || c == '.' || c == '-');
+    if trimmed.is_empty() {
+        String::from("PC")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a conflict backup path preserving parent directory and file extension, e.g.
+/// `"/Docs/Report.xlsx"` -> `"/Docs/Report (conflict - OFFICE-PC - 20261226-143012).xlsx"`.
+pub fn build_conflict_copy_path(remote_path: &str, host_tag: &str) -> String {
+    let norm = normalize_rel_path(remote_path);
+    let (parent, leaf) = split_parent_and_leaf(&norm).unwrap_or(("/", "file"));
+    let host = sanitize_filename_tag(host_tag);
+    let stamp = current_utc_stamp();
+
+    let (stem, ext) = match leaf.rfind('.') {
+        Some(idx) if idx > 0 => (&leaf[..idx], &leaf[idx..]),
+        _ => (leaf, ""),
+    };
+    let backup_leaf = format!("{stem} (conflict - {host} - {stamp}){ext}");
+    if parent == "/" {
+        format!("/{backup_leaf}")
+    } else {
+        format!("{parent}/{backup_leaf}")
+    }
+}
+
+fn current_utc_stamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Civil date conversion (Howard Hinnant's algorithm, zero external dependencies)
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}")
+}
+
 /// Configuration for `StagingManager`.
 #[derive(Clone)]
 pub struct StagingConfig {
@@ -40,8 +129,17 @@ pub struct StagingConfig {
     pub upload_workers: usize,
     /// Hard upper bound on total concurrent staged bytes on local disk (default: 2 GiB).
     pub max_staging_bytes: u64,
+    /// When `true` (default), uploads verify remote ETag (`If-Match`) or pre-upload metadata
+    /// and save conflicting edits as a sibling conflict backup copy instead of silently overwriting.
+    pub conflict_protection: bool,
+    /// Short host identifier embedded in conflict backup filenames.
+    pub conflict_host_tag: String,
     /// Optional hook invoked whenever a background staged upload fails (e.g. for tray notifications).
     pub on_upload_error: Option<UploadErrorHook>,
+    /// Optional hook invoked whenever a conflict backup copy is saved instead of overwriting.
+    pub on_upload_conflict: Option<UploadConflictHook>,
+    /// Optional callback supplying owned protocol lock tokens for `put_staged_file_conditional`.
+    pub lock_token_lookup: Option<LockTokenLookupHook>,
 }
 
 impl fmt::Debug for StagingConfig {
@@ -50,7 +148,11 @@ impl fmt::Debug for StagingConfig {
             .field("staging_dir", &self.staging_dir)
             .field("upload_workers", &self.upload_workers)
             .field("max_staging_bytes", &self.max_staging_bytes)
+            .field("conflict_protection", &self.conflict_protection)
+            .field("conflict_host_tag", &self.conflict_host_tag)
             .field("has_upload_error_hook", &self.on_upload_error.is_some())
+            .field("has_upload_conflict_hook", &self.on_upload_conflict.is_some())
+            .field("has_lock_token_lookup", &self.lock_token_lookup.is_some())
             .finish()
     }
 }
@@ -61,7 +163,11 @@ impl Default for StagingConfig {
             staging_dir: None,
             upload_workers: 2,
             max_staging_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB ceiling
+            conflict_protection: true,
+            conflict_host_tag: default_conflict_host_tag(),
             on_upload_error: None,
+            on_upload_conflict: None,
+            lock_token_lookup: None,
         }
     }
 }
@@ -76,6 +182,11 @@ struct StagedState {
     dirty_generation: u64,
     uploaded_generation: u64,
     exists_on_remote: bool,
+    /// Remote metadata fingerprint captured before local modification for `If-Match` / conflict check.
+    base_etag: Option<String>,
+    base_mtime: Option<u64>,
+    base_size: Option<u64>,
+    base_captured: bool,
     uploading: bool,
     deleted: bool,
 }
@@ -86,6 +197,12 @@ struct StagedEntry {
 
 struct UploadTask {
     file_id: u64,
+}
+
+enum UploadOutcome {
+    Uploaded(RemoteMetadata),
+    ConflictBackedUp,
+    Failed(BackendError),
 }
 
 struct StagingCore<B: StorageBackend> {
@@ -99,9 +216,15 @@ struct StagingCore<B: StorageBackend> {
     active_or_queued_uploads: Mutex<usize>,
     idle_cvar: Condvar,
     upload_tx: Mutex<Option<Sender<UploadTask>>>,
+    conflict_protection: bool,
+    conflict_host_tag: String,
     on_upload_error: Option<UploadErrorHook>,
+    on_upload_conflict: Option<UploadConflictHook>,
+    lock_token_lookup: Mutex<Option<LockTokenLookupHook>>,
+    on_upload_finished: Mutex<Option<UploadFinishedHook>>,
     completed_uploads: AtomicUsize,
     failed_uploads: AtomicUsize,
+    conflict_backups: AtomicUsize,
 }
 
 /// Manages local staging files and background upload workers for `StageAndUpload` remotes.
@@ -144,9 +267,19 @@ impl<B: StorageBackend> StagingManager<B> {
             active_or_queued_uploads: Mutex::new(0),
             idle_cvar: Condvar::new(),
             upload_tx: Mutex::new(Some(tx)),
+            conflict_protection: config.conflict_protection,
+            conflict_host_tag: if config.conflict_host_tag.trim().is_empty() {
+                default_conflict_host_tag()
+            } else {
+                config.conflict_host_tag
+            },
             on_upload_error: config.on_upload_error,
+            on_upload_conflict: config.on_upload_conflict,
+            lock_token_lookup: Mutex::new(config.lock_token_lookup),
+            on_upload_finished: Mutex::new(None),
             completed_uploads: AtomicUsize::new(0),
             failed_uploads: AtomicUsize::new(0),
+            conflict_backups: AtomicUsize::new(0),
         });
 
         let mut workers = Vec::new();
@@ -173,6 +306,92 @@ impl<B: StorageBackend> StagingManager<B> {
             self.core.completed_uploads.load(Ordering::Relaxed),
             self.core.failed_uploads.load(Ordering::Relaxed),
         )
+    }
+
+    /// Number of conflicting uploads preserved as sibling conflict backup copies.
+    pub fn conflict_backup_count(&self) -> usize {
+        self.core.conflict_backups.load(Ordering::Relaxed)
+    }
+
+    /// Registers a lock-token lookup callback so staged uploads attach owned protocol lock tokens.
+    pub fn set_lock_token_lookup(&self, hook: LockTokenLookupHook) {
+        *self
+            .core
+            .lock_token_lookup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Registers a callback invoked when a staged file's background upload finishes with no more
+    /// pending dirty generations (so deferred file locks can be unlocked immediately).
+    pub fn set_on_upload_finished(&self, hook: UploadFinishedHook) {
+        *self
+            .core
+            .on_upload_finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Immediately schedules a background upload for `file_id` even if writer handles remain open
+    /// (used for collaborative application lock files like MS Office `~$*` so sibling PCs observe them promptly).
+    pub fn schedule_immediate_upload(&self, file_id: u64) {
+        let opt = self
+            .core
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&file_id)
+            .cloned();
+        let Some(entry) = opt else {
+            return;
+        };
+        let should_enqueue = {
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.deleted && st.dirty_generation > st.uploaded_generation && !st.uploading {
+                st.uploading = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_enqueue {
+            self.enqueue_upload(file_id, &entry);
+        }
+    }
+
+    /// Returns `true` if `file_id` still has an un-uploaded dirty generation or an in-flight upload.
+    pub fn has_pending_upload(&self, file_id: u64) -> bool {
+        let opt = self
+            .core
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&file_id)
+            .cloned();
+        let Some(entry) = opt else {
+            return false;
+        };
+        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.deleted && (st.uploading || st.dirty_generation > st.uploaded_generation)
+    }
+
+    /// Returns the number of staged files currently uploading or waiting to upload.
+    pub fn pending_upload_count(&self) -> usize {
+        let entries: Vec<Arc<StagedEntry>> = self
+            .core
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        entries
+            .into_iter()
+            .filter(|entry| {
+                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                !st.deleted && (st.uploading || st.dirty_generation > st.uploaded_generation)
+            })
+            .count()
     }
 
     /// Returns `(staged_size, staged_last_write_time)` if `file_id` has an active staged copy.
@@ -267,6 +486,7 @@ impl<B: StorageBackend> StagingManager<B> {
                         creation_time: st.last_write_time,
                         last_access_time: st.last_write_time,
                         last_write_time: st.last_write_time,
+                        etag: st.base_etag.clone(),
                     },
                 ));
             }
@@ -302,6 +522,7 @@ impl<B: StorageBackend> StagingManager<B> {
                             creation_time: st.last_write_time,
                             last_access_time: st.last_write_time,
                             last_write_time: st.last_write_time,
+                            etag: st.base_etag.clone(),
                         },
                     ));
                 }
@@ -327,6 +548,10 @@ impl<B: StorageBackend> StagingManager<B> {
                 dirty_generation: 1,
                 uploaded_generation: 0,
                 exists_on_remote: false,
+                base_etag: None,
+                base_mtime: None,
+                base_size: None,
+                base_captured: false,
                 uploading: false,
                 deleted: false,
             }),
@@ -345,11 +570,13 @@ impl<B: StorageBackend> StagingManager<B> {
         &self,
         file_id: u64,
         canonical_path: &str,
+        base_md: Option<&RemoteMetadata>,
         opened_already_counted: bool,
     ) -> BackendResult<u64> {
         let entry = self.get_or_init_hydrated(
             file_id,
             canonical_path,
+            base_md,
             0,
             true,
             opened_already_counted,
@@ -414,7 +641,7 @@ impl<B: StorageBackend> StagingManager<B> {
         &self,
         file_id: u64,
         canonical_path: &str,
-        remote_size: u64,
+        base_md: &RemoteMetadata,
         offset: u64,
         write_to_eof: bool,
         constrained_io: bool,
@@ -430,7 +657,8 @@ impl<B: StorageBackend> StagingManager<B> {
         let entry = self.get_or_init_hydrated(
             file_id,
             canonical_path,
-            remote_size,
+            Some(base_md),
+            base_md.size,
             false,
             opened_already_counted,
         )?;
@@ -482,7 +710,7 @@ impl<B: StorageBackend> StagingManager<B> {
         &self,
         file_id: u64,
         canonical_path: &str,
-        remote_size: u64,
+        base_md: &RemoteMetadata,
         new_size: u64,
         opened_already_counted: bool,
     ) -> BackendResult<(u64, u64, bool)> {
@@ -495,7 +723,8 @@ impl<B: StorageBackend> StagingManager<B> {
         let entry = self.get_or_init_hydrated(
             file_id,
             canonical_path,
-            remote_size,
+            Some(base_md),
+            base_md.size,
             false,
             opened_already_counted,
         )?;
@@ -607,7 +836,7 @@ impl<B: StorageBackend> StagingManager<B> {
             return Ok(());
         };
 
-        let (gen_to_upload, remote_path, snap_path, snap_size) = {
+        let (gen_to_upload, remote_path, snap_path, snap_size, exists_remote, base_etag, base_mtime, base_size, base_captured) = {
             let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.deleted || st.dirty_generation <= st.uploaded_generation {
                 return Ok(());
@@ -622,26 +851,56 @@ impl<B: StorageBackend> StagingManager<B> {
                 st.canonical_path.clone(),
                 snap,
                 st.size,
+                st.exists_on_remote,
+                st.base_etag.clone(),
+                st.base_mtime,
+                st.base_size,
+                st.base_captured,
             )
         };
 
-        let res = self
-            .core
-            .backend
-            .put_staged_file(&remote_path, &snap_path, snap_size);
+        let outcome = Self::upload_snapshot_with_guard(
+            &self.core,
+            file_id,
+            &remote_path,
+            &snap_path,
+            snap_size,
+            exists_remote,
+            base_etag.as_deref(),
+            base_mtime,
+            base_size,
+            base_captured,
+        );
         let _ = fs::remove_file(&snap_path);
-        let md = res?;
 
-        {
-            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.exists_on_remote = true;
-            if gen_to_upload > st.uploaded_generation {
-                st.uploaded_generation = gen_to_upload;
+        match outcome {
+            UploadOutcome::Uploaded(md) => {
+                {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.exists_on_remote = true;
+                    st.base_etag = md.etag.clone();
+                    st.base_mtime = Some(md.last_write_time);
+                    st.base_size = Some(md.size);
+                    st.base_captured = true;
+                    if gen_to_upload > st.uploaded_generation {
+                        st.uploaded_generation = gen_to_upload;
+                    }
+                }
+                self.core.chunk_cache.invalidate_file(file_id);
+                self.core.meta_cache.on_updated(&remote_path, md);
+                Ok(())
             }
+            UploadOutcome::ConflictBackedUp => {
+                {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if gen_to_upload > st.uploaded_generation {
+                        st.uploaded_generation = gen_to_upload;
+                    }
+                }
+                Ok(())
+            }
+            UploadOutcome::Failed(e) => Err(e),
         }
-        self.core.chunk_cache.invalidate_file(file_id);
-        self.core.meta_cache.on_updated(&remote_path, md);
-        Ok(())
     }
 
     /// Updates `canonical_path` on a staged entry when the file is renamed.
@@ -781,6 +1040,7 @@ impl<B: StorageBackend> StagingManager<B> {
         &self,
         file_id: u64,
         canonical_path: &str,
+        base_md: Option<&RemoteMetadata>,
         remote_size: u64,
         skip_hydrate: bool,
         opened_already_counted: bool,
@@ -880,12 +1140,137 @@ impl<B: StorageBackend> StagingManager<B> {
                 dirty_generation: 0,
                 uploaded_generation: 0,
                 exists_on_remote: true,
+                base_etag: base_md.and_then(|m| m.etag.clone()),
+                base_mtime: base_md.map(|m| m.last_write_time),
+                base_size: base_md.map(|m| m.size),
+                base_captured: base_md.is_some(),
                 uploading: false,
                 deleted: false,
             }),
         });
         map.insert(file_id, entry.clone());
         Ok(entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_snapshot_with_guard(
+        core: &Arc<StagingCore<B>>,
+        file_id: u64,
+        remote_path: &str,
+        snap_path: &Path,
+        snap_size: u64,
+        exists_on_remote: bool,
+        base_etag: Option<&str>,
+        base_mtime: Option<u64>,
+        base_size: Option<u64>,
+        base_captured: bool,
+    ) -> UploadOutcome {
+        let lock_token = core
+            .lock_token_lookup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|lookup| lookup(remote_path));
+
+        let check_conflict = core.conflict_protection && exists_on_remote;
+        let primary_res = if check_conflict
+            && core.backend.supports_conditional_put()
+            && base_etag.is_some()
+        {
+            core.backend.put_staged_file_conditional(
+                remote_path,
+                snap_path,
+                snap_size,
+                base_etag,
+                lock_token.as_deref(),
+            )
+        } else {
+            // For backends without server-side `If-Match` (or missing ETag), perform a lightweight
+            // pre-upload `stat` check when modifying an existing file so external edits are detected.
+            let mut preflight_conflict: Option<String> = None;
+            if check_conflict && base_captured {
+                if let Ok(live_md) = core.backend.stat(remote_path) {
+                    let etag_changed = match (base_etag, live_md.etag.as_deref()) {
+                        (Some(b), Some(l)) => b != l,
+                        _ => false,
+                    };
+                    let mtime_changed = base_mtime.is_some_and(|m| m != live_md.last_write_time);
+                    let size_changed = base_size.is_some_and(|s| s != live_md.size);
+                    if etag_changed || mtime_changed || size_changed {
+                        preflight_conflict = Some(String::from(
+                            "remote file changed while being edited",
+                        ));
+                    }
+                }
+            }
+            if let Some(reason) = preflight_conflict {
+                Err(BackendError::Conflict(reason))
+            } else {
+                core.backend.put_staged_file_conditional(
+                    remote_path,
+                    snap_path,
+                    snap_size,
+                    None,
+                    lock_token.as_deref(),
+                )
+            }
+        };
+
+        match primary_res {
+            Ok(md) => UploadOutcome::Uploaded(md),
+            Err(BackendError::Conflict(reason)) => Self::save_conflict_backup(
+                core,
+                file_id,
+                remote_path,
+                snap_path,
+                snap_size,
+                &reason,
+            ),
+            Err(BackendError::Locked { owner }) => {
+                let reason = match owner {
+                    Some(o) => format!("locked by {o}"),
+                    None => String::from("locked by another user"),
+                };
+                Self::save_conflict_backup(
+                    core,
+                    file_id,
+                    remote_path,
+                    snap_path,
+                    snap_size,
+                    &reason,
+                )
+            }
+            Err(err) => UploadOutcome::Failed(err),
+        }
+    }
+
+    fn save_conflict_backup(
+        core: &Arc<StagingCore<B>>,
+        file_id: u64,
+        remote_path: &str,
+        snap_path: &Path,
+        snap_size: u64,
+        reason: &str,
+    ) -> UploadOutcome {
+        let backup_path = build_conflict_copy_path(remote_path, &core.conflict_host_tag);
+        match core
+            .backend
+            .put_staged_file(&backup_path, snap_path, snap_size)
+        {
+            Ok(backup_md) => {
+                core.conflict_backups.fetch_add(1, Ordering::Relaxed);
+                core.meta_cache.on_created(&backup_path, backup_md);
+                core.meta_cache.invalidate_entry(remote_path);
+                core.chunk_cache.invalidate_file(file_id);
+                if let Some(hook) = &core.on_upload_conflict {
+                    hook(remote_path, &backup_path, reason);
+                }
+                UploadOutcome::ConflictBackedUp
+            }
+            Err(backup_err) => UploadOutcome::Failed(BackendError::Io(format!(
+                "conflict ({reason}) and failed saving conflict backup '{backup_path}': {backup_err}"
+            ))),
+        }
     }
 
     fn worker_loop(
@@ -943,6 +1328,11 @@ impl<B: StorageBackend> StagingManager<B> {
                             st.canonical_path.clone(),
                             snap,
                             st.size,
+                            st.exists_on_remote,
+                            st.base_etag.clone(),
+                            st.base_mtime,
+                            st.base_size,
+                            st.base_captured,
                         )),
                         Err(copy_err) => {
                             let path_for_err = st.canonical_path.clone();
@@ -958,16 +1348,36 @@ impl<B: StorageBackend> StagingManager<B> {
                 }
             };
 
-            let Some((gen_uploaded, remote_path, snap_path, snap_size)) = snapshot_info else {
+            let Some((
+                gen_uploaded,
+                remote_path,
+                snap_path,
+                snap_size,
+                exists_remote,
+                base_etag,
+                base_mtime,
+                base_size,
+                base_captured,
+            )) = snapshot_info
+            else {
                 continue;
             };
 
-            let upload_res = core
-                .backend
-                .put_staged_file(&remote_path, &snap_path, snap_size);
+            let outcome = Self::upload_snapshot_with_guard(
+                core,
+                task.file_id,
+                &remote_path,
+                &snap_path,
+                snap_size,
+                exists_remote,
+                base_etag.as_deref(),
+                base_mtime,
+                base_size,
+                base_captured,
+            );
             // Read small-file snapshot (still hot in OS page cache) before deletion so immediate
             // post-upload reads hit `ChunkCache` with 0 remote round-trips.
-            let small_wt_bytes: Option<Vec<u8>> = if upload_res.is_ok()
+            let small_wt_bytes: Option<Vec<u8>> = if matches!(outcome, UploadOutcome::Uploaded(_))
                 && snap_size > 0
                 && snap_size <= core.chunk_cache.effective_write_through_limit() as u64
             {
@@ -982,13 +1392,20 @@ impl<B: StorageBackend> StagingManager<B> {
             let mut need_requeue = false;
             let mut evict_clean = false;
 
-            match upload_res {
-                Ok(remote_md) => {
+            match outcome {
+                UploadOutcome::Uploaded(remote_md) => {
                     core.completed_uploads.fetch_add(1, Ordering::Relaxed);
+                    let new_etag = remote_md.etag.clone();
+                    let new_mtime = remote_md.last_write_time;
+                    let new_size = remote_md.size;
                     core.meta_cache.on_updated(&remote_path, remote_md);
 
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.exists_on_remote = true;
+                    st.base_etag = new_etag;
+                    st.base_mtime = Some(new_mtime);
+                    st.base_size = Some(new_size);
+                    st.base_captured = true;
                     if gen_uploaded > st.uploaded_generation {
                         st.uploaded_generation = gen_uploaded;
                     }
@@ -1021,7 +1438,17 @@ impl<B: StorageBackend> StagingManager<B> {
                         st.uploading = false;
                     }
                 }
-                Err(err) => {
+                UploadOutcome::ConflictBackedUp => {
+                    let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if gen_uploaded > st.uploaded_generation {
+                        st.uploaded_generation = gen_uploaded;
+                    }
+                    st.uploading = false;
+                    if st.open_handles == 0 && st.write_handles == 0 {
+                        evict_clean = true;
+                    }
+                }
+                UploadOutcome::Failed(err) => {
                     core.failed_uploads.fetch_add(1, Ordering::Relaxed);
                     {
                         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1055,21 +1482,31 @@ impl<B: StorageBackend> StagingManager<B> {
                         .unwrap_or_else(|e| e.into_inner());
                     *cnt2 = cnt2.saturating_sub(1);
                 }
-            } else if evict_clean {
-                // Re-verify under map + entry locks before deleting the staged file so a concurrent
-                // `open` or `write` cannot race with cleanup.
-                let mut map = core.entries.lock().unwrap_or_else(|e| e.into_inner());
-                let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if (st.deleted
-                    || (st.open_handles == 0
-                        && st.write_handles == 0
-                        && st.dirty_generation == st.uploaded_generation))
-                    && !st.uploading
-                {
-                    core.total_staged_bytes.fetch_sub(st.size, Ordering::SeqCst);
-                    let _ = fs::remove_file(&st.local_path);
-                    drop(st);
-                    map.remove(&task.file_id);
+            } else {
+                if evict_clean {
+                    // Re-verify under map + entry locks before deleting the staged file so a concurrent
+                    // `open` or `write` cannot race with cleanup.
+                    let mut map = core.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if (st.deleted
+                        || (st.open_handles == 0
+                            && st.write_handles == 0
+                            && st.dirty_generation == st.uploaded_generation))
+                        && !st.uploading
+                    {
+                        core.total_staged_bytes.fetch_sub(st.size, Ordering::SeqCst);
+                        let _ = fs::remove_file(&st.local_path);
+                        drop(st);
+                        map.remove(&task.file_id);
+                    }
+                }
+                let fin_hook = core
+                    .on_upload_finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = fin_hook {
+                    cb(&remote_path);
                 }
             }
         }
@@ -1131,12 +1568,22 @@ mod tests {
                 upload_workers: 2,
                 max_staging_bytes: 16 * 1024 * 1024,
                 on_upload_error: None,
+                ..StagingConfig::default()
             },
         )
         .unwrap();
 
+        let base_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
         mgr.create_new_staged(10, "/report.txt").unwrap();
-        mgr.write_at(10, "/report.txt", 0, 0, false, false, b"hello-staged", true)
+        mgr.write_at(10, "/report.txt", &base_md, 0, false, false, b"hello-staged", true)
             .unwrap();
         mgr.on_handle_closed(10);
 
@@ -1214,12 +1661,22 @@ mod tests {
                 on_upload_error: Some(Arc::new(move |path, err| {
                     cap_cb.lock().unwrap().push((path.to_string(), err.clone()));
                 })),
+                ..StagingConfig::default()
             },
         )
         .unwrap();
 
+        let base_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
         mgr.create_new_staged(42, "/failed_upload.bin").unwrap();
-        mgr.write_at(42, "/failed_upload.bin", 0, 0, false, false, b"data", true)
+        mgr.write_at(42, "/failed_upload.bin", &base_md, 0, false, false, b"data", true)
             .unwrap();
         mgr.on_handle_closed(42);
         assert!(mgr.flush_all(Duration::from_secs(3)));

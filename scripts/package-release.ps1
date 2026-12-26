@@ -72,13 +72,20 @@ $bundleFiles = @(
     @{ Src = (Join-Path $RepoRoot "LICENSE"); Dst = "LICENSE" },
     @{ Src = $noticesPath; Dst = "THIRD_PARTY_NOTICES.txt" },
     @{ Src = (Join-Path $RepoRoot "README.md"); Dst = "README.md" },
-    @{ Src = (Join-Path $RepoRoot "README.ko.md"); Dst = "README.ko.md" }
+    @{ Src = (Join-Path $RepoRoot "README.ko.md"); Dst = "README.ko.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\shared-file-locking.md"); Dst = "docs\shared-file-locking.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\shared-file-locking.ko.md"); Dst = "docs\shared-file-locking.ko.md" }
 )
 foreach ($item in $bundleFiles) {
     if (-not (Test-Path $item.Src)) {
         throw "Required package file missing: $($item.Src)"
     }
-    Copy-Item -Path $item.Src -Destination (Join-Path $stageDir $item.Dst) -Force
+    $dstPath = Join-Path $stageDir $item.Dst
+    $dstParent = Split-Path -Path $dstPath -Parent
+    if (-not (Test-Path $dstParent)) {
+        New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+    }
+    Copy-Item -Path $item.Src -Destination $dstPath -Force
 }
 
 $zipName = "velomount-v$Version-windows-x64-portable.zip"

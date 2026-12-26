@@ -707,6 +707,7 @@ impl ActiveWriteHandle {
             creation_time: self.creation_time,
             last_access_time: self.last_write_time,
             last_write_time: self.last_write_time,
+            etag: None,
         }
     }
 
@@ -1896,6 +1897,7 @@ fn attrs_to_metadata(attrs: &FileAttributes) -> RemoteMetadata {
         creation_time: mtime_ft,
         last_access_time: atime_ft,
         last_write_time: mtime_ft,
+        etag: None,
     }
 }
 

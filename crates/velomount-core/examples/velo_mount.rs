@@ -57,6 +57,7 @@ fn run_direct_mode_test(work_root: &Path) -> Result<(), Box<dyn std::error::Erro
             negative_ttl: Duration::from_secs(30),
             shell_negative_ttl: Duration::from_secs(120),
             max_entries: 16_384,
+            ..MetadataCacheConfig::default()
         },
         chunk_cache: ChunkCacheConfig {
             chunk_size: 256 * 1024,          // 256 KiB blocks for fast E2E verification
@@ -67,6 +68,7 @@ fn run_direct_mode_test(work_root: &Path) -> Result<(), Box<dyn std::error::Erro
             ..ChunkCacheConfig::default()
         },
         staging: StagingConfig::default(),
+        ..VeloVfsConfig::default()
     };
 
     let vfs = VeloVfs::new(backend.clone(), vfs_cfg)?;

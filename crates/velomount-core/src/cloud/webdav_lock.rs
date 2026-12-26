@@ -1,0 +1,972 @@
+// Copyright 2026 VeloMount Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 4918 WebDAV Class 2 (`LOCK` / `UNLOCK` / `PROPFIND lockdiscovery`) and conditional
+//! `If-Match` / `If` (`PUT`, `MOVE`, `DELETE`) HTTP client built directly on VeloMount's
+//! `reqwest` + `TlsCertPolicy` + RFC 7616 Digest pipeline with zero additional dependencies.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
+use winfsp_dl::now_filetime;
+
+use crate::backend::{
+    BackendError, BackendResult, EntryKind, NativeLockOutcome, RemoteLockInfo, RemoteMetadata,
+};
+use crate::cloud::http_transport::{build_policy_reqwest_client, DigestAuthState};
+use crate::security::{check_remote_entry_name, EntryNameCheck, SecretString};
+use crate::tls::{TlsCertPolicy, TlsPeerFingerprintSlot};
+
+/// RFC 3986 path-segment percent-encoding set matching WebDAV / Apache `mod_dav` expectations.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'+');
+
+const OWNER_TAG_PREFIX: &str = " [velomount:";
+
+#[derive(Clone)]
+enum WebDavAuth {
+    None,
+    Bearer(SecretString),
+    BasicOrDigest {
+        basic_header: HeaderValue,
+        digest: Arc<DigestAuthState>,
+    },
+}
+
+/// Companion RFC 4918 WebDAV protocol client for locking and conditional conflict-safe writes.
+pub(crate) struct WebDavDavClient {
+    client: reqwest::Client,
+    endpoint_base: String,
+    root_prefix: String,
+    auth: WebDavAuth,
+    supports_class2: AtomicBool,
+    op_timeout: Duration,
+    io_timeout: Duration,
+}
+
+impl WebDavDavClient {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        endpoint: &str,
+        root: &str,
+        username: Option<&str>,
+        password: Option<&SecretString>,
+        token: Option<&SecretString>,
+        tls_policy: &TlsCertPolicy,
+        op_timeout: Duration,
+        io_timeout: Duration,
+    ) -> BackendResult<(Self, Arc<TlsPeerFingerprintSlot>)> {
+        let (client, peer_slot) =
+            build_policy_reqwest_client(endpoint, tls_policy, Duration::from_secs(15))?;
+
+        let auth = if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            WebDavAuth::Bearer(tok.clone())
+        } else if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
+            let pw_owned = password
+                .cloned()
+                .unwrap_or_else(|| SecretString::new(""));
+            let raw_pair = format!("{user}:{}", pw_owned.expose());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(raw_pair.as_bytes());
+            let basic_header = HeaderValue::from_str(&format!("Basic {b64}"))
+                .map_err(|e| BackendError::Io(format!("invalid Basic auth header: {e}")))?;
+            WebDavAuth::BasicOrDigest {
+                basic_header,
+                digest: Arc::new(DigestAuthState::new(user.to_string(), pw_owned)),
+            }
+        } else {
+            WebDavAuth::None
+        };
+
+        let endpoint_base = endpoint.trim_end_matches('/').to_string();
+        let root_trim = root.trim_matches('/');
+        let root_prefix = if root_trim.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", encode_rel_segments(root_trim))
+        };
+
+        Ok((
+            Self {
+                client,
+                endpoint_base,
+                root_prefix,
+                auth,
+                supports_class2: AtomicBool::new(false),
+                op_timeout,
+                io_timeout,
+            },
+            peer_slot,
+        ))
+    }
+
+    pub(crate) fn supports_class2(&self) -> bool {
+        self.supports_class2.load(Ordering::Acquire)
+    }
+
+    /// Probes the server with `OPTIONS` to detect RFC 4918 Class 2 locking (`DAV: 1, 2`).
+    pub(crate) async fn probe_capabilities(&self) -> bool {
+        let root_url = format!("{}{}/", self.endpoint_base, self.root_prefix);
+        let Ok(resp) = self
+            .send_authed(
+                Method::OPTIONS,
+                &root_url,
+                HeaderMap::new(),
+                Vec::new(),
+                self.op_timeout,
+            )
+            .await
+        else {
+            return false;
+        };
+
+        let mut class2 = false;
+        for hv in resp.headers().get_all("dav") {
+            if let Ok(s) = hv.to_str() {
+                if s.split(',').any(|tok| tok.trim() == "2") {
+                    class2 = true;
+                    break;
+                }
+            }
+        }
+        // Also check `Allow` header as a secondary signal when `DAV` is stripped by a proxy
+        if class2 {
+            let allow_blocks_lock = resp
+                .headers()
+                .get_all("allow")
+                .iter()
+                .filter_map(|hv| hv.to_str().ok())
+                .any(|s| !s.is_empty())
+                && !resp
+                    .headers()
+                    .get_all("allow")
+                    .iter()
+                    .filter_map(|hv| hv.to_str().ok())
+                    .any(|s| s.split(',').any(|m| m.trim().eq_ignore_ascii_case("LOCK")));
+            if allow_blocks_lock {
+                class2 = false;
+            }
+        }
+
+        self.supports_class2.store(class2, Ordering::Release);
+        class2
+    }
+
+    fn build_url(&self, rel_path: &str, trailing_slash: bool) -> BackendResult<String> {
+        if rel_path.is_empty() || !rel_path.starts_with('/') || rel_path.contains('\0') || rel_path.contains('\\') {
+            return Err(BackendError::InvalidPath);
+        }
+        if rel_path == "/" {
+            return Ok(format!("{}{}/", self.endpoint_base, self.root_prefix));
+        }
+        let mut encoded = String::new();
+        for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+            if check_remote_entry_name(seg) != EntryNameCheck::Valid {
+                return Err(BackendError::InvalidPath);
+            }
+            encoded.push('/');
+            encoded.push_str(&utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string());
+        }
+        if trailing_slash {
+            encoded.push('/');
+        }
+        Ok(format!("{}{}{}", self.endpoint_base, self.root_prefix, encoded))
+    }
+
+    fn uri_path_and_query(url_str: &str) -> String {
+        match url::Url::parse(url_str) {
+            Ok(u) => match u.query() {
+                Some(q) => format!("{}?{q}", u.path()),
+                None => u.path().to_string(),
+            },
+            Err(_) => String::from("/"),
+        }
+    }
+
+    async fn send_authed(
+        &self,
+        method: Method,
+        url_str: &str,
+        extra_headers: HeaderMap,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> BackendResult<reqwest::Response> {
+        let method_str = method.as_str().to_string();
+        let uri_pq = Self::uri_path_and_query(url_str);
+
+        let initial_auth = match &self.auth {
+            WebDavAuth::None => None,
+            WebDavAuth::Bearer(tok) => {
+                HeaderValue::from_str(&format!("Bearer {}", tok.expose())).ok()
+            }
+            WebDavAuth::BasicOrDigest {
+                basic_header,
+                digest,
+            } => digest
+                .preemptive_header(&method_str, &uri_pq)
+                .or_else(|| Some(basic_header.clone())),
+        };
+
+        let mut req = self
+            .client
+            .request(method.clone(), url_str)
+            .timeout(timeout)
+            .headers(extra_headers.clone());
+        if let Some(hv) = initial_auth {
+            req = req.header(AUTHORIZATION, hv);
+        }
+        if !body.is_empty() {
+            req = req.body(body.clone());
+        }
+
+        let resp = req.send().await.map_err(map_reqwest_err)?;
+        if resp.status() != StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+
+        let WebDavAuth::BasicOrDigest { digest, .. } = &self.auth else {
+            return Ok(resp);
+        };
+        let Some(digest_hv) = digest.update_and_sign(resp.headers(), &method_str, &uri_pq) else {
+            return Ok(resp);
+        };
+
+        let mut retry = self
+            .client
+            .request(method, url_str)
+            .timeout(timeout)
+            .headers(extra_headers)
+            .header(AUTHORIZATION, digest_hv);
+        if !body.is_empty() {
+            retry = retry.body(body);
+        }
+        retry.send().await.map_err(map_reqwest_err)
+    }
+
+    /// Acquires an RFC 4918 exclusive write lock on `rel_path`.
+    pub(crate) async fn lock_exclusive(
+        &self,
+        rel_path: &str,
+        owner: &str,
+        client_id: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<NativeLockOutcome> {
+        let url_str = self.build_url(rel_path, false)?;
+        let owner_text = format_owner_tag(owner, client_id);
+        let xml_body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\
+             <D:lockinfo xmlns:D=\"DAV:\">\
+             <D:lockscope><D:exclusive/></D:lockscope>\
+             <D:locktype><D:write/></D:locktype>\
+             <D:owner>{}</D:owner>\
+             </D:lockinfo>",
+            escape_xml(&owner_text)
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        headers.insert(HeaderName::from_static("depth"), HeaderValue::from_static("0"));
+        if let Ok(hv) = HeaderValue::from_str(&format!("Second-{}", ttl_secs.max(30))) {
+            headers.insert(HeaderName::from_static("timeout"), hv);
+        }
+
+        let lock_method = Method::from_bytes(b"LOCK")
+            .map_err(|e| BackendError::Io(format!("invalid LOCK method: {e}")))?;
+        let resp = self
+            .send_authed(lock_method, &url_str, headers, xml_body.into_bytes(), self.op_timeout)
+            .await?;
+
+        let status = resp.status();
+        let resp_lock_token = resp
+            .headers()
+            .get("lock-token")
+            .and_then(|v| v.to_str().ok())
+            .map(strip_angle_brackets);
+        let body_text = resp.text().await.unwrap_or_default();
+
+        match status {
+            StatusCode::OK | StatusCode::CREATED => {
+                let parsed = parse_activelock_info(&body_text);
+                let token = resp_lock_token
+                    .or_else(|| parsed.as_ref().and_then(|p| p.token.clone()))
+                    .ok_or_else(|| {
+                        BackendError::Io(String::from("WebDAV LOCK response omitted lock token"))
+                    })?;
+                let timeout = parsed.as_ref().map(|p| p.timeout_secs).unwrap_or(ttl_secs);
+                Ok(NativeLockOutcome::Acquired(RemoteLockInfo {
+                    token: Some(token),
+                    owner: owner.to_string(),
+                    client_id: Some(client_id.to_string()),
+                    timeout_secs: timeout,
+                }))
+            }
+            StatusCode::LOCKED => {
+                let info = self.query_lock(rel_path).await.ok().flatten().unwrap_or(RemoteLockInfo {
+                    token: None,
+                    owner: String::from("another user"),
+                    client_id: None,
+                    timeout_secs: ttl_secs,
+                });
+                // If the active lock actually belongs to our own `client_id` and server exposed the token, reuse it.
+                if info.client_id.as_deref() == Some(client_id) && info.token.is_some() {
+                    Ok(NativeLockOutcome::Acquired(info))
+                } else {
+                    Ok(NativeLockOutcome::AlreadyLockedByOther(info))
+                }
+            }
+            StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::BAD_REQUEST => {
+                self.supports_class2.store(false, Ordering::Release);
+                Ok(NativeLockOutcome::Unsupported)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            StatusCode::NOT_FOUND => Err(BackendError::NotFound),
+            other => Err(BackendError::Io(format!("WebDAV LOCK failed with HTTP {other}"))),
+        }
+    }
+
+    /// Refreshes an existing RFC 4918 exclusive lock lease using `If: (<token>)`.
+    pub(crate) async fn refresh_lock(
+        &self,
+        rel_path: &str,
+        token: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<()> {
+        let url_str = self.build_url(rel_path, false)?;
+        let mut headers = HeaderMap::new();
+        let if_val = format!("(<{}>)", strip_angle_brackets(token));
+        headers.insert(
+            HeaderName::from_static("if"),
+            HeaderValue::from_str(&if_val)
+                .map_err(|e| BackendError::Io(format!("invalid If header: {e}")))?,
+        );
+        if let Ok(hv) = HeaderValue::from_str(&format!("Second-{}", ttl_secs.max(30))) {
+            headers.insert(HeaderName::from_static("timeout"), hv);
+        }
+
+        let lock_method = Method::from_bytes(b"LOCK")
+            .map_err(|e| BackendError::Io(format!("invalid LOCK method: {e}")))?;
+        let resp = self
+            .send_authed(lock_method, &url_str, headers, Vec::new(), self.op_timeout)
+            .await?;
+
+        match resp.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::LOCKED => Err(BackendError::Locked { owner: None }),
+            StatusCode::PRECONDITION_FAILED => {
+                Err(BackendError::Conflict(String::from("lock token expired")))
+            }
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                Err(BackendError::Unsupported)
+            }
+            StatusCode::NOT_FOUND => Err(BackendError::NotFound),
+            other => Err(BackendError::Io(format!(
+                "WebDAV LOCK refresh failed with HTTP {other}"
+            ))),
+        }
+    }
+
+    /// Releases an RFC 4918 lock via `UNLOCK` + `Lock-Token: <token>`.
+    pub(crate) async fn unlock(&self, rel_path: &str, token: &str) -> BackendResult<()> {
+        let url_str = self.build_url(rel_path, false)?;
+        let mut headers = HeaderMap::new();
+        let lt_val = format!("<{}>", strip_angle_brackets(token));
+        headers.insert(
+            HeaderName::from_static("lock-token"),
+            HeaderValue::from_str(&lt_val)
+                .map_err(|e| BackendError::Io(format!("invalid Lock-Token header: {e}")))?,
+        );
+
+        let unlock_method = Method::from_bytes(b"UNLOCK")
+            .map_err(|e| BackendError::Io(format!("invalid UNLOCK method: {e}")))?;
+        let resp = self
+            .send_authed(unlock_method, &url_str, headers, Vec::new(), self.op_timeout)
+            .await?;
+
+        match resp.status() {
+            StatusCode::NO_CONTENT
+            | StatusCode::OK
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::BAD_REQUEST => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                Err(BackendError::Unsupported)
+            }
+            other => Err(BackendError::Io(format!("WebDAV UNLOCK failed with HTTP {other}"))),
+        }
+    }
+
+    /// Queries `<D:lockdiscovery>` on a single resource (`PROPFIND Depth: 0`).
+    pub(crate) async fn query_lock(&self, rel_path: &str) -> BackendResult<Option<RemoteLockInfo>> {
+        let url_str = self.build_url(rel_path, false)?;
+        let xml_body = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\
+            <D:propfind xmlns:D=\"DAV:\"><D:prop><D:lockdiscovery/></D:prop></D:propfind>";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        headers.insert(HeaderName::from_static("depth"), HeaderValue::from_static("0"));
+
+        let propfind = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| BackendError::Io(format!("invalid PROPFIND method: {e}")))?;
+        let resp = self
+            .send_authed(
+                propfind,
+                &url_str,
+                headers,
+                xml_body.as_bytes().to_vec(),
+                self.op_timeout,
+            )
+            .await?;
+
+        match resp.status() {
+            StatusCode::MULTI_STATUS | StatusCode::OK => {
+                let text = resp.text().await.unwrap_or_default();
+                Ok(parse_activelock_info(&text))
+            }
+            StatusCode::NOT_FOUND => Err(BackendError::NotFound),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            _ => Ok(None),
+        }
+    }
+
+    /// Discovers active locks on all immediate children of `dir_rel_path` in a single `PROPFIND Depth: 1`.
+    pub(crate) async fn list_dir_locks(
+        &self,
+        dir_rel_path: &str,
+    ) -> BackendResult<Vec<(String, RemoteLockInfo)>> {
+        if !self.supports_class2() {
+            return Ok(Vec::new());
+        }
+        let url_str = self.build_url(dir_rel_path, true)?;
+        let xml_body = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\
+            <D:propfind xmlns:D=\"DAV:\"><D:prop><D:lockdiscovery/></D:prop></D:propfind>";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        headers.insert(HeaderName::from_static("depth"), HeaderValue::from_static("1"));
+
+        let propfind = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| BackendError::Io(format!("invalid PROPFIND method: {e}")))?;
+        let resp = self
+            .send_authed(
+                propfind,
+                &url_str,
+                headers,
+                xml_body.as_bytes().to_vec(),
+                self.op_timeout,
+            )
+            .await?;
+
+        if resp.status() != StatusCode::MULTI_STATUS && resp.status() != StatusCode::OK {
+            return Ok(Vec::new());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let base_url_path = Self::uri_path_and_query(&url_str);
+        let base_dir_clean = decode_url_path(base_url_path.split('?').next().unwrap_or("/"));
+        let base_dir_norm = base_dir_clean.trim_end_matches('/');
+
+        let mut out = Vec::new();
+        for resp_block in extract_all_tag_bodies(&text, "response") {
+            let Some(lock_info) = parse_activelock_info(&resp_block) else {
+                continue;
+            };
+            let Some(raw_href) = extract_first_tag_body(&resp_block, "href") else {
+                continue;
+            };
+            let href_path = match url::Url::parse(raw_href.trim()) {
+                Ok(u) => decode_url_path(u.path()),
+                Err(_) => decode_url_path(raw_href.trim()),
+            };
+            let trimmed = href_path.trim_end_matches('/');
+            let child_name = if base_dir_norm.is_empty() {
+                trimmed.trim_start_matches('/')
+            } else if let Some(rest) = trimmed
+                .strip_prefix(base_dir_norm)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                rest
+            } else {
+                continue;
+            };
+            if child_name.is_empty() || child_name.contains('/') {
+                continue;
+            }
+            if check_remote_entry_name(child_name) == EntryNameCheck::Valid {
+                out.push((child_name.to_string(), lock_info));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Performs a conditional/lock-aware WebDAV `PUT` attaching `If-Match` and/or `If: (<token>)`.
+    pub(crate) async fn put_conditional(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+    ) -> BackendResult<RemoteMetadata> {
+        let url_str = self.build_url(rel_path, false)?;
+        let data = tokio::fs::read(staged_path)
+            .await
+            .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?;
+
+        let mut headers = HeaderMap::new();
+        if let Some(etag) = expected_etag.map(str::trim).filter(|s| !s.is_empty()) {
+            let formatted_etag = format_if_match_etag(etag);
+            if let Ok(hv) = HeaderValue::from_str(&formatted_etag) {
+                headers.insert(IF_MATCH, hv);
+            }
+        }
+        if let Some(tok) = lock_token.map(strip_angle_brackets).filter(|s| !s.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("(<{tok}>)")) {
+                headers.insert(HeaderName::from_static("if"), hv);
+            }
+        }
+
+        let resp = self
+            .send_authed(Method::PUT, &url_str, headers, data, self.io_timeout)
+            .await?;
+
+        match resp.status() {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                let resp_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let now = now_filetime();
+                Ok(RemoteMetadata {
+                    kind: EntryKind::File,
+                    size: expected_size,
+                    read_only: false,
+                    creation_time: now,
+                    last_access_time: now,
+                    last_write_time: now,
+                    etag: resp_etag,
+                })
+            }
+            StatusCode::PRECONDITION_FAILED => Err(BackendError::Conflict(String::from(
+                "WebDAV ETag precondition failed (HTTP 412)",
+            ))),
+            StatusCode::LOCKED => {
+                let owner = self
+                    .query_lock(rel_path)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|info| info.owner);
+                Err(BackendError::Locked { owner })
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(BackendError::NotFound),
+            StatusCode::INSUFFICIENT_STORAGE => Err(BackendError::DiskFull),
+            other => Err(BackendError::Io(format!(
+                "WebDAV conditional PUT failed with HTTP {other}"
+            ))),
+        }
+    }
+
+    /// Performs an RFC 4918 `MOVE` carrying caller-owned lock tokens for source and/or destination.
+    pub(crate) async fn move_with_lock(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        let src_url = self.build_url(src_path, false)?;
+        let dst_url = self.build_url(dst_path, false)?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("destination"),
+            HeaderValue::from_str(&dst_url)
+                .map_err(|e| BackendError::Io(format!("invalid Destination header: {e}")))?,
+        );
+        headers.insert(
+            HeaderName::from_static("overwrite"),
+            HeaderValue::from_static(if overwrite { "T" } else { "F" }),
+        );
+
+        let mut if_parts = Vec::new();
+        if let Some(tok) = src_token.map(strip_angle_brackets).filter(|s| !s.is_empty()) {
+            if_parts.push(format!("<{src_url}> (<{tok}>)"));
+        }
+        if let Some(tok) = dst_token.map(strip_angle_brackets).filter(|s| !s.is_empty()) {
+            if_parts.push(format!("<{dst_url}> (<{tok}>)"));
+        }
+        if !if_parts.is_empty() {
+            let joined = if_parts.join(" ");
+            if let Ok(hv) = HeaderValue::from_str(&joined) {
+                headers.insert(HeaderName::from_static("if"), hv);
+            }
+        }
+
+        let move_method = Method::from_bytes(b"MOVE")
+            .map_err(|e| BackendError::Io(format!("invalid MOVE method: {e}")))?;
+        let resp = self
+            .send_authed(move_method, &src_url, headers, Vec::new(), self.op_timeout)
+            .await?;
+
+        match resp.status() {
+            StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
+            StatusCode::PRECONDITION_FAILED => Err(BackendError::AlreadyExists),
+            StatusCode::LOCKED => {
+                let owner = match self.query_lock(dst_path).await.ok().flatten() {
+                    Some(info) => Some(info.owner),
+                    None => self
+                        .query_lock(src_path)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|info| info.owner),
+                };
+                Err(BackendError::Locked { owner })
+            }
+            StatusCode::NOT_FOUND => Err(BackendError::NotFound),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            other => Err(BackendError::Io(format!("WebDAV MOVE failed with HTTP {other}"))),
+        }
+    }
+
+    /// Performs an RFC 4918 `DELETE` carrying a caller-owned lock token when present.
+    pub(crate) async fn delete_with_lock(
+        &self,
+        rel_path: &str,
+        lock_token: Option<&str>,
+    ) -> BackendResult<()> {
+        let url_str = self.build_url(rel_path, false)?;
+        let mut headers = HeaderMap::new();
+        if let Some(tok) = lock_token.map(strip_angle_brackets).filter(|s| !s.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("(<{tok}>)")) {
+                headers.insert(HeaderName::from_static("if"), hv);
+            }
+        }
+
+        let resp = self
+            .send_authed(Method::DELETE, &url_str, headers, Vec::new(), self.op_timeout)
+            .await?;
+
+        match resp.status() {
+            StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED => Ok(()),
+            StatusCode::NOT_FOUND => Err(BackendError::NotFound),
+            StatusCode::LOCKED => {
+                let owner = self
+                    .query_lock(rel_path)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|info| info.owner);
+                Err(BackendError::Locked { owner })
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            other => Err(BackendError::Io(format!("WebDAV DELETE failed with HTTP {other}"))),
+        }
+    }
+}
+
+fn map_reqwest_err(err: reqwest::Error) -> BackendError {
+    if err.is_timeout() {
+        BackendError::Timeout
+    } else {
+        BackendError::Io(format!("WebDAV HTTP error: {err}"))
+    }
+}
+
+fn encode_rel_segments(path: &str) -> String {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn decode_url_path(raw: &str) -> String {
+    percent_decode_str(raw).decode_utf8_lossy().into_owned()
+}
+
+fn format_if_match_etag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "*" || trimmed.starts_with('"') || trimmed.starts_with("W/\"") {
+        trimmed.to_string()
+    } else {
+        format!("\"{trimmed}\"")
+    }
+}
+
+pub(crate) fn strip_angle_brackets(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn format_owner_tag(owner: &str, client_id: &str) -> String {
+    format!("{owner}{OWNER_TAG_PREFIX}{client_id}]")
+}
+
+pub(crate) fn parse_owner_tag(raw_owner: &str) -> (String, Option<String>) {
+    let trimmed = raw_owner.trim();
+    if let Some(pos) = trimmed.rfind(OWNER_TAG_PREFIX) {
+        let rest = &trimmed[pos + OWNER_TAG_PREFIX.len()..];
+        if let Some(cid) = rest.strip_suffix(']') {
+            let human = trimmed[..pos].trim();
+            return (
+                if human.is_empty() {
+                    String::from("another user")
+                } else {
+                    human.to_string()
+                },
+                Some(cid.trim().to_string()),
+            );
+        }
+    }
+    (
+        if trimmed.is_empty() {
+            String::from("another user")
+        } else {
+            trimmed.to_string()
+        },
+        None,
+    )
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_xml(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Strips any inner XML tags (e.g. `<D:href>...</D:href>` inside `<D:owner>`) and unescapes entities.
+fn strip_xml_tags(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut in_tag = false;
+    for ch in xml.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_xml(out.trim())
+}
+
+/// Extracts the inner body of the first XML element matching local tag name `local_name`
+/// regardless of namespace prefix (`<D:owner>`, `<d:owner>`, `<ns0:owner>`, `<owner>`).
+fn extract_first_tag_body(xml: &str, local_name: &str) -> Option<String> {
+    extract_all_tag_bodies(xml, local_name).into_iter().next()
+}
+
+fn extract_all_tag_bodies(xml: &str, local_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let want = local_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = lower[i..].find('<') else {
+            break;
+        };
+        let start = i + rel_lt;
+        let Some(rel_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + rel_gt;
+        let tag_content = lower[start + 1..open_end].trim();
+
+        // Skip closing tags (`</...>`), comments (`<!--`), declarations (`<?`), and self-closing (`<tag/>`)
+        if tag_content.starts_with('/')
+            || tag_content.starts_with('!')
+            || tag_content.starts_with('?')
+            || tag_content.ends_with('/')
+        {
+            i = open_end + 1;
+            continue;
+        }
+
+        let tag_name = tag_content.split_whitespace().next().unwrap_or("");
+        let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if local != want {
+            i = open_end + 1;
+            continue;
+        }
+
+        // Find matching closing tag `</...:local_name>` or `</local_name>`
+        let body_start = open_end + 1;
+        let mut cursor = body_start;
+        let mut depth = 1usize;
+        let mut close_start = None;
+        let mut next_after_close = open_end + 1;
+
+        while cursor < bytes.len() {
+            let Some(lt_off) = lower[cursor..].find('<') else {
+                break;
+            };
+            let t_pos = cursor + lt_off;
+            let Some(gt_off) = lower[t_pos..].find('>') else {
+                break;
+            };
+            let t_end = t_pos + gt_off;
+            let inner = lower[t_pos + 1..t_end].trim();
+            if let Some(closing) = inner.strip_prefix('/') {
+                let c_name = closing.split_whitespace().next().unwrap_or("");
+                let c_local = c_name.rsplit(':').next().unwrap_or(c_name);
+                if c_local == want {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_start = Some(t_pos);
+                        next_after_close = t_end + 1;
+                        break;
+                    }
+                }
+            } else if !inner.starts_with('!') && !inner.starts_with('?') && !inner.ends_with('/') {
+                let o_name = inner.split_whitespace().next().unwrap_or("");
+                let o_local = o_name.rsplit(':').next().unwrap_or(o_name);
+                if o_local == want {
+                    depth += 1;
+                }
+            }
+            cursor = t_end + 1;
+        }
+
+        if let Some(end_pos) = close_start {
+            out.push(xml[body_start..end_pos].to_string());
+            i = next_after_close;
+        } else {
+            i = open_end + 1;
+        }
+    }
+    out
+}
+
+/// Parses the first `<activelock>` block in a WebDAV `LOCK` or `PROPFIND` XML response.
+pub(crate) fn parse_activelock_info(xml: &str) -> Option<RemoteLockInfo> {
+    let active = extract_first_tag_body(xml, "activelock")?;
+    let token = extract_first_tag_body(&active, "locktoken")
+        .and_then(|lt| extract_first_tag_body(&lt, "href").or(Some(lt)))
+        .map(|s| strip_angle_brackets(&strip_xml_tags(&s)))
+        .filter(|s| !s.is_empty());
+
+    let raw_owner = extract_first_tag_body(&active, "owner")
+        .map(|o| strip_xml_tags(&o))
+        .unwrap_or_default();
+    let (owner, client_id) = parse_owner_tag(&raw_owner);
+
+    let timeout_secs = extract_first_tag_body(&active, "timeout")
+        .and_then(|t| parse_timeout_secs(&strip_xml_tags(&t)))
+        .unwrap_or(300);
+
+    Some(RemoteLockInfo {
+        token,
+        owner,
+        client_id,
+        timeout_secs,
+    })
+}
+
+fn parse_timeout_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Second-")
+        .or_else(|| trimmed.strip_prefix("second-"))
+    {
+        return rest.trim().parse::<u64>().ok();
+    }
+    if trimmed.eq_ignore_ascii_case("Infinite") {
+        return Some(3600);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_apache_and_sabredav_activelock_xml_with_any_namespace() {
+        let apache_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:prop xmlns:D="DAV:">
+ <D:lockdiscovery>
+  <D:activelock>
+   <D:locktype><D:write/></D:locktype>
+   <D:lockscope><D:exclusive/></D:lockscope>
+   <D:depth>0</D:depth>
+   <ns0:owner xmlns:ns0="DAV:">alice@OFFICE-PC2 [velomount:deadbeef01]</ns0:owner>
+   <D:timeout>Second-300</D:timeout>
+   <D:locktoken><D:href>opaquelocktoken:e71d4fae-5dec-22d6-fea5-00a0c91e6be4</D:href></D:locktoken>
+  </D:activelock>
+ </D:lockdiscovery>
+</D:prop>"#;
+
+        let info = parse_activelock_info(apache_xml).expect("must parse activelock");
+        assert_eq!(info.owner, "alice@OFFICE-PC2");
+        assert_eq!(info.client_id.as_deref(), Some("deadbeef01"));
+        assert_eq!(
+            info.token.as_deref(),
+            Some("opaquelocktoken:e71d4fae-5dec-22d6-fea5-00a0c91e6be4")
+        );
+        assert_eq!(info.timeout_secs, 300);
+
+        // External non-VeloMount client (e.g. macOS Finder / MS Office native WebDAV)
+        let ext_xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/doc.xlsx</d:href>
+            <d:propstat><d:prop><d:lockdiscovery><d:activelock>
+            <d:owner><d:href>mailto:bob@corp.local</d:href></d:owner>
+            <d:timeout>Second-180</d:timeout>
+            <d:locktoken><d:href>urn:uuid:1234</d:href></d:locktoken>
+            </d:activelock></d:lockdiscovery></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let ext = parse_activelock_info(ext_xml).expect("must parse external lock");
+        assert_eq!(ext.owner, "mailto:bob@corp.local");
+        assert_eq!(ext.client_id, None);
+        assert_eq!(ext.timeout_secs, 180);
+    }
+}

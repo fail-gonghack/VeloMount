@@ -31,17 +31,17 @@ Windows 탐색기에 원격 드라이브를 표시하려면 무료 오픈소스 
 
 **2단계. VeloMount 다운로드 및 실행**
 👉 [VeloMount 다운로드 페이지(Releases)](https://github.com/fail-gonghack/VeloMount/releases/latest)에서 편한 방식 하나를 선택하세요.
-- **일반 설치형 (초보자 추천):** `velomount-v0.1.2-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
-- **무설치 포터블:** `velomount-v0.1.2-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
+- **일반 설치형 (초보자 추천):** `velomount-v0.1.3-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
+- **무설치 포터블:** `velomount-v0.1.3-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
 
 > **파란색 "Windows의 PC 보호(SmartScreen)" 창이 뜨나요?**
 > 비영리 오픈소스 초기 버전에는 유료 기업용 코드 서명이 아직 적용되어 있지 않아 Windows가 확인 창을 띄울 수 있습니다. 창 왼쪽의 **`추가 정보`**를 누른 뒤 **`실행`**을 클릭하시면 정상 실행됩니다.
 
 **3단계. 드라이브 연결하기**
-1. 화면 오른쪽 아래 **작업 표시줄(트레이)**의 파란색 **V** 아이콘을 더블클릭해 대시보드를 엽니다. *(Windows 표시 언어를 자동 감지하여 한국어/영어로 실행되며, 대시보드 오른쪽 아래 언어 메뉴에서 재시작 없이 실시간 전환할 수 있습니다.)*
+1. VeloMount를 실행하면 메인 대시보드 창이 바로 열립니다. *(Windows 표시 언어를 자동 감지하여 한국어/영어로 실행되며, 대시보드 오른쪽 아래 언어 메뉴에서 재시작 없이 실시간 전환할 수 있습니다. Windows 자동 시작 시에는 `--minimized`로 트레이에서 조용히 실행됩니다.)*
 2. **`+ 드라이브 추가`**를 누르고 사용 중인 서비스(SFTP, NAS SMB/WebDAV, OneDrive, S3 등)와 서버·계정 정보를 입력합니다.
-3. **`연결 테스트`**로 접속을 확인한 뒤 **`저장 후 연결`**을 누르면 Windows 탐색기에 새 드라이브가 바로 나타납니다.
-   *(설정 창을 `X`로 닫아도 드라이브 연결은 끊기지 않고 트레이에서 조용히 유지되며, 트레이 우클릭 메뉴로 언제든 연결·해제·캐시 새로고침을 할 수 있습니다.)*
+3. **`연결 테스트`**로 접속을 확인한 뒤 **`저장 후 연결`**을 누르면 Windows 탐색기에 VeloMount 로고 아이콘과 함께 새 드라이브가 바로 나타납니다.
+   *(창을 `X`로 닫아도 드라이브 연결은 끊기지 않고 트레이에서 조용히 유지되며, 트레이 아이콘 클릭·우클릭으로 언제든 대시보드 열기·연결·해제·캐시 새로고침·잠금 관리를 할 수 있습니다.)*
 
 <details>
 <summary>선택: 터미널(<code>winget</code>) 설치 및 SHA-256 파일 무결성 확인</summary>
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 릴리스 페이지의 `SHA256SUMS.txt`와 다운로드한 파일 해시 비교:
 ```powershell
-Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.3-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -74,20 +74,33 @@ Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
 
 ## 지원 프로토콜 (10종)
 
-단일 `~15.6 MiB` 실행 파일(`7.1 MiB` 포터블 ZIP) 하나로 10종의 원격·로컬 스토리지를 모두 지원합니다.
+단일 `~16.9 MiB` 실행 파일(`7.4 MiB` 포터블 ZIP) 하나로 10종의 원격·로컬 스토리지를 모두 지원합니다.
 
 | 프로토콜 | 쓰기 방식 | 주요 기능 |
 | --- | --- | --- |
 | **SFTP** | 직접 랜덤 쓰기 | Dual-Plane TCP+SSH 분리, 최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + `저사양 서버`(`ChaCha20`) 모드, TOFU/`known_hosts`/SHA-256 핀 고정, 투명 자동 재연결 |
 | **SMB 2.1 / 3.0 / 3.0.2** | 직접 랜덤 쓰기 | 순수 Rust 유저스페이스 구현(NTLMv2 + HMAC-SHA256 / AES-128-CMAC 서명), **커스텀 포트(예: `:4450`) 연결**, **동일 서버 다중 계정 동시 마운트**(Windows 오류 1219 우회) |
 | **NFS v3** | 직접 랜덤 쓰기 | 순수 Rust 유저스페이스 ONC-RPC / Portmapper / MOUNTv3 / NFSv3 — **Windows Home 에디션에서도 별도 기능 설치 없이 동작** |
-| **WebDAV / WebDAVS** | 스테이징 업로드 | Nextcloud, ownCloud, Synology/QNAP NAS; Basic, Bearer, **RFC 7616 HTTP Digest** 인증; 자체 서명 사설 HTTPS(TOFU / SHA-256 핀) 지원 |
+| **WebDAV / WebDAVS** | 스테이징 업로드 | Nextcloud, ownCloud, Synology/QNAP NAS; Basic, Bearer, **RFC 7616 HTTP Digest** 인증; 자체 서명 사설 HTTPS(TOFU / SHA-256 핀); **RFC 4918 Class 2 공유 파일 잠금** 및 `If-Match` 충돌 사본 보호 |
 | **FTP / FTPES / FTPS** | 스테이징 업로드 | 평문, Explicit TLS(`AUTH TLS` + `PROT P`), Implicit TLS; `REST` 바이트 범위 부분 읽기(전체 다운로드 0%), FTP Bounce SSRF 방어, 한글 `UTF-8` + `CP949(EUC-KR)` 자동 폴백 |
 | **HTTP / HTTPS 웹 폴더** | 읽기 전용 | Apache, Nginx(HTML/JSON), lighttpd, Caddy, Python 디렉터리 인덱스(Autoindex)를 HTTP `Range` 부분 시크로 마운트 |
 | **S3 / MinIO / R2 / B2** | 스테이징 업로드 | AWS SigV4, 가상 폴더 지원, 8 MiB 멀티파트 스트리밍 업로드, 서버사이드 `CopyObject` 리네임, 자체 서명 MinIO TLS 핀/TOFU 지원 |
 | **Microsoft OneDrive** | 스테이징 업로드 | 내장 RFC 8252 + RFC 7636 OAuth2 PKCE 브라우저 로그인 및 토큰 자동 갱신 |
 | **Google Drive** *(고급)* | 스테이징 업로드 | 개인 Google 데스크톱 앱 `client_secret_*.json` 원클릭 임포트 + PKCE 브라우저 로그인 *(비영리 오픈소스 특성상 연간 유료 CASA 감사 없이 안전하게 사용 가능)* |
 | **로컬 폴더** | 직접 / 스테이징 | 로컬 폴더 가상 드라이브 매핑 및 엄격한 읽기 전용 마운트 지원 |
+
+---
+
+## 팀 공유 파일 잠금 및 충돌 보호
+
+여러 명이 같은 NAS 폴더나 **동일한 WebDAV 아이디**를 함께 쓸 때도 덮어쓰기 사고 없이 안전하게 협업할 수 있습니다.
+
+- **동일 계정 공용 지원 & 표시 이름 설정:** 같은 서버 계정을 4~5명이 공유해도 `Windows 사용자명@PC이름`으로 편집자를 자동 구분하며, 대시보드 상단 **`도구 → 공유 잠금 표시 이름 설정`**에서 원하는 이름(예: `홍길동 대리`)으로 자유롭게 바꿀 수 있습니다.
+- **후속 사용자 읽기 전용 & 소유자 알림:** 드라이브 설정에서 **`공유 파일 잠금`**을 켜면 타인이 편집 중인 파일은 자동으로 읽기 전용으로 열리고, 누가 편집 중인지 트레이 알림과 `잠긴 파일 관리` 메뉴로 안내합니다.
+- **서버별 자동 선택:** 시놀로지·QNAP·Nextcloud·Apache 등 표준 WebDAV 서버에서는 RFC 4918 서버 잠금을, 그 외 서버·프로토콜(Nginx WebDAV·SFTP·SMB·FTP·클라우드 등)에서는 자동 만료 숨김 잠금 파일로 자동 전환합니다.
+- **기본 충돌 사본 백업 & 팀 설정 공유:** 잠금 옵션을 꺼두었거나 외부(웹·모바일)에서 동시 수정이 발생해도 원본을 덮어쓰지 않고 `(conflict - PC이름 - 날짜)` 사본으로 자동 보존합니다. **`도구 → 프로필 내보내기/가져오기`**로 비밀번호·토큰이 제외된 안전한 JSON 템플릿을 팀원들과 1클릭으로 공유할 수 있습니다.
+
+👉 **자세한 화면 메시지별 대처법과 FAQ:** [팀 공유 파일 잠금 및 충돌 해결 가이드](./docs/shared-file-locking.ko.md)
 
 ---
 

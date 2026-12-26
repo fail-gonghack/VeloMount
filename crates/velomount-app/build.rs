@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust build script that generates VeloMount's multi-size Windows `.ico` icon
-//! (16x16, 32x32, 48x48) and ComCtl32 v6 / Per-Monitor DPI v2 application manifest,
-//! then embeds them into `velomount.exe` via `.rc` resource compilation (`llvm-windres` / `windres` / `rc`).
+//! (16, 24, 32, 48, 64, 128, 256 px, SDF anti-aliased straight-alpha BGRA) and
+//! ComCtl32 v6 / Per-Monitor DPI v2 application manifest, then embeds them into
+//! `velomount.exe` via `.rc` resource compilation (`llvm-windres` / `windres` / `rc`).
 
 use std::env;
 use std::fs;
@@ -22,12 +23,15 @@ fn main() {
     let manifest_path = out_dir.join("velomount.manifest");
     let rc_path = out_dir.join("velomount.rc");
 
-    let ico_bytes = generate_brand_ico(&[16, 32, 48]);
+    let ico_bytes = generate_brand_ico(&[16, 24, 32, 48, 64, 128, 256]);
     fs::write(&ico_path, ico_bytes).expect("failed writing velomount.ico");
 
-    let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.1.0"));
+    let asm_ver = format!("{pkg_ver}.0");
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.1.0" processorArchitecture="*" name="VeloMount.App" type="win32"/>
+  <assemblyIdentity version="{asm_ver}" processorArchitecture="*" name="VeloMount.App" type="win32"/>
   <description>VeloMount Remote Storage Drive Mounter</description>
   <dependency>
     <dependentAssembly>
@@ -43,7 +47,8 @@ fn main() {
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#
+    );
     fs::write(&manifest_path, manifest_xml).expect("failed writing velomount.manifest");
 
     let rc_src = "1 ICON \"velomount.ico\"\n1 24 \"velomount.manifest\"\n";
@@ -161,6 +166,30 @@ fn generate_brand_ico(sizes: &[u32]) -> Vec<u8> {
     out
 }
 
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (bx - r);
+    let qy = (py - cy).abs() - (by - r);
+    let out_x = qx.max(0.0);
+    let out_y = qy.max(0.0);
+    (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
 fn render_ico_dib(size: u32) -> Vec<u8> {
     let w = size as i32;
     let h = size as i32;
@@ -183,51 +212,61 @@ fn render_ico_dib(size: u32) -> Vec<u8> {
     buf.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
     let mut mask_rows = vec![0u8; and_bytes];
+    let scale = 32.0 / (size as f32);
+    // Analytical 1-pixel SDF anti-aliasing width in 32x32 logical coordinates.
+    let aa = scale.max(0.18);
 
-    // Bottom-up BGRA rows (y = h - 1 down to 0)
+    // Bottom-up straight-alpha BGRA rows (y = h - 1 down to 0)
     for row_idx in 0..h {
         let y = h - 1 - row_idx;
-        let fy = (y as f32 + 0.5) * (32.0 / size as f32);
-        for x in 0..w {
-            let fx = (x as f32 + 0.5) * (32.0 / size as f32);
-            let inside_bounds = (2.0..30.0).contains(&fx) && (2.0..30.0).contains(&fy);
-            let mut opaque = inside_bounds;
-            if opaque {
-                let cx = if fx < 6.5 {
-                    6.5 - fx
-                } else if fx > 25.5 {
-                    fx - 25.5
-                } else {
-                    0.0
-                };
-                let cy = if fy < 6.5 {
-                    6.5 - fy
-                } else if fy > 25.5 {
-                    fy - 25.5
-                } else {
-                    0.0
-                };
-                if cx * cx + cy * cy > 20.25 {
-                    opaque = false;
-                }
-            }
+        let fy = (y as f32 + 0.5) * scale;
+        let grad_t = ((fy - 2.0) / 28.0).clamp(0.0, 1.0);
+        // Fluent Cobalt Blue vertical gradient (#2678FF -> #1454D6)
+        let bg_r = 38.0 + (20.0 - 38.0) * grad_t;
+        let bg_g = 120.0 + (84.0 - 120.0) * grad_t;
+        let bg_b = 255.0 + (214.0 - 255.0) * grad_t;
 
-            if !opaque {
+        for x in 0..w {
+            let fx = (x as f32 + 0.5) * scale;
+            // Rounded squircle spanning [2..30] x [2..30] with smooth 6.4 corner radius
+            let d_badge = sd_rounded_box(fx, fy, 16.0, 16.0, 14.0, 14.0, 6.4);
+            let badge_cov = (0.5 - d_badge / aa).clamp(0.0, 1.0);
+
+            if badge_cov <= 0.0 {
                 buf.extend_from_slice(&[0, 0, 0, 0]);
                 let byte_idx = (row_idx as usize) * mask_row_stride + (x as usize) / 8;
                 mask_rows[byte_idx] |= 0x80 >> (x % 8);
-            } else {
-                let in_drive_bar = (22.5..=25.5).contains(&fy) && (7.5..=24.5).contains(&fx);
-                let v_half = (20.5 - fy).max(0.0) * 0.5;
-                let in_left_leg = (6.5..=20.5).contains(&fy) && (fx - (15.5 - v_half)).abs() <= 1.65;
-                let in_right_leg =
-                    (6.5..=20.5).contains(&fy) && (fx - (16.5 + v_half)).abs() <= 1.65;
+                continue;
+            }
 
-                if in_drive_bar || in_left_leg || in_right_leg {
-                    buf.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // Opaque White
-                } else {
-                    buf.extend_from_slice(&[0xF5, 0x66, 0x1E, 0xFF]); // Cobalt Blue #1E66F5 (BGRA)
-                }
+            // Crisp white 'V' emblem + horizontal drive bar with rounded caps
+            let d_left = sd_segment(fx, fy, 9.2, 7.8, 16.0, 19.0) - 1.62;
+            let d_right = sd_segment(fx, fy, 16.0, 19.0, 22.8, 7.8) - 1.62;
+            let d_bar = sd_segment(fx, fy, 8.8, 24.2, 23.2, 24.2) - 1.38;
+            let d_glyph = d_left.min(d_right).min(d_bar);
+            let glyph_cov = (0.5 - d_glyph / aa).clamp(0.0, 1.0);
+
+            // Subtle crisp inner highlight along the top edge of the squircle
+            let rim_band = (1.0 - ((d_badge + 0.7).abs() / 0.9)).clamp(0.0, 1.0);
+            let top_rim = rim_band * (1.0 - grad_t * 1.4).clamp(0.0, 1.0) * 0.16;
+
+            let r = (bg_r * (1.0 - top_rim) + 255.0 * top_rim) * (1.0 - glyph_cov)
+                + 255.0 * glyph_cov;
+            let g = (bg_g * (1.0 - top_rim) + 255.0 * top_rim) * (1.0 - glyph_cov)
+                + 255.0 * glyph_cov;
+            let b = (bg_b * (1.0 - top_rim) + 255.0 * top_rim) * (1.0 - glyph_cov)
+                + 255.0 * glyph_cov;
+            let a = (badge_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+
+            // Straight-alpha BGRA (required by Windows 32-bit ICO format)
+            buf.push(b.round().clamp(0.0, 255.0) as u8);
+            buf.push(g.round().clamp(0.0, 255.0) as u8);
+            buf.push(r.round().clamp(0.0, 255.0) as u8);
+            buf.push(a);
+
+            if a < 128 {
+                let byte_idx = (row_idx as usize) * mask_row_stride + (x as usize) / 8;
+                mask_rows[byte_idx] |= 0x80 >> (x % 8);
             }
         }
     }

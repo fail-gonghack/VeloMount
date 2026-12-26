@@ -6,8 +6,9 @@
 
 use core::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 
-use velomount_core::winfsp_dl;
+use velomount_core::{check_latest_github_release, winfsp_dl, ReleaseCheckResult};
 
 use crate::fluent_ui::{
     apply_win11_window_theme, pt_in_rect, rect, rect_dpi, ButtonStyle, FluentBrushes,
@@ -18,24 +19,43 @@ use crate::win32_ui::{
     catch_wndproc, current_working_set_mib, scale_dpi, shell_open, to_wide, trim_working_set,
     AdjustWindowRectEx, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint,
     GetClientRect, GetDpiForSystem, GetDpiForWindow, GetModuleHandleW, GetSystemMetrics,
-    GetWindowLongPtrW, InvalidateRect, IsWindow, LoadCursorW, RegisterClassExW, SendMessageW,
-    SetBkColor, SetCursor, SetForegroundWindow, SetTextColor, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TrackMouseEvent, UpdateWindow, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDC_HAND, PAINTSTRUCT,
-    RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, InvalidateRect, IsWindow, LoadCursorW, MessageBoxW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetBkColor, SetCursor, SetForegroundWindow, SetTextColor,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackMouseEvent, UpdateWindow, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    PAINTSTRUCT, RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, WM_APP_UPDATE_CHECK_DONE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 /// Exact mandatory copyright notice required by the WinFsp FLOSS Special Exception.
 pub const WINFSP_FLOSS_NOTICE: &str =
     "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)";
 
+pub const VELOMOUNT_GITHUB_REPO_SLUG: &str = "fail-gonghack/VeloMount";
 pub const VELOMOUNT_REPO_URL: &str = "https://github.com/fail-gonghack/VeloMount";
 pub const VELOMOUNT_FEEDBACK_URL: &str =
     "https://github.com/fail-gonghack/VeloMount/issues/new/choose";
+pub const VELOMOUNT_FILE_LOCK_GUIDE_EN_URL: &str =
+    "https://github.com/fail-gonghack/VeloMount/blob/main/docs/shared-file-locking.md";
+pub const VELOMOUNT_FILE_LOCK_GUIDE_KO_URL: &str =
+    "https://github.com/fail-gonghack/VeloMount/blob/main/docs/shared-file-locking.ko.md";
 pub const WINFSP_REPO_URL: &str = "https://github.com/winfsp/winfsp";
+
+/// Returns the localized GitHub user guide URL for shared file locking and conflict recovery.
+pub fn velomount_file_lock_guide_url(anchor: Option<&str>) -> String {
+    let base = match crate::i18n::current_locale_code() {
+        "ko" => VELOMOUNT_FILE_LOCK_GUIDE_KO_URL,
+        _ => VELOMOUNT_FILE_LOCK_GUIDE_EN_URL,
+    };
+    match anchor {
+        Some(a) if !a.is_empty() => format!("{base}#{a}"),
+        _ => String::from(base),
+    }
+}
 
 const ABOUT_CLASS_NAME: &str = "VeloMountAboutWnd";
 const IDC_EDIT_FLOSS_NOTICE: usize = 2003;
@@ -45,9 +65,11 @@ const CLIENT_H: i32 = 340;
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static ABOUT_HWND: AtomicIsize = AtomicIsize::new(0);
+static UPDATE_CHECK_RESULT: Mutex<Option<Result<ReleaseCheckResult, String>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AboutHot {
+    CheckUpdate,
     VeloMountGithub,
     SendFeedback,
     WinFspGithub,
@@ -63,6 +85,7 @@ struct AboutState {
     hovered: Option<AboutHot>,
     pressed: Option<AboutHot>,
     tracking_mouse: bool,
+    checking_update: bool,
 }
 
 /// Returns the active `About` window `HWND` (`0` if not currently open).
@@ -207,6 +230,7 @@ pub fn show_about_window(parent_hwnd: isize, app_icon: isize) -> isize {
         hovered: None,
         pressed: None,
         tracking_mouse: false,
+        checking_update: false,
     }));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -238,6 +262,10 @@ pub fn refresh_about_if_open() {
 }
 
 impl AboutState {
+    fn btn_check_update_rc(&self) -> RECT {
+        rect_dpi(368, 23, 122, 26, self.dpi)
+    }
+
     fn btn_velomount_rc(&self) -> RECT {
         rect_dpi(18, 292, 134, 34, self.dpi)
     }
@@ -255,7 +283,9 @@ impl AboutState {
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<AboutHot> {
-        if pt_in_rect(self.btn_velomount_rc(), x, y) {
+        if !self.checking_update && pt_in_rect(self.btn_check_update_rc(), x, y) {
+            Some(AboutHot::CheckUpdate)
+        } else if pt_in_rect(self.btn_velomount_rc(), x, y) {
             Some(AboutHot::VeloMountGithub)
         } else if pt_in_rect(self.btn_feedback_rc(), x, y) {
             Some(AboutHot::SendFeedback)
@@ -289,21 +319,36 @@ impl AboutState {
             cv.draw_card(rect_dpi(18, 16, 484, 72, d), r_card, p.bg_card, p.border_card);
             cv.draw_brand_badge(scale_dpi(32, d), scale_dpi(31, d), scale_dpi(42, d), false);
             cv.draw_text(
-                rect_dpi(86, 26, 270, 24, d),
+                rect_dpi(86, 25, 160, 24, d),
                 concat!("VeloMount v", env!("CARGO_PKG_VERSION")),
                 self.fonts.hero,
                 p.text_primary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             cv.draw_pill_badge(
-                rect_dpi(396, 28, 92, 22, d),
+                rect_dpi(248, 26, 86, 22, d),
                 "Apache-2.0",
                 p.bg_nav_selected,
                 p.accent_indicator,
                 self.fonts.caption_bold,
             );
+            cv.draw_button(
+                self.btn_check_update_rc(),
+                if self.checking_update {
+                    t("about.btn_checking_update")
+                } else {
+                    t("about.btn_check_update")
+                },
+                ButtonStyle::Secondary,
+                self.hovered == Some(AboutHot::CheckUpdate),
+                self.pressed == Some(AboutHot::CheckUpdate),
+                !self.checking_update,
+                self.fonts.caption_bold,
+                p,
+                d,
+            );
             cv.draw_text(
-                rect_dpi(86, 52, 402, 20, d),
+                rect_dpi(86, 53, 404, 20, d),
                 t("about.subtitle"),
                 self.fonts.body,
                 p.text_secondary,
@@ -540,12 +585,108 @@ unsafe extern "system" fn about_wnd_proc(
                     }
                     if let Some(target) = hit.filter(|_| hit == was) {
                         match target {
+                            AboutHot::CheckUpdate => {
+                                if !st.checking_update {
+                                    st.checking_update = true;
+                                    st.hovered = None;
+                                    unsafe {
+                                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                                    }
+                                    let _ = std::thread::Builder::new()
+                                        .name(String::from("velomount-update-check"))
+                                        .spawn(move || {
+                                            let res = check_latest_github_release(
+                                                VELOMOUNT_GITHUB_REPO_SLUG,
+                                                env!("CARGO_PKG_VERSION"),
+                                            );
+                                            if let Ok(mut g) = UPDATE_CHECK_RESULT.lock() {
+                                                *g = Some(res);
+                                            }
+                                            let target_h = about_window_hwnd();
+                                            if target_h != 0 {
+                                                unsafe {
+                                                    let _ = PostMessageW(
+                                                        target_h,
+                                                        WM_APP_UPDATE_CHECK_DONE,
+                                                        0,
+                                                        0,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                }
+                            }
                             AboutHot::VeloMountGithub => shell_open(VELOMOUNT_REPO_URL),
                             AboutHot::SendFeedback => shell_open(VELOMOUNT_FEEDBACK_URL),
                             AboutHot::WinFspGithub => shell_open(WINFSP_REPO_URL),
                             AboutHot::CloseOk => unsafe {
                                 DestroyWindow(hwnd);
                             },
+                        }
+                    }
+                }
+                0
+            }
+            WM_APP_UPDATE_CHECK_DONE => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    st.checking_update = false;
+                    unsafe {
+                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    }
+                    let outcome = UPDATE_CHECK_RESULT
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    if let Some(res) = outcome {
+                        let title_w = to_wide(t("about.update_title"));
+                        match res {
+                            Ok(info) if info.update_available => {
+                                let body_w = to_wide(&tf(
+                                    "about.update_available",
+                                    &[
+                                        ("latest", &info.latest_version),
+                                        ("current", &info.current_version),
+                                    ],
+                                ));
+                                let ans = unsafe {
+                                    MessageBoxW(
+                                        hwnd,
+                                        body_w.as_ptr(),
+                                        title_w.as_ptr(),
+                                        MB_YESNO | MB_ICONINFORMATION,
+                                    )
+                                };
+                                if ans == IDYES {
+                                    shell_open(&info.release_url);
+                                }
+                            }
+                            Ok(info) => {
+                                let body_w = to_wide(&tf(
+                                    "about.update_latest",
+                                    &[("current", &info.current_version)],
+                                ));
+                                unsafe {
+                                    MessageBoxW(
+                                        hwnd,
+                                        body_w.as_ptr(),
+                                        title_w.as_ptr(),
+                                        MB_OK | MB_ICONINFORMATION,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let body_w =
+                                    to_wide(&tf("about.update_failed", &[("error", &err)]));
+                                unsafe {
+                                    MessageBoxW(
+                                        hwnd,
+                                        body_w.as_ptr(),
+                                        title_w.as_ptr(),
+                                        MB_OK | MB_ICONWARNING,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -582,4 +723,38 @@ unsafe extern "system" fn about_wnd_proc(
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{current_preference, set_language_preference};
+
+    #[test]
+    fn file_lock_guide_url_follows_active_locale_and_anchor() {
+        let _guard = crate::i18n::test_ui_locale_lock();
+        let prev = current_preference();
+
+        set_language_preference("ko");
+        assert_eq!(
+            velomount_file_lock_guide_url(None),
+            VELOMOUNT_FILE_LOCK_GUIDE_KO_URL
+        );
+        assert_eq!(
+            velomount_file_lock_guide_url(Some("conflict-backup")),
+            format!("{VELOMOUNT_FILE_LOCK_GUIDE_KO_URL}#conflict-backup")
+        );
+
+        set_language_preference("en");
+        assert_eq!(
+            velomount_file_lock_guide_url(None),
+            VELOMOUNT_FILE_LOCK_GUIDE_EN_URL
+        );
+        assert_eq!(
+            velomount_file_lock_guide_url(Some("locked-readonly")),
+            format!("{VELOMOUNT_FILE_LOCK_GUIDE_EN_URL}#locked-readonly")
+        );
+
+        set_language_preference(&prev);
+    }
 }

@@ -12,6 +12,7 @@ pub mod chunk_cache;
 #[cfg(feature = "cloud")]
 pub mod cloud;
 pub mod concurrency;
+pub mod file_lock;
 #[cfg(feature = "lan")]
 pub mod ftp;
 #[cfg(feature = "cloud")]
@@ -27,6 +28,8 @@ pub mod smb;
 pub mod staging;
 #[cfg(any(feature = "cloud", feature = "lan"))]
 pub mod tls;
+#[cfg(feature = "cloud")]
+pub mod update;
 pub mod vfs;
 
 #[cfg(feature = "cloud")]
@@ -50,15 +53,31 @@ pub use sftp::{security::HostKeyPolicy, SftpAuth, SftpBackend, SftpConfig};
 pub use smb::{SmbBackend, SmbConfig};
 #[cfg(any(feature = "cloud", feature = "lan"))]
 pub use tls::TlsCertPolicy;
+#[cfg(feature = "cloud")]
+pub use update::{
+    check_latest_github_release, is_newer_semver, parse_semver_core, ReleaseCheckResult,
+};
 
 pub use backend::{
     system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind,
-    InstrumentedBackend, LocalBackend, RemoteEntry, RemoteMetadata, StorageBackend, WriteStrategy,
+    InstrumentedBackend, LocalBackend, NativeLockOutcome, RemoteEntry, RemoteLockInfo,
+    RemoteMetadata, StorageBackend, WriteStrategy,
 };
 pub use chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 pub use concurrency::{IoSemaphore, SemaphorePermit};
-pub use metadata_cache::{MetadataCache, MetadataCacheConfig, ResolvedNode};
-pub use staging::{StagingConfig, StagingManager, UploadErrorHook};
+pub use file_lock::{
+    default_lock_owner_label, is_velolock_filename, lockfile_path_for, target_path_from_lockfile,
+    FileLockConfig, FileLockManager, FileLockMode, FileLockNoticeHook, LockAcquireOutcome,
+    LockMechanism, LockSnapshotEntry, VELOLOCK_PREFIX,
+};
+pub use metadata_cache::{
+    is_app_lock_file_name, is_app_lock_rel_path, MetadataCache, MetadataCacheConfig,
+    RemoteChangeHook, ResolvedNode,
+};
+pub use staging::{
+    build_conflict_copy_path, default_conflict_host_tag, LockTokenLookupHook, StagingConfig,
+    StagingManager, UploadConflictHook, UploadErrorHook, UploadFinishedHook,
+};
 pub use vfs::{VeloVfs, VeloVfsConfig, VfsHandle};
 pub use winfsp_dl;
 

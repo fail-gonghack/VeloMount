@@ -21,12 +21,40 @@ use crate::backend::{
 };
 use crate::chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 use crate::concurrency::IoSemaphore;
+use crate::file_lock::{
+    is_velolock_filename, should_skip_locking, FileLockConfig, FileLockManager,
+    LockAcquireOutcome, LockSnapshotEntry,
+};
 use crate::metadata_cache::{
-    join_rel_path, normalize_fsp_path, MetadataCache, MetadataCacheConfig, ResolvedNode,
+    is_app_lock_rel_path, join_rel_path, normalize_fsp_path, MetadataCache, MetadataCacheConfig,
+    ResolvedNode,
 };
 use crate::staging::{StagingConfig, StagingManager};
 
 const ALLOC_UNIT: u64 = 4096;
+
+// Win32 / NT Desired/Granted Access masks for distinguishing read vs write opens
+const ACCESS_FILE_READ_DATA: u32 = 0x0000_0001;
+const ACCESS_FILE_WRITE_DATA: u32 = 0x0000_0002;
+const ACCESS_FILE_APPEND_DATA: u32 = 0x0000_0004;
+const ACCESS_GENERIC_READ: u32 = 0x8000_0000;
+const ACCESS_GENERIC_WRITE: u32 = 0x4000_0000;
+const ACCESS_GENERIC_ALL: u32 = 0x1000_0000;
+
+#[inline]
+const fn granted_wants_write(granted_access: u32) -> bool {
+    (granted_access
+        & (ACCESS_FILE_WRITE_DATA
+            | ACCESS_FILE_APPEND_DATA
+            | ACCESS_GENERIC_WRITE
+            | ACCESS_GENERIC_ALL))
+        != 0
+}
+
+#[inline]
+const fn granted_wants_read_data(granted_access: u32) -> bool {
+    (granted_access & (ACCESS_FILE_READ_DATA | ACCESS_GENERIC_READ | ACCESS_GENERIC_ALL)) != 0
+}
 
 #[inline]
 fn round_up_alloc(size: u64) -> u64 {
@@ -48,6 +76,8 @@ pub struct VeloVfsConfig {
     pub metadata_cache: MetadataCacheConfig,
     pub chunk_cache: ChunkCacheConfig,
     pub staging: StagingConfig,
+    /// Multi-user collaborative file locking (RFC 4918 WebDAV LOCK + cooperative lockfile fallback).
+    pub file_lock: FileLockConfig,
 }
 
 impl Default for VeloVfsConfig {
@@ -59,6 +89,7 @@ impl Default for VeloVfsConfig {
             metadata_cache: MetadataCacheConfig::default(),
             chunk_cache: ChunkCacheConfig::default(),
             staging: StagingConfig::default(),
+            file_lock: FileLockConfig::default(),
         }
     }
 }
@@ -91,6 +122,8 @@ pub struct VfsHandle {
     /// Tracks whether this handle created or mutated a file on a `DirectRandomWrite` backend
     /// so `flush` / `cleanup` / `close` can flush pipelined writes and close the remote handle.
     direct_write_active: AtomicBool,
+    /// Canonical path currently locked in `FileLockManager` by this handle (if any).
+    lock_held_path: Mutex<Option<String>>,
     /// Optional small-file write-through buffer populated strictly on verified remote flush/close.
     write_through: Mutex<WriteThroughState>,
 }
@@ -239,6 +272,7 @@ pub struct VeloVfs<B: StorageBackend> {
     meta_cache: Arc<MetadataCache>,
     chunk_cache: Arc<ChunkCache<B>>,
     staging: Option<StagingManager<B>>,
+    file_lock: Arc<FileLockManager<B>>,
     /// In-memory attribute overrides (e.g. `FILE_ATTRIBUTE_READONLY`, `HIDDEN`) for backends
     /// whose remote metadata only exposes basic POSIX/Cloud properties.
     attr_overrides: Mutex<HashMap<u64, u32>>,
@@ -255,16 +289,44 @@ impl<B: StorageBackend> VeloVfs<B> {
             config.chunk_cache,
         ));
 
+        // Automatically invalidate stale RAM read chunks whenever `MetadataCache` observes
+        // an out-of-band remote file change (modified `size`, `last_write_time`, or `etag`).
+        {
+            let cc_hook = chunk_cache.clone();
+            meta_cache.set_on_remote_change(Arc::new(move |file_id, _path| {
+                let _ = cc_hook.invalidate_file(file_id);
+            }));
+        }
+
+        let lock_cfg = if read_only {
+            FileLockConfig {
+                mode: crate::file_lock::FileLockMode::Off,
+                ..config.file_lock
+            }
+        } else {
+            config.file_lock
+        };
+        let file_lock = Arc::new(FileLockManager::new(backend.clone(), lock_cfg));
+
         let staging = if read_only {
             None
         } else {
             match backend.write_strategy() {
-                WriteStrategy::StageAndUpload => Some(StagingManager::new(
-                    backend.clone(),
-                    meta_cache.clone(),
-                    chunk_cache.clone(),
-                    config.staging,
-                )?),
+                WriteStrategy::StageAndUpload => {
+                    let st = StagingManager::new(
+                        backend.clone(),
+                        meta_cache.clone(),
+                        chunk_cache.clone(),
+                        config.staging,
+                    )?;
+                    if file_lock.is_enabled() {
+                        let fl_tok = file_lock.clone();
+                        st.set_lock_token_lookup(Arc::new(move |path| fl_tok.owned_token_for(path)));
+                        let fl_fin = file_lock.clone();
+                        st.set_on_upload_finished(Arc::new(move |path| fl_fin.on_upload_finished(path)));
+                    }
+                    Some(st)
+                }
                 WriteStrategy::DirectRandomWrite => None,
             }
         };
@@ -277,6 +339,7 @@ impl<B: StorageBackend> VeloVfs<B> {
             meta_cache,
             chunk_cache,
             staging,
+            file_lock,
             attr_overrides: Mutex::new(HashMap::new()),
         })
     }
@@ -286,11 +349,12 @@ impl<B: StorageBackend> VeloVfs<B> {
         self.read_only
     }
 
-    /// Clears all cached metadata, directory listings, negative lookups, and read chunks
-    /// without disturbing any in-progress staged background uploads.
+    /// Clears all cached metadata, directory listings, negative lookups, read chunks,
+    /// and cached peer lock observations without disturbing in-progress staged uploads or owned locks.
     pub fn clear_caches(&self) {
         self.meta_cache.clear_all();
         self.chunk_cache.clear_all();
+        self.file_lock.clear_peer_cache();
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -309,11 +373,43 @@ impl<B: StorageBackend> VeloVfs<B> {
         &self.read_semaphore
     }
 
+    pub fn file_lock(&self) -> &Arc<FileLockManager<B>> {
+        &self.file_lock
+    }
+
+    /// Returns a snapshot of active locks (both owned by this mount and observed from peers).
+    pub fn active_locks_snapshot(&self) -> Vec<LockSnapshotEntry> {
+        self.file_lock.active_locks_snapshot()
+    }
+
+    /// Force-unlocks a path (owned or orphaned peer lock) and clears stale metadata cache.
+    pub fn force_unlock(&self, canonical_path: &str) -> BackendResult<()> {
+        let res = self.file_lock.force_unlock(canonical_path);
+        self.meta_cache.invalidate_entry(canonical_path);
+        res
+    }
+
+    /// Number of conflicting uploads preserved as sibling conflict backup copies.
+    pub fn conflict_backup_count(&self) -> usize {
+        match &self.staging {
+            Some(st) => st.conflict_backup_count(),
+            None => 0,
+        }
+    }
+
     /// Waits up to `timeout` for all background staged uploads to complete.
     pub fn flush_pending_uploads(&self, timeout: Duration) -> bool {
         match &self.staging {
             Some(st) => st.flush_all(timeout),
             None => true,
+        }
+    }
+
+    /// Returns the number of staged files currently uploading or queued for background upload.
+    pub fn pending_upload_count(&self) -> usize {
+        match &self.staging {
+            Some(st) => st.pending_upload_count(),
+            None => 0,
         }
     }
 
@@ -324,7 +420,7 @@ impl<B: StorageBackend> VeloVfs<B> {
         }
     }
 
-    fn effective_attributes(&self, file_id: u64, base_md: &RemoteMetadata) -> u32 {
+    fn effective_attributes(&self, file_id: u64, canonical_path: &str, base_md: &RemoteMetadata) -> u32 {
         let mut attrs = if let Some(&ov) = self
             .attr_overrides
             .lock()
@@ -335,14 +431,16 @@ impl<B: StorageBackend> VeloVfs<B> {
         } else {
             base_md.to_file_attributes()
         };
-        if self.read_only {
+        if self.read_only
+            || (!base_md.is_dir() && self.file_lock.is_locked_by_other(canonical_path).is_some())
+        {
             attrs = (attrs & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
         }
         attrs
     }
 
     fn effective_file_info(&self, node: &ResolvedNode) -> FileInfo {
-        let attrs = self.effective_attributes(node.index_number, &node.metadata);
+        let attrs = self.effective_attributes(node.index_number, &node.canonical_path, &node.metadata);
         let (size, mtime) = if !node.metadata.is_dir() {
             if let Some(st) = &self.staging {
                 if let Some((s_size, s_mtime)) = st.overlay_meta(node.index_number) {
@@ -461,6 +559,58 @@ impl<B: StorageBackend> VeloVfs<B> {
         }
     }
 
+    /// Ensures the current handle owns a collaborative write lock before mutating an existing file.
+    fn ensure_write_lock_for_handle(
+        &self,
+        context: &VfsHandle,
+        canonical: &str,
+    ) -> FspResult<()> {
+        if !self.file_lock.is_enabled() || context.is_dir || should_skip_locking(canonical) {
+            return Ok(());
+        }
+        if context
+            .lock_held_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Ok(());
+        }
+        // Only lock files that already exist on remote (newly created staged files are not remote yet)
+        if let Some(st) = &self.staging {
+            if st.exists_on_remote(context.file_id) == Some(false) {
+                return Ok(());
+            }
+        }
+        match self.file_lock.acquire_write_lock(canonical) {
+            Ok(LockAcquireOutcome::Acquired) => {
+                *context
+                    .lock_held_path
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(canonical.to_string());
+                Ok(())
+            }
+            Ok(LockAcquireOutcome::LockedByOther { .. }) => Err(NtStatus::SHARING_VIOLATION),
+            Err(e) => Err(e.to_ntstatus()),
+        }
+    }
+
+    fn release_handle_lock(&self, context: &VfsHandle, defer_if_uploading: bool) {
+        let held = context
+            .lock_held_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(path) = held {
+            let pending = defer_if_uploading
+                && self
+                    .staging
+                    .as_ref()
+                    .is_some_and(|st| st.has_pending_upload(context.file_id));
+            self.file_lock.release_write_lock(&path, pending);
+        }
+    }
+
     fn handle_path(ctx: &VfsHandle) -> String {
         ctx.canonical_path
             .lock()
@@ -522,7 +672,10 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         let node = self
             .resolve_node(&norm)
             .map_err(|e| e.to_ntstatus())?;
-        let attrs = self.effective_attributes(node.index_number, &node.metadata);
+        if !node.metadata.is_dir() {
+            let _ = self.file_lock.recheck_cached_peer_lock(&node.canonical_path);
+        }
+        let attrs = self.effective_attributes(node.index_number, &node.canonical_path, &node.metadata);
         Ok(SecurityByName::permissive(attrs))
     }
 
@@ -573,6 +726,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     staged_counted: AtomicBool::new(false),
                     staged_dirty_writer: AtomicBool::new(false),
                     direct_write_active: AtomicBool::new(false),
+                    lock_held_path: Mutex::new(None),
                     write_through: Mutex::new(WriteThroughState::Disabled),
                 },
                 info,
@@ -598,6 +752,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 };
                 let node = self.meta_cache.on_created(&target_canonical, synth_md);
                 staging
@@ -641,6 +796,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 staged_counted: AtomicBool::new(staged_counted),
                 staged_dirty_writer: AtomicBool::new(staged_counted),
                 direct_write_active: AtomicBool::new(direct_write_active),
+                lock_held_path: Mutex::new(None),
                 write_through: Mutex::new(initial_wt),
             },
             info,
@@ -651,13 +807,13 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         &self,
         path: &FspPath<'_>,
         create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
     ) -> FspResult<(Self::FileContext, FileInfo)> {
         if self.read_only && (create_options & FILE_DELETE_ON_CLOSE) != 0 {
             return Err(NtStatus::MEDIA_WRITE_PROTECTED);
         }
         let norm = normalize_fsp_path(path).map_err(|e| e.to_ntstatus())?;
-        let node = self
+        let mut node = self
             .resolve_node(&norm)
             .map_err(|e| e.to_ntstatus())?;
 
@@ -666,6 +822,47 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         }
         if (create_options & FILE_NON_DIRECTORY_FILE) != 0 && node.metadata.is_dir() {
             return Err(NtStatus::FILE_IS_A_DIRECTORY);
+        }
+
+        let mut lock_held_path = None;
+        if self.file_lock.is_enabled()
+            && !node.metadata.is_dir()
+            && !should_skip_locking(&node.canonical_path)
+        {
+            if granted_wants_write(granted_access) {
+                match self.file_lock.acquire_write_lock(&node.canonical_path) {
+                    Ok(LockAcquireOutcome::Acquired) => {
+                        lock_held_path = Some(node.canonical_path.clone());
+                        // Refresh remote metadata/ETag immediately upon acquiring write lock so
+                        // edits always start against the latest remote version (and drop stale chunks).
+                        if let Ok(fresh) = self
+                            .meta_cache
+                            .resolve_fresh(&*self.backend, &node.canonical_path)
+                        {
+                            node = fresh;
+                        }
+                    }
+                    Ok(LockAcquireOutcome::LockedByOther { .. }) => {
+                        // Returning `STATUS_SHARING_VIOLATION` causes MS Office, Hancom, LibreOffice,
+                        // AutoCAD, etc. to re-open with read-only access and display read-only mode.
+                        return Err(NtStatus::SHARING_VIOLATION);
+                    }
+                    Err(e) => {
+                        return Err(e.to_ntstatus());
+                    }
+                }
+            } else if granted_wants_read_data(granted_access) {
+                // On a data read open, check whether another user holds a lock so `FileInfo`
+                // accurately exposes `FILE_ATTRIBUTE_READONLY` and notifies the user who is editing.
+                let peer_owner = self
+                    .file_lock
+                    .is_locked_by_other(&node.canonical_path)
+                    .or_else(|| self.file_lock.check_locked_by_other_fresh(&node.canonical_path));
+                if let Some(owner) = peer_owner {
+                    self.file_lock
+                        .notify_locked_by_other(&node.canonical_path, &owner);
+                }
+            }
         }
 
         let staged_counted = if !node.metadata.is_dir() {
@@ -687,6 +884,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 staged_counted: AtomicBool::new(staged_counted),
                 staged_dirty_writer: AtomicBool::new(false),
                 direct_write_active: AtomicBool::new(false),
+                lock_held_path: Mutex::new(lock_held_path),
                 write_through: Mutex::new(WriteThroughState::Disabled),
             },
             info,
@@ -711,10 +909,11 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
 
-        let cur_attrs = self.effective_attributes(context.file_id, &current_node.metadata);
+        let cur_attrs = self.effective_attributes(context.file_id, &canonical, &current_node.metadata);
         if (cur_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
             return Err(NtStatus::ACCESS_DENIED);
         }
+        self.ensure_write_lock_for_handle(context, &canonical)?;
 
         let inv_gen = self.chunk_cache.invalidate_file(context.file_id);
 
@@ -739,7 +938,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             Some(staging) => {
                 let already = context.staged_counted.load(Ordering::Acquire);
                 let now = staging
-                    .overwrite_staged(context.file_id, &canonical, already)
+                    .overwrite_staged(context.file_id, &canonical, Some(&current_node.metadata), already)
                     .map_err(|e| e.to_ntstatus())?;
                 if !already {
                     context.staged_counted.store(true, Ordering::Release);
@@ -751,7 +950,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     size: 0,
                     last_write_time: now,
                     last_access_time: now,
-                    ..current_node.metadata
+                    ..current_node.metadata.clone()
                 }
             }
         };
@@ -806,11 +1005,13 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 let _ = self.backend.close_file(&canonical);
             }
 
+            let lock_token = self.file_lock.owned_token_for(&canonical);
             let rm_ok = if context.is_dir {
                 self.backend.remove_dir(&canonical).is_ok()
             } else if existed_remote {
                 matches!(
-                    self.backend.remove_file(&canonical),
+                    self.backend
+                        .remove_file_with_lock(&canonical, lock_token.as_deref()),
                     Ok(()) | Err(BackendError::NotFound)
                 )
             } else {
@@ -818,12 +1019,19 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             };
 
             if rm_ok {
+                *context
+                    .lock_held_path
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.file_lock.on_deleted(&canonical);
                 self.chunk_cache.invalidate_file(context.file_id);
                 self.meta_cache.on_removed(&canonical);
                 self.attr_overrides
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&context.file_id);
+            } else {
+                self.release_handle_lock(context, false);
             }
             return;
         }
@@ -852,6 +1060,8 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 }
             }
         }
+        // Release any held collaborative write lock (deferring unlock until background staged upload finishes).
+        self.release_handle_lock(context, true);
     }
 
     fn close(&self, context: Self::FileContext) {
@@ -874,6 +1084,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 }
             }
         }
+        self.release_handle_lock(&context, true);
     }
 
     fn read(&self, context: &Self::FileContext, offset: u64, buf: &mut [u8]) -> FspResult<usize> {
@@ -922,6 +1133,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         let current_node = self
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
+        self.ensure_write_lock_for_handle(context, &canonical)?;
 
         match &self.staging {
             None => {
@@ -969,7 +1181,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     .write_at(
                         context.file_id,
                         &canonical,
-                        current_node.metadata.size,
+                        &current_node.metadata,
                         mode.offset,
                         mode.write_to_eof,
                         mode.constrained_io,
@@ -983,11 +1195,16 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 if !context.staged_dirty_writer.swap(true, Ordering::AcqRel) {
                     staging.mark_writer_handle(context.file_id);
                 }
+                // App companion lock files (`~$*`, `.~lock.*#`, `*.dwl*`) often stay open while
+                // the document is edited; push them promptly so sibling PCs observe them right away.
+                if is_app_lock_rel_path(&canonical) {
+                    staging.schedule_immediate_upload(context.file_id);
+                }
                 self.chunk_cache.invalidate_file(context.file_id);
                 let new_md = RemoteMetadata {
                     size: new_size,
                     last_write_time: now,
-                    ..current_node.metadata
+                    ..current_node.metadata.clone()
                 };
                 let updated = self
                     .meta_cache
@@ -1019,6 +1236,12 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                             let _ = self.chunk_cache.invalidate_file(ctx.file_id);
                             return Err(e.to_ntstatus());
                         }
+                    }
+                }
+                if let Some(st) = &self.staging {
+                    let canonical = Self::handle_path(ctx);
+                    if is_app_lock_rel_path(&canonical) {
+                        let _ = st.sync_file_now(ctx.file_id);
                     }
                 }
                 Ok(Some(self.get_file_info(ctx)?))
@@ -1108,6 +1331,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         {
             return Ok(current_info);
         }
+        self.ensure_write_lock_for_handle(context, &canonical)?;
 
         let inv_gen = self.chunk_cache.invalidate_file(context.file_id);
 
@@ -1139,7 +1363,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     .set_len(
                         context.file_id,
                         &canonical,
-                        current_node.metadata.size,
+                        &current_node.metadata,
                         new_size,
                         already,
                     )
@@ -1153,7 +1377,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 let new_md = RemoteMetadata {
                     size: sz,
                     last_write_time: now,
-                    ..current_node.metadata
+                    ..current_node.metadata.clone()
                 };
                 let updated = self
                     .meta_cache
@@ -1176,7 +1400,10 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         let node = self
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
-        let attrs = self.effective_attributes(context.file_id, &node.metadata);
+        if !context.is_dir && self.file_lock.check_locked_by_other_fresh(&canonical).is_some() {
+            return Err(NtStatus::SHARING_VIOLATION);
+        }
+        let attrs = self.effective_attributes(context.file_id, &canonical, &node.metadata);
         if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
             return Err(NtStatus::CANNOT_DELETE);
         }
@@ -1231,14 +1458,34 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
         }
 
+        if !src_node.metadata.is_dir()
+            && self
+                .file_lock
+                .check_locked_by_other_fresh(&src_node.canonical_path)
+                .is_some()
+        {
+            return Err(NtStatus::SHARING_VIOLATION);
+        }
+
         let same_ci = src_node.canonical_path.to_uppercase() == dst_canonical.to_uppercase();
         if !same_ci {
             if let Ok(existing_dst) = self.resolve_node(&dst_canonical) {
                 if !replace_if_exists {
                     return Err(NtStatus::OBJECT_NAME_COLLISION);
                 }
-                let dst_attrs =
-                    self.effective_attributes(existing_dst.index_number, &existing_dst.metadata);
+                if !existing_dst.metadata.is_dir()
+                    && self
+                        .file_lock
+                        .check_locked_by_other_fresh(&dst_canonical)
+                        .is_some()
+                {
+                    return Err(NtStatus::SHARING_VIOLATION);
+                }
+                let dst_attrs = self.effective_attributes(
+                    existing_dst.index_number,
+                    &existing_dst.canonical_path,
+                    &existing_dst.metadata,
+                );
                 if src_node.metadata.is_dir()
                     || existing_dst.metadata.is_dir()
                     || (dst_attrs & FILE_ATTRIBUTE_READONLY) != 0
@@ -1273,10 +1520,29 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 .map_err(|e| e.to_ntstatus())?;
         }
 
+        let src_token = self.file_lock.owned_token_for(&src_node.canonical_path);
+        let dst_token = self.file_lock.owned_token_for(&dst_canonical);
         self.backend
-            .rename(&src_node.canonical_path, &dst_canonical, replace_if_exists)
+            .rename_with_lock(
+                &src_node.canonical_path,
+                &dst_canonical,
+                replace_if_exists,
+                src_token.as_deref(),
+                dst_token.as_deref(),
+            )
             .map_err(|e| e.to_ntstatus())?;
 
+        self.file_lock
+            .on_renamed(&src_node.canonical_path, &dst_canonical);
+        {
+            let mut held = context
+                .lock_held_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if held.is_some() {
+                *held = Some(dst_canonical.clone());
+            }
+        }
         self.chunk_cache.invalidate_file(src_node.index_number);
         self.meta_cache
             .on_renamed(&src_node.canonical_path, &dst_canonical);
@@ -1335,6 +1601,20 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 });
             }
 
+            if self.file_lock.is_enabled() {
+                let mut observed_lockfiles = Vec::new();
+                children.retain(|c| {
+                    if !c.metadata.is_dir() && is_velolock_filename(&c.display_name) {
+                        observed_lockfiles.push(c.display_name.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.file_lock
+                    .observe_dir_listing(&dir_node.canonical_path, &observed_lockfiles);
+            }
+
             if dir_node.canonical_path != "/" {
                 let self_info = self.effective_file_info(&dir_node);
                 if !writer.push_str(".", &self_info)? {
@@ -1378,6 +1658,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
 
     fn on_dispatcher_stopped(&self, _normally: bool) {
         let _ = self.flush_pending_uploads(Duration::from_secs(5));
+        self.file_lock.release_all_owned();
     }
 }
 
@@ -1930,6 +2211,292 @@ mod tests {
         vfs.cleanup(&r_ctx, None, CleanupFlags::NONE);
         vfs.close(r_ctx);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_change_automatically_invalidates_stale_chunk_cache() {
+        let tmp = std::env::temp_dir().join(format!("velomount_stale_chunk_{}", now_filetime()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("shared.txt"), b"version-one-content").unwrap();
+
+        let backend = Arc::new(LocalBackend::new(&tmp, WriteStrategy::StageAndUpload).unwrap());
+        let vfs = VeloVfs::new(
+            backend,
+            VeloVfsConfig {
+                metadata_cache: MetadataCacheConfig {
+                    entry_ttl: Duration::from_millis(20),
+                    dir_ttl: Duration::from_millis(20),
+                    ..MetadataCacheConfig::default()
+                },
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        let w_file = wide_path(r"\shared.txt");
+        let p_file = FspPath::from_u16_slice(&w_file);
+
+        // 1. Read v1 into ChunkCache
+        let (c1, _) = vfs.open(&p_file, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_READ_DATA).unwrap();
+        let mut b1 = vec![0u8; 64];
+        let n1 = vfs.read(&c1, 0, &mut b1).unwrap();
+        assert_eq!(&b1[..n1], b"version-one-content");
+        vfs.close(c1);
+
+        // 2. External user modifies remote file out-of-band; wait for MetadataCache TTL
+        std::thread::sleep(Duration::from_millis(40));
+        fs::write(tmp.join("shared.txt"), b"version-TWO-updated-by-peer!!").unwrap();
+
+        // 3. Without any manual clear_caches(), next open & read must see v2!
+        let (c2, info2) = vfs
+            .open(&p_file, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_READ_DATA)
+            .unwrap();
+        assert_eq!(info2.file_size, 29);
+        let mut b2 = vec![0u8; 64];
+        let n2 = vfs.read(&c2, 0, &mut b2).unwrap();
+        assert_eq!(&b2[..n2], b"version-TWO-updated-by-peer!!");
+        vfs.close(c2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staged_conflict_preserves_backup_copy_instead_of_overwriting() {
+        let tmp = std::env::temp_dir().join(format!("velomount_conflict_copy_{}", now_filetime()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("plan.txt"), b"initial-v1").unwrap();
+
+        let conflicts: Arc<Mutex<Vec<(String, String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let conflicts_cb = conflicts.clone();
+
+        let backend = Arc::new(LocalBackend::new(&tmp, WriteStrategy::StageAndUpload).unwrap());
+        let vfs = VeloVfs::new(
+            backend,
+            VeloVfsConfig {
+                staging: StagingConfig {
+                    conflict_protection: true,
+                    conflict_host_tag: String::from("PC-BOB"),
+                    on_upload_conflict: Some(Arc::new(move |orig, bak, reason| {
+                        conflicts_cb.lock().unwrap().push((
+                            orig.to_string(),
+                            bak.to_string(),
+                            reason.to_string(),
+                        ));
+                    })),
+                    ..StagingConfig::default()
+                },
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        let w_file = wide_path(r"\plan.txt");
+        let p_file = FspPath::from_u16_slice(&w_file);
+
+        // Bob opens and edits while file is still v1
+        let (ctx, _) = vfs
+            .open(&p_file, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_WRITE_DATA)
+            .unwrap();
+        vfs.overwrite(&ctx, FILE_ATTRIBUTE_ARCHIVE, false, 0).unwrap();
+        vfs.write(
+            &ctx,
+            WriteMode {
+                offset: 0,
+                write_to_eof: false,
+                constrained_io: false,
+            },
+            b"bobs-offline-edits",
+        )
+        .unwrap();
+
+        // Meanwhile, Alice updates the remote file out-of-band before Bob closes!
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(tmp.join("plan.txt"), b"alices-newer-saved-version").unwrap();
+
+        // Bob closes -> background upload detects remote change and writes conflict backup copy
+        vfs.cleanup(&ctx, None, CleanupFlags::NONE);
+        vfs.close(ctx);
+        assert!(vfs.flush_pending_uploads(Duration::from_secs(5)));
+
+        // Alice's original file MUST remain intact!
+        assert_eq!(
+            fs::read_to_string(tmp.join("plan.txt")).unwrap(),
+            "alices-newer-saved-version"
+        );
+        assert_eq!(vfs.conflict_backup_count(), 1);
+        let events = conflicts.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "/plan.txt");
+        let backup_name = events[0].1.trim_start_matches('/');
+        assert!(backup_name.contains("conflict - PC-BOB"));
+        assert!(backup_name.ends_with(".txt"));
+        assert_eq!(
+            fs::read_to_string(tmp.join(backup_name)).unwrap(),
+            "bobs-offline-edits"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_lock_denies_second_writer_marks_readonly_and_releases_after_upload() {
+        use crate::file_lock::FileLockMode;
+
+        let tmp = std::env::temp_dir().join(format!("velomount_vfs_lock_{}", now_filetime()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Budget.xlsx"), b"initial-sheet").unwrap();
+
+        let bob_notices: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bob_notices_cb = bob_notices.clone();
+
+        let backend = Arc::new(LocalBackend::new(&tmp, WriteStrategy::StageAndUpload).unwrap());
+        let vfs_alice = VeloVfs::new(
+            backend.clone(),
+            VeloVfsConfig {
+                metadata_cache: MetadataCacheConfig {
+                    entry_ttl: Duration::from_millis(20),
+                    dir_ttl: Duration::from_millis(20),
+                    ..MetadataCacheConfig::default()
+                },
+                file_lock: FileLockConfig {
+                    mode: FileLockMode::LockfileOnly,
+                    owner_label: String::from("Alice@PC-A"),
+                    client_id: String::from("alice-id"),
+                    lease_ttl_secs: 60,
+                    ..FileLockConfig::default()
+                },
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        let vfs_bob = VeloVfs::new(
+            backend,
+            VeloVfsConfig {
+                metadata_cache: MetadataCacheConfig {
+                    entry_ttl: Duration::from_millis(20),
+                    dir_ttl: Duration::from_millis(20),
+                    ..MetadataCacheConfig::default()
+                },
+                file_lock: FileLockConfig {
+                    mode: FileLockMode::LockfileOnly,
+                    owner_label: String::from("Bob@PC-B"),
+                    client_id: String::from("bob-id"),
+                    lease_ttl_secs: 60,
+                    on_locked_by_other: Some(Arc::new(move |path, owner| {
+                        bob_notices_cb
+                            .lock()
+                            .unwrap()
+                            .push((path.to_string(), owner.to_string()));
+                    })),
+                    ..FileLockConfig::default()
+                },
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        let w_file = wide_path(r"\Budget.xlsx");
+        let p_file = FspPath::from_u16_slice(&w_file);
+
+        // 1. Alice opens for read+write -> acquires lock cleanly
+        let (a_ctx, a_info) = vfs_alice
+            .open(
+                &p_file,
+                FILE_NON_DIRECTORY_FILE,
+                ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+            )
+            .unwrap();
+        assert_eq!(a_info.file_attributes & FILE_ATTRIBUTE_READONLY, 0);
+        assert!(tmp.join(".velolock.Budget.xlsx").is_file());
+
+        // 2. Bob tries to open for write -> SHARING_VIOLATION + notified of Alice
+        let bob_write_err = vfs_bob
+            .open(
+                &p_file,
+                FILE_NON_DIRECTORY_FILE,
+                ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+            )
+            .err();
+        assert_eq!(bob_write_err, Some(NtStatus::SHARING_VIOLATION));
+        assert!(
+            bob_notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, o)| p == "/Budget.xlsx" && o == "Alice@PC-A"),
+            "Bob must be notified that Alice@PC-A owns the lock"
+        );
+
+        // 3. Bob opens read-only -> succeeds AND dynamically receives FILE_ATTRIBUTE_READONLY!
+        let (b_ctx, b_info) = vfs_bob
+            .open(&p_file, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_READ_DATA)
+            .unwrap();
+        assert_ne!(
+            b_info.file_attributes & FILE_ATTRIBUTE_READONLY,
+            0,
+            "second user must see FILE_ATTRIBUTE_READONLY while Alice holds lock"
+        );
+        // Bob cannot delete Alice's locked file
+        assert_eq!(
+            vfs_bob.can_delete(&b_ctx, &p_file).err(),
+            Some(NtStatus::SHARING_VIOLATION)
+        );
+        vfs_bob.close(b_ctx);
+
+        // 4. Alice saves edits and closes -> upload completes -> lock is automatically released
+        vfs_alice
+            .overwrite(&a_ctx, FILE_ATTRIBUTE_ARCHIVE, false, 0)
+            .unwrap();
+        vfs_alice
+            .write(
+                &a_ctx,
+                WriteMode {
+                    offset: 0,
+                    write_to_eof: false,
+                    constrained_io: false,
+                },
+                b"alice-final-sheet",
+            )
+            .unwrap();
+        vfs_alice.cleanup(&a_ctx, None, CleanupFlags::NONE);
+        vfs_alice.close(a_ctx);
+        assert!(vfs_alice.flush_pending_uploads(Duration::from_secs(5)));
+        // Give the upload worker a tiny moment to run `on_upload_finished` unlock callback
+        for _ in 0..20 {
+            if !tmp.join(".velolock.Budget.xlsx").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !tmp.join(".velolock.Budget.xlsx").exists(),
+            "lockfile must be removed once Alice's upload completes"
+        );
+
+        // 5. Bob can now acquire write access and reads Alice's latest content (not stale!)
+        std::thread::sleep(Duration::from_millis(30));
+        let (b_ctx2, b_info2) = vfs_bob
+            .open(
+                &p_file,
+                FILE_NON_DIRECTORY_FILE,
+                ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+            )
+            .unwrap();
+        assert_eq!(b_info2.file_attributes & FILE_ATTRIBUTE_READONLY, 0);
+        let mut got = vec![0u8; 64];
+        let n = vfs_bob.read(&b_ctx2, 0, &mut got).unwrap();
+        assert_eq!(&got[..n], b"alice-final-sheet");
+        vfs_bob.cleanup(&b_ctx2, None, CleanupFlags::NONE);
+        vfs_bob.close(b_ctx2);
+
+        drop(vfs_alice);
+        drop(vfs_bob);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

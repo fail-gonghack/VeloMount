@@ -1055,6 +1055,7 @@ async fn smb_create(
             creation_time: if ctime > 0 { ctime } else { now },
             last_access_time: if atime > 0 { atime } else { now },
             last_write_time: if mtime > 0 { mtime } else { now },
+            etag: None,
         },
     ))
 }
@@ -1294,6 +1295,7 @@ fn parse_file_id_both_dir_info(buf: &[u8], out: &mut Vec<RemoteEntry>) {
                         creation_time: if ctime > 0 { ctime } else { now },
                         last_access_time: if atime > 0 { atime } else { now },
                         last_write_time: if mtime > 0 { mtime } else { now },
+                        etag: None,
                     },
                 });
             }

@@ -70,11 +70,21 @@ struct VeloHttpTransport {
     digest: Option<Arc<DigestAuthState>>,
 }
 
-struct DigestAuthState {
+pub(crate) struct DigestAuthState {
     username: String,
     password: SecretString,
     /// Atomically pairs the latest server `DigestChallenge` with its monotonic `nc` counter.
     state: Mutex<Option<(DigestChallenge, u32)>>,
+}
+
+impl DigestAuthState {
+    pub(crate) fn new(username: String, password: SecretString) -> Self {
+        Self {
+            username,
+            password,
+            state: Mutex::new(None),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -299,7 +309,7 @@ pub(crate) fn build_digest_authorization_header(
 }
 
 impl DigestAuthState {
-    fn preemptive_header(&self, method: &str, uri_pq: &str) -> Option<HeaderValue> {
+    pub(crate) fn preemptive_header(&self, method: &str, uri_pq: &str) -> Option<HeaderValue> {
         let (ch, nc) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let (ref ch, ref mut last_nc) = *guard.as_mut()?;
@@ -317,7 +327,7 @@ impl DigestAuthState {
         HeaderValue::from_str(&val).ok()
     }
 
-    fn update_and_sign(&self, resp_headers: &http::HeaderMap, method: &str, uri_pq: &str) -> Option<HeaderValue> {
+    pub(crate) fn update_and_sign(&self, resp_headers: &http::HeaderMap, method: &str, uri_pq: &str) -> Option<HeaderValue> {
         for hv in resp_headers.get_all(WWW_AUTHENTICATE) {
             let Ok(s) = hv.to_str() else {
                 continue;

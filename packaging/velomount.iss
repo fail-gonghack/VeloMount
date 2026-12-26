@@ -8,7 +8,7 @@
 ;   the official WinFsp release page if WinFsp is not yet installed.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 
 #ifndef MyStageDir
@@ -81,13 +81,15 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.ko.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\shared-file-locking.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\shared-file-locking.ko.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\VeloMount"; Filename: "{app}\velomount.exe"
 Name: "{autodesktop}\VeloMount"; Filename: "{app}\velomount.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VeloMount"; ValueData: """{app}\velomount.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VeloMount"; ValueData: """{app}\velomount.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\velomount.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent

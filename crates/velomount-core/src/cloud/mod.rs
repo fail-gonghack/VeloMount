@@ -15,6 +15,7 @@
 
 pub mod http_transport;
 pub mod oauth;
+pub(crate) mod webdav_lock;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,10 +30,11 @@ use tokio::runtime::Runtime;
 use winfsp_dl::now_filetime;
 
 use crate::backend::{
-    system_time_to_filetime, BackendError, BackendResult, EntryKind, RemoteEntry, RemoteMetadata,
-    StorageBackend, WriteStrategy,
+    system_time_to_filetime, BackendError, BackendResult, EntryKind, NativeLockOutcome,
+    RemoteEntry, RemoteLockInfo, RemoteMetadata, StorageBackend, WriteStrategy,
 };
 use crate::cloud::http_transport::build_opendal_http_transporter;
+use crate::cloud::webdav_lock::WebDavDavClient;
 use crate::security::{
     check_remote_entry_name, normalize_base_root, validate_http_endpoint, EntryNameCheck,
     SecretString,
@@ -148,6 +150,9 @@ pub struct CloudBackend {
     is_object_store: bool,
     scheme_name: &'static str,
     tls_peer_slot: Option<Arc<TlsPeerFingerprintSlot>>,
+    /// Direct RFC 4918 WebDAV companion client for `LOCK`/`UNLOCK`/`PROPFIND(lockdiscovery)`
+    /// and conditional `If-Match`/`If` uploads, moves, and deletes.
+    webdav_client: Option<Arc<WebDavDavClient>>,
 }
 
 impl CloudBackend {
@@ -157,8 +162,14 @@ impl CloudBackend {
         ensure_cloud_runtime_initialized();
 
         let root = normalize_base_root(&config.root)?;
-        let (base_op, is_object_store, scheme_name, tls_peer_slot) =
-            build_operator(&config.provider, &root, &config.tls_policy)?;
+        let (base_op, is_object_store, scheme_name, tls_peer_slot, webdav_client) =
+            build_operator(
+                &config.provider,
+                &root,
+                &config.tls_policy,
+                config.operation_timeout,
+                config.io_timeout,
+            )?;
 
         let op = base_op
             .layer(
@@ -185,10 +196,15 @@ impl CloudBackend {
             is_object_store,
             scheme_name,
             tls_peer_slot,
+            webdav_client,
         };
 
         // Eagerly probe root reachability & auth credentials at mount time
         backend.verify_connection()?;
+        // Probe RFC 4918 Class 2 LOCK support once on WebDAV servers (non-fatal)
+        if let Some(ref dav) = backend.webdav_client {
+            let _ = backend.rt.block_on(dav.probe_capabilities());
+        }
         Ok(backend)
     }
 
@@ -209,6 +225,7 @@ impl CloudBackend {
             is_object_store,
             scheme_name,
             tls_peer_slot: None,
+            webdav_client: None,
         })
     }
 
@@ -280,6 +297,7 @@ impl CloudBackend {
                 creation_time: now,
                 last_access_time: now,
                 last_write_time: now,
+                etag: None,
             });
         }
 
@@ -311,6 +329,7 @@ impl CloudBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     });
                 }
                 Ok(_) => {}
@@ -500,6 +519,7 @@ impl StorageBackend for CloudBackend {
                 creation_time: now,
                 last_access_time: now,
                 last_write_time: now,
+                etag: None,
             })
         })
     }
@@ -670,18 +690,156 @@ impl StorageBackend for CloudBackend {
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     })
                 }
             }
         })
     }
+
+    fn supports_conditional_put(&self) -> bool {
+        self.webdav_client.is_some()
+    }
+
+    fn put_staged_file_conditional(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+    ) -> BackendResult<RemoteMetadata> {
+        if let Some(ref dav) = self.webdav_client {
+            if expected_etag.is_some() || lock_token.is_some() {
+                let file_key = Self::to_file_key(rel_path)?;
+                return self.rt.block_on(async {
+                    let mut md = dav
+                        .put_conditional(rel_path, staged_path, expected_size, expected_etag, lock_token)
+                        .await?;
+                    if md.etag.is_none() {
+                        if let Ok(fresh) = self.op.stat(&file_key).await {
+                            md = metadata_to_remote(&fresh);
+                        }
+                    }
+                    Ok(md)
+                });
+            }
+        }
+        self.put_staged_file(rel_path, staged_path, expected_size)
+    }
+
+    fn supports_native_lock(&self) -> bool {
+        self.webdav_client
+            .as_ref()
+            .is_some_and(|dav| dav.supports_class2())
+    }
+
+    fn native_lock(
+        &self,
+        rel_path: &str,
+        owner: &str,
+        client_id: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<NativeLockOutcome> {
+        let Some(ref dav) = self.webdav_client else {
+            return Ok(NativeLockOutcome::Unsupported);
+        };
+        if !dav.supports_class2() {
+            return Ok(NativeLockOutcome::Unsupported);
+        }
+        self.rt
+            .block_on(dav.lock_exclusive(rel_path, owner, client_id, ttl_secs))
+    }
+
+    fn native_refresh_lock(
+        &self,
+        rel_path: &str,
+        token: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<()> {
+        let Some(ref dav) = self.webdav_client else {
+            return Err(BackendError::Unsupported);
+        };
+        self.rt
+            .block_on(dav.refresh_lock(rel_path, token, ttl_secs))
+    }
+
+    fn native_unlock(&self, rel_path: &str, token: &str) -> BackendResult<()> {
+        let Some(ref dav) = self.webdav_client else {
+            return Err(BackendError::Unsupported);
+        };
+        self.rt.block_on(dav.unlock(rel_path, token))
+    }
+
+    fn native_query_lock(&self, rel_path: &str) -> BackendResult<Option<RemoteLockInfo>> {
+        let Some(ref dav) = self.webdav_client else {
+            return Ok(None);
+        };
+        if !dav.supports_class2() {
+            return Ok(None);
+        }
+        self.rt.block_on(dav.query_lock(rel_path))
+    }
+
+    fn native_list_dir_locks(
+        &self,
+        dir_rel_path: &str,
+    ) -> BackendResult<Vec<(String, RemoteLockInfo)>> {
+        let Some(ref dav) = self.webdav_client else {
+            return Ok(Vec::new());
+        };
+        if !dav.supports_class2() {
+            return Ok(Vec::new());
+        }
+        self.rt.block_on(dav.list_dir_locks(dir_rel_path))
+    }
+
+    fn rename_with_lock(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        if let Some(ref dav) = self.webdav_client {
+            if src_token.is_some() || dst_token.is_some() {
+                return self.rt.block_on(
+                    dav.move_with_lock(src_path, dst_path, overwrite, src_token, dst_token),
+                );
+            }
+        }
+        self.rename(src_path, dst_path, overwrite)
+    }
+
+    fn remove_file_with_lock(
+        &self,
+        rel_path: &str,
+        lock_token: Option<&str>,
+    ) -> BackendResult<()> {
+        if let Some(ref dav) = self.webdav_client {
+            if lock_token.is_some() {
+                return self.rt.block_on(dav.delete_with_lock(rel_path, lock_token));
+            }
+        }
+        self.remove_file(rel_path)
+    }
 }
 
+#[allow(clippy::type_complexity)]
 fn build_operator(
     provider: &CloudProvider,
     root: &str,
     tls_policy: &TlsCertPolicy,
-) -> BackendResult<(Operator, bool, &'static str, Option<Arc<TlsPeerFingerprintSlot>>)> {
+    op_timeout: Duration,
+    io_timeout: Duration,
+) -> BackendResult<(
+    Operator,
+    bool,
+    &'static str,
+    Option<Arc<TlsPeerFingerprintSlot>>,
+    Option<Arc<WebDavDavClient>>,
+)> {
     match provider {
         CloudProvider::WebDav {
             endpoint,
@@ -713,7 +871,23 @@ fn build_operator(
             let op = Operator::new(b).map_err(map_opendal_err)?;
             let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, digest_creds)?;
             let ctx = op.base_context().clone().with_http_transport(transporter);
-            Ok((op.with_context(ctx), false, "webdav", Some(slot)))
+            let (dav_client, _dav_slot) = WebDavDavClient::new(
+                &ep,
+                root,
+                username.as_deref(),
+                password.as_ref(),
+                token.as_ref(),
+                tls_policy,
+                op_timeout,
+                io_timeout,
+            )?;
+            Ok((
+                op.with_context(ctx),
+                false,
+                "webdav",
+                Some(slot),
+                Some(Arc::new(dav_client)),
+            ))
         }
         CloudProvider::S3 {
             endpoint,
@@ -774,9 +948,9 @@ fn build_operator(
             if let Some(ep) = custom_ep_for_tls {
                 let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, None)?;
                 let ctx = op.base_context().clone().with_http_transport(transporter);
-                Ok((op.with_context(ctx), true, "s3", Some(slot)))
+                Ok((op.with_context(ctx), true, "s3", Some(slot), None))
             } else {
-                Ok((op, true, "s3", None))
+                Ok((op, true, "s3", None, None))
             }
         }
         CloudProvider::GoogleDrive {
@@ -814,7 +988,7 @@ fn build_operator(
             }
 
             let op = Operator::new(b).map_err(map_opendal_err)?;
-            Ok((op, false, "gdrive", None))
+            Ok((op, false, "gdrive", None, None))
         }
         CloudProvider::OneDrive {
             access_token,
@@ -842,7 +1016,7 @@ fn build_operator(
             }
 
             let op = Operator::new(b).map_err(map_opendal_err)?;
-            Ok((op, false, "onedrive", None))
+            Ok((op, false, "onedrive", None, None))
         }
     }
 }
@@ -867,6 +1041,7 @@ fn metadata_to_remote(md: &Metadata) -> RemoteMetadata {
         creation_time: mtime,
         last_access_time: mtime,
         last_write_time: mtime,
+        etag: md.etag().map(str::to_string),
     }
 }
 
@@ -877,13 +1052,20 @@ fn map_opendal_err(err: opendal::Error) -> BackendError {
         ErrorKind::IsADirectory => BackendError::IsADirectory,
         ErrorKind::NotADirectory => BackendError::NotADirectory,
         ErrorKind::PermissionDenied => BackendError::PermissionDenied,
+        ErrorKind::ConditionNotMatch => {
+            BackendError::Conflict(format!("remote precondition mismatch: {err}"))
+        }
         ErrorKind::Unsupported => BackendError::Unsupported,
         ErrorKind::ConfigInvalid => BackendError::Io(format!("cloud config invalid: {err}")),
         ErrorKind::RateLimited => BackendError::Timeout,
         _ => {
             let msg = err.to_string();
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("timeout") || lower.contains("timed out") {
+            if lower.contains("423") || lower.contains("locked") {
+                BackendError::Locked { owner: None }
+            } else if lower.contains("412") || lower.contains("precondition failed") {
+                BackendError::Conflict(msg)
+            } else if lower.contains("timeout") || lower.contains("timed out") {
                 BackendError::Timeout
             } else {
                 BackendError::Io(format!("cloud error ({}): {msg}", err.kind()))
@@ -1461,7 +1643,7 @@ mod tests {
         ensure_cloud_runtime_initialized();
 
         // S3 builds cleanly with explicit credentials & R2/MinIO endpoint
-        let (s3_op, is_obj, scheme, _) = build_operator(
+        let (s3_op, is_obj, scheme, _, _) = build_operator(
             &CloudProvider::S3 {
                 endpoint: Some("http://127.0.0.1:9000".into()),
                 bucket: "media-bucket".into(),
@@ -1472,6 +1654,8 @@ mod tests {
             },
             "/archive",
             &TlsCertPolicy::SystemRoots,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
         .unwrap();
         assert!(is_obj);
@@ -1479,7 +1663,7 @@ mod tests {
         assert_eq!(s3_op.info().name(), "media-bucket");
 
         // Google Drive builds cleanly with either access_token or refresh_token (never failing mutual-exclusion)
-        let (_, _, gd_scheme, _) = build_operator(
+        let (_, _, gd_scheme, _, _) = build_operator(
             &CloudProvider::GoogleDrive {
                 access_token: Some(SecretString::new("ya29.dummy")),
                 refresh_token: Some(SecretString::new("1//refresh-wins")),
@@ -1489,12 +1673,14 @@ mod tests {
             },
             "/",
             &TlsCertPolicy::SystemRoots,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
         .unwrap();
         assert_eq!(gd_scheme, "gdrive");
 
         // OneDrive builds cleanly with refresh_token without requiring client_secret (native app flow)
-        let (_, _, od_scheme, _) = build_operator(
+        let (_, _, od_scheme, _, _) = build_operator(
             &CloudProvider::OneDrive {
                 access_token: None,
                 refresh_token: Some(SecretString::new("M.R3_BL2.dummy")),
@@ -1503,6 +1689,8 @@ mod tests {
             },
             "/Documents",
             &TlsCertPolicy::SystemRoots,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
         .unwrap();
         assert_eq!(od_scheme, "onedrive");
@@ -1520,6 +1708,8 @@ mod tests {
                 },
                 "/",
                 &TlsCertPolicy::SystemRoots,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
             ),
             Err(BackendError::InvalidPath)
         ));

@@ -374,6 +374,7 @@ impl StorageBackend for HttpDirBackend {
                 creation_time: now,
                 last_access_time: now,
                 last_write_time: now,
+                etag: None,
             });
         }
 
@@ -389,6 +390,7 @@ impl StorageBackend for HttpDirBackend {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 });
             }
 
@@ -404,6 +406,7 @@ impl StorageBackend for HttpDirBackend {
                     creation_time: now,
                     last_access_time: now,
                     last_write_time: now,
+                    etag: None,
                 }),
                 _ => Err(BackendError::NotFound),
             }
@@ -609,6 +612,7 @@ pub fn parse_autoindex_payload(body: &str, current_dir_url_path: &str) -> Vec<Re
                         creation_time: now,
                         last_access_time: now,
                         last_write_time: now,
+                        etag: None,
                     },
                 });
             }
@@ -717,6 +721,7 @@ pub fn parse_autoindex_payload(body: &str, current_dir_url_path: &str) -> Vec<Re
                 creation_time: now,
                 last_access_time: now,
                 last_write_time: now,
+                etag: None,
             },
         });
     }

@@ -61,6 +61,9 @@ pub struct RemoteMetadata {
     pub creation_time: u64,
     pub last_access_time: u64,
     pub last_write_time: u64,
+    /// Optional server-provided entity tag (e.g. WebDAV / S3 / HTTP `ETag`) used for
+    /// stale-cache invalidation and optimistic `If-Match` conflict detection.
+    pub etag: Option<String>,
 }
 
 impl RemoteMetadata {
@@ -80,6 +83,21 @@ impl RemoteMetadata {
             attrs |= FILE_ATTRIBUTE_READONLY;
         }
         attrs
+    }
+
+    /// Returns `true` if `other` represents different remote file content than `self`
+    /// (changed kind, size, modification timestamp, or entity tag).
+    pub fn content_fingerprint_changed(&self, other: &Self) -> bool {
+        if self.kind != other.kind || self.size != other.size {
+            return true;
+        }
+        if self.last_write_time != other.last_write_time {
+            return true;
+        }
+        match (&self.etag, &other.etag) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
     }
 }
 
@@ -122,6 +140,11 @@ pub enum BackendError {
     InvalidPath,
     Timeout,
     Unsupported,
+    /// Conditional write failed because the remote file was modified by another client
+    /// (e.g. HTTP `412 Precondition Failed` on `If-Match`).
+    Conflict(String),
+    /// Remote resource is actively locked by another client (e.g. HTTP `423 Locked`).
+    Locked { owner: Option<String> },
     Io(String),
 }
 
@@ -140,6 +163,7 @@ impl BackendError {
             Self::InvalidPath => NtStatus::OBJECT_NAME_INVALID,
             Self::Timeout => NtStatus::IO_TIMEOUT,
             Self::Unsupported => NtStatus::NOT_SUPPORTED,
+            Self::Conflict(_) | Self::Locked { .. } => NtStatus::SHARING_VIOLATION,
             Self::Io(_) => NtStatus::UNSUCCESSFUL,
         }
     }
@@ -148,10 +172,37 @@ impl BackendError {
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Conflict(msg) => write!(f, "remote conflict: {msg}"),
+            Self::Locked { owner: Some(o) } => write!(f, "locked by {o}"),
+            Self::Locked { owner: None } => write!(f, "locked by another user"),
             Self::Io(msg) => write!(f, "backend I/O error: {msg}"),
             other => write!(f, "{other:?}"),
         }
     }
+}
+
+/// Active remote lock descriptor returned by RFC 4918 WebDAV `LOCK`/`PROPFIND` or lockfiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLockInfo {
+    /// Server-issued lock token (e.g. `"opaquelocktoken:..."`), present when owned or reported.
+    pub token: Option<String>,
+    /// Human-readable owner label (e.g. `"alice@DESKTOP-1"`).
+    pub owner: String,
+    /// Unique VeloMount client instance ID if parsed from owner metadata.
+    pub client_id: Option<String>,
+    /// Lock lease duration in seconds.
+    pub timeout_secs: u64,
+}
+
+/// Result of attempting a native protocol lock (e.g. RFC 4918 WebDAV `LOCK`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeLockOutcome {
+    /// Exclusive write lock acquired for this client.
+    Acquired(RemoteLockInfo),
+    /// Resource is already locked by another client (even under the same server account).
+    AlreadyLockedByOther(RemoteLockInfo),
+    /// Server does not support native locking (e.g. Class-1 WebDAV / Nginx `405`, SFTP, S3).
+    Unsupported,
 }
 
 impl std::error::Error for BackendError {}
@@ -238,6 +289,95 @@ pub trait StorageBackend: Send + Sync + 'static {
     ) -> BackendResult<RemoteMetadata> {
         Err(BackendError::Unsupported)
     }
+
+    /// Uploads `staged_path` to `rel_path` with optional `If-Match` ETag precondition and/or
+    /// active protocol `lock_token` (e.g. WebDAV `If: (<token>)`).
+    ///
+    /// Backends that support server-enforced preconditions return `Err(BackendError::Conflict)`
+    /// on HTTP `412` or `Err(BackendError::Locked)` on HTTP `423`.
+    fn put_staged_file_conditional(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+    ) -> BackendResult<RemoteMetadata> {
+        let _ = (expected_etag, lock_token);
+        self.put_staged_file(rel_path, staged_path, expected_size)
+    }
+
+    /// Returns `true` if `put_staged_file_conditional` enforces `If-Match` server-side.
+    fn supports_conditional_put(&self) -> bool {
+        false
+    }
+
+    // ─── Optional Native Protocol Locking (RFC 4918 WebDAV Class 2) ──────
+    /// Returns `true` when the remote server natively supports RFC 4918 `LOCK`/`UNLOCK`.
+    fn supports_native_lock(&self) -> bool {
+        false
+    }
+
+    /// Acquires an exclusive write lock on `rel_path` for `(owner, client_id)` with `ttl_secs`.
+    fn native_lock(
+        &self,
+        _rel_path: &str,
+        _owner: &str,
+        _client_id: &str,
+        _ttl_secs: u64,
+    ) -> BackendResult<NativeLockOutcome> {
+        Ok(NativeLockOutcome::Unsupported)
+    }
+
+    /// Refreshes an active native lock lease identified by `token`.
+    fn native_refresh_lock(
+        &self,
+        _rel_path: &str,
+        _token: &str,
+        _ttl_secs: u64,
+    ) -> BackendResult<()> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Releases an active native lock identified by `token`.
+    fn native_unlock(&self, _rel_path: &str, _token: &str) -> BackendResult<()> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Queries whether `rel_path` currently has an active native lock on the remote server.
+    fn native_query_lock(&self, _rel_path: &str) -> BackendResult<Option<RemoteLockInfo>> {
+        Ok(None)
+    }
+
+    /// Lists active native locks discovered on immediate children of `dir_rel_path`
+    /// (e.g. from a single WebDAV `PROPFIND Depth: 1` `<D:lockdiscovery>` response).
+    fn native_list_dir_locks(&self, _dir_rel_path: &str) -> BackendResult<Vec<(String, RemoteLockInfo)>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically renames `src_path` to `dst_path`, attaching any caller-owned lock tokens
+    /// so atomic-save editors (e.g. Office temp-file -> MOVE replacement) succeed against locked targets.
+    fn rename_with_lock(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        let _ = (src_token, dst_token);
+        self.rename(src_path, dst_path, overwrite)
+    }
+
+    /// Removes `rel_path`, attaching the caller-owned lock token when present.
+    fn remove_file_with_lock(
+        &self,
+        rel_path: &str,
+        lock_token: Option<&str>,
+    ) -> BackendResult<()> {
+        let _ = lock_token;
+        self.remove_file(rel_path)
+    }
 }
 
 // ─── Built-in Local Directory Passthrough Backend (supports BOTH WriteStrategies!) ───
@@ -312,6 +452,7 @@ impl LocalBackend {
             creation_time: md.creation_time(),
             last_access_time: md.last_access_time(),
             last_write_time: md.last_write_time(),
+            etag: None,
         }
     }
 }
@@ -620,5 +761,85 @@ impl<B: StorageBackend> StorageBackend for InstrumentedBackend<B> {
             std::thread::sleep(self.upload_delay);
         }
         self.inner.put_staged_file(rel_path, staged_path, expected_size)
+    }
+
+    fn put_staged_file_conditional(
+        &self,
+        rel_path: &str,
+        staged_path: &Path,
+        expected_size: u64,
+        expected_etag: Option<&str>,
+        lock_token: Option<&str>,
+    ) -> BackendResult<RemoteMetadata> {
+        self.upload_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.upload_delay.is_zero() {
+            std::thread::sleep(self.upload_delay);
+        }
+        self.inner.put_staged_file_conditional(
+            rel_path,
+            staged_path,
+            expected_size,
+            expected_etag,
+            lock_token,
+        )
+    }
+
+    fn supports_conditional_put(&self) -> bool {
+        self.inner.supports_conditional_put()
+    }
+
+    fn supports_native_lock(&self) -> bool {
+        self.inner.supports_native_lock()
+    }
+
+    fn native_lock(
+        &self,
+        rel_path: &str,
+        owner: &str,
+        client_id: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<NativeLockOutcome> {
+        self.inner.native_lock(rel_path, owner, client_id, ttl_secs)
+    }
+
+    fn native_refresh_lock(
+        &self,
+        rel_path: &str,
+        token: &str,
+        ttl_secs: u64,
+    ) -> BackendResult<()> {
+        self.inner.native_refresh_lock(rel_path, token, ttl_secs)
+    }
+
+    fn native_unlock(&self, rel_path: &str, token: &str) -> BackendResult<()> {
+        self.inner.native_unlock(rel_path, token)
+    }
+
+    fn native_query_lock(&self, rel_path: &str) -> BackendResult<Option<RemoteLockInfo>> {
+        self.inner.native_query_lock(rel_path)
+    }
+
+    fn native_list_dir_locks(&self, dir_rel_path: &str) -> BackendResult<Vec<(String, RemoteLockInfo)>> {
+        self.inner.native_list_dir_locks(dir_rel_path)
+    }
+
+    fn rename_with_lock(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        self.inner
+            .rename_with_lock(src_path, dst_path, overwrite, src_token, dst_token)
+    }
+
+    fn remove_file_with_lock(
+        &self,
+        rel_path: &str,
+        lock_token: Option<&str>,
+    ) -> BackendResult<()> {
+        self.inner.remove_file_with_lock(rel_path, lock_token)
     }
 }

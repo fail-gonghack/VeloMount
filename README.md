@@ -31,17 +31,17 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.2-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.2-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.3-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.3-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
 
 **Step 3. Connect Your Drive**
-1. Double-click the blue **V** icon in the **Windows system tray** (bottom-right of your taskbar) to open the Dashboard *(VeloMount automatically matches your Windows UI language — English or Korean — and lets you switch anytime from the bottom-right Language selector)*.
+1. Launching VeloMount opens the main Dashboard window directly *(matching your Windows UI language — English or Korean — with instant switching from the bottom-right Language selector; Windows logon auto-start uses `--minimized` to stay quietly in the tray)*.
 2. Click **Add Drive**, select your service (SFTP, NAS SMB/WebDAV, OneDrive, S3, etc.), and enter your server/account details.
-3. Click **Test Connection** to verify connectivity, then click **Save & Connect** — your new drive will appear immediately in File Explorer!
-   *(Closing the settings window with `X` does not disconnect your drives; VeloMount stays quietly in the tray, and you can connect, disconnect, or refresh caches anytime via right-click.)*
+3. Click **Test Connection** to verify connectivity, then click **Save & Connect** — your new drive will appear immediately in File Explorer with VeloMount's drive icon!
+   *(Closing the window with `X` does not disconnect your drives; VeloMount stays quietly in the tray, and you can reopen the Dashboard, connect/disconnect, refresh caches, or manage locks anytime from the tray icon.)*
 
 <details>
 <summary>Optional: Terminal (<code>winget</code>) installation &amp; SHA-256 checksum verification</summary>
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.3-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -74,20 +74,33 @@ Get-FileHash .\velomount-v0.1.2-windows-x64-portable.zip -Algorithm SHA256
 
 ## Supported Protocols (10)
 
-All 10 backends ship in a single `~15.6 MiB` standalone executable (`7.1 MiB` portable ZIP):
+All 10 backends ship in a single `~16.9 MiB` standalone executable (`7.4 MiB` portable ZIP):
 
 | Protocol | Write Model | Key Capabilities |
 | --- | --- | --- |
 | **SFTP** | Direct Random Write | Dual-Plane TCP+SSH isolation, raw 64-deep pipelining, `AES-256-GCM` default + `Low-Spec Server` (`ChaCha20`) mode, TOFU / `known_hosts` / SHA-256 pin, transparent auto-reconnect |
 | **SMB 2.1 / 3.0 / 3.0.2** | Direct Random Write | Pure-Rust user-space client (NTLMv2 + HMAC-SHA256 / AES-128-CMAC signing), **custom non-445 ports**, and **simultaneous multi-account mounts to the same host** (bypasses Windows Error 1219) |
 | **NFS v3** | Direct Random Write | Pure-Rust user-space ONC-RPC / Portmapper / MOUNTv3 / NFSv3 client — **works on Windows Home editions** without optional OS features |
-| **WebDAV / WebDAVS** | Stage & Upload | Nextcloud, ownCloud, Synology/QNAP NAS; Basic, Bearer, and **RFC 7616 HTTP Digest** auth; self-signed LAN HTTPS via TOFU or SHA-256 pin |
+| **WebDAV / WebDAVS** | Stage & Upload | Nextcloud, ownCloud, Synology/QNAP NAS; Basic, Bearer, and **RFC 7616 HTTP Digest** auth; self-signed LAN HTTPS via TOFU or SHA-256 pin; **RFC 4918 Class 2 shared file locking** & `If-Match` conflict backup |
 | **FTP / FTPES / FTPS** | Stage & Upload | Plain, Explicit TLS (`AUTH TLS` + `PROT P`), Implicit TLS; `REST` partial range seeks (no full download), FTP Bounce SSRF defense, automatic `UTF-8` + `CP949 (EUC-KR)` fallback |
 | **HTTP / HTTPS Autoindex** | Read-Only | Mount Apache, Nginx (HTML/JSON), lighttpd, Caddy, or Python web directory listings with HTTP `Range` partial seeking |
 | **S3 / MinIO / R2 / B2** | Stage & Upload | AWS SigV4, virtual folder handling, 8 MiB streaming multipart uploads, server-side `CopyObject` rename, custom TLS pin/TOFU for self-hosted MinIO |
 | **Microsoft OneDrive** | Stage & Upload | Built-in RFC 8252 + RFC 7636 OAuth2 PKCE browser sign-in with automatic refresh token management |
 | **Google Drive** *(Advanced)* | Stage & Upload | One-click import of personal Google Desktop OAuth `client_secret_*.json` + PKCE browser login *(avoids paid annual CASA audit requirements for open-source apps)* |
 | **Local Folder** | Direct or Staged | Local directory drive mapping, including strict Read-Only mount mode |
+
+---
+
+## Shared File Locking & Conflict Protection
+
+Work safely with teammates sharing the same NAS folder — even when 4–5 users log in with the **exact same WebDAV account**:
+
+- **Per-PC Owner Identification & Custom Display Name:** Automatically tags active locks with `WindowsUsername@PCName`, or set a friendly display name (e.g. `Alex - Design`) from Dashboard **`Tools → Shared Lock Display Name`**.
+- **Automatic Read-Only & Owner Notice:** Enable **`Shared file lock`** in drive settings so files being edited elsewhere open Read-Only with a tray notice showing who holds the lock and a **`Locked Files`** tray menu for inspection or force-unlock.
+- **Automatic Protocol Handling:** Uses standard RFC 4918 Class 2 server locks on Synology, QNAP, Nextcloud, and Apache, and seamlessly falls back to auto-expiring hidden lock files on Class-1 WebDAV (Nginx), SFTP, SMB, FTP, NFS, and cloud drives.
+- **Always-On Conflict Backup & Shareable Team Templates:** Even when locking is OFF (or someone edits via web/mobile), VeloMount preserves the original and saves conflicting writes as `file (conflict - PCName - Timestamp).ext`. Use **`Tools → Export / Import Profiles`** to share secret-free drive JSON templates across your team in one click.
+
+👉 **Notification reference & troubleshooting:** [Shared File Locking & Conflict Guide](./docs/shared-file-locking.md)
 
 ---
 

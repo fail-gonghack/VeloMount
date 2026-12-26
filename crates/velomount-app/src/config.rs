@@ -131,6 +131,9 @@ pub struct DriveProfile {
     /// Mount volume strictly read-only (`FSP_VOL_READ_ONLY_VOLUME` + `VeloVfsConfig::read_only`).
     #[serde(default)]
     pub read_only: bool,
+    /// Enable multi-user collaborative file locking (WebDAV RFC 4918 LOCK + hidden lockfile fallback).
+    #[serde(default)]
+    pub file_lock_enabled: bool,
 
     // SFTP settings
     pub sftp_host: String,
@@ -258,6 +261,7 @@ impl Default for DriveProfile {
             volume_label: String::from("VeloDrive"),
             auto_mount: false,
             read_only: false,
+            file_lock_enabled: false,
             sftp_host: String::new(),
             sftp_port: 22,
             sftp_user: String::new(),
@@ -419,6 +423,73 @@ impl DriveProfile {
         copy.auto_mount = false;
         copy
     }
+
+    /// Produces a shareable template clone stripped of ALL DPAPI secrets, tokens, keys,
+    /// and machine-specific paths so teams can safely exchange drive configurations via JSON.
+    pub fn sanitized_for_export(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = String::new();
+        copy.auto_mount = false;
+        copy.encrypted_secret_hex.clear();
+        copy.encrypted_inline_key_hex.clear();
+        copy.encrypted_oauth_refresh_token_hex.clear();
+        copy.encrypted_oauth_client_secret_hex.clear();
+        copy.sftp_key_path.clear();
+        copy.s3_access_key_id.clear();
+        if copy.host_key_mode != HostKeyMode::PinSha256 {
+            copy.host_key_value.clear();
+        }
+        copy
+    }
+}
+
+pub const PROFILE_EXPORT_FORMAT: &str = "velomount-profiles-v1";
+
+/// Shareable JSON envelope containing secret-free `DriveProfile` templates.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProfileExportBundle {
+    pub format: String,
+    pub profiles: Vec<DriveProfile>,
+}
+
+/// Exports `profiles` to a shareable JSON file with ALL credentials/secrets stripped.
+pub fn export_profiles_to_json_file(profiles: &[DriveProfile], path: &Path) -> Result<usize, String> {
+    let sanitized: Vec<DriveProfile> = profiles.iter().map(DriveProfile::sanitized_for_export).collect();
+    let count = sanitized.len();
+    let bundle = ProfileExportBundle {
+        format: String::from(PROFILE_EXPORT_FORMAT),
+        profiles: sanitized,
+    };
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+/// Imports drive profile templates from a JSON file (`ProfileExportBundle`, `Vec<DriveProfile>`,
+/// or single `DriveProfile`), assigning fresh IDs and scrubbing any foreign DPAPI blobs.
+pub fn import_profiles_from_json_file(path: &Path) -> Result<Vec<DriveProfile>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut parsed: Vec<DriveProfile> =
+        if let Ok(bundle) = serde_json::from_str::<ProfileExportBundle>(&raw) {
+            bundle.profiles
+        } else if let Ok(list) = serde_json::from_str::<Vec<DriveProfile>>(&raw) {
+            list
+        } else if let Ok(single) = serde_json::from_str::<DriveProfile>(&raw) {
+            vec![single]
+        } else {
+            return Err(String::from("unrecognized VeloMount profile JSON format"));
+        };
+
+    for p in &mut parsed {
+        // Defense-in-depth: never accept DPAPI blobs or local key paths from an external file.
+        let mut clean = p.sanitized_for_export();
+        clean.id = next_profile_id();
+        if clean.name.trim().is_empty() {
+            clean.name = String::from(crate::i18n::t("common.default_drive_name"));
+        }
+        *p = clean;
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -431,6 +502,10 @@ pub struct AppConfig {
     /// UI language preference (`"auto"` to follow Windows UI language, or `"en"`, `"ko"`, ...).
     #[serde(default = "default_language")]
     pub language: String,
+    /// Optional human-friendly display name shown to teammates when holding shared file locks
+    /// (empty falls back to `USERNAME@COMPUTERNAME`).
+    #[serde(default)]
+    pub lock_owner_name: String,
 }
 
 impl Default for AppConfig {
@@ -439,6 +514,7 @@ impl Default for AppConfig {
             profiles: Vec::new(),
             notifications_enabled: true,
             language: default_language(),
+            lock_owner_name: String::new(),
         }
     }
 }
@@ -674,6 +750,7 @@ mod tests {
             .set_oauth_client_secret_plaintext("GOCSPX-client_secret_val")
             .unwrap();
 
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
         let prev_lang = crate::i18n::current_preference();
         crate::i18n::set_language_preference("ko");
         let dup = gdrive.duplicate_with_new_id();
@@ -725,7 +802,53 @@ mod tests {
         }"#;
         let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(!legacy_cfg.profiles[0].read_only);
+        assert!(legacy_cfg.lock_owner_name.is_empty());
 
+        // Verify shareable JSON export strips ALL secrets/keys and imports cleanly
+        let export_path = std::env::temp_dir().join(format!(
+            "velomount_export_test_{}.json",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+        let mut sftp_p = DriveProfile {
+            name: String::from("Team WebDAV"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("https://nas.local:5006/dav"),
+            webdav_user: String::from("team"),
+            file_lock_enabled: true,
+            auto_mount: true,
+            s3_access_key_id: String::from("AKIA_SHOULD_STRIP"),
+            sftp_key_path: String::from(r"C:\Users\secretuser\.ssh\id_ed25519"),
+            ..DriveProfile::default()
+        };
+        sftp_p.set_secret_plaintext("SuperSecretTeamPass").unwrap();
+        sftp_p
+            .set_inline_key_plaintext("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----")
+            .unwrap();
+
+        let n = export_profiles_to_json_file(&[sftp_p.clone(), gdrive.clone()], &export_path)
+            .unwrap();
+        assert_eq!(n, 2);
+        let exported_raw = fs::read_to_string(&export_path).unwrap();
+        assert!(exported_raw.contains(PROFILE_EXPORT_FORMAT));
+        assert!(!exported_raw.contains("SuperSecretTeamPass"));
+        assert!(!exported_raw.contains(&sftp_p.encrypted_secret_hex));
+        assert!(!exported_raw.contains(&sftp_p.encrypted_inline_key_hex));
+        assert!(!exported_raw.contains(&gdrive.encrypted_oauth_refresh_token_hex));
+        assert!(!exported_raw.contains(&gdrive.encrypted_oauth_client_secret_hex));
+        assert!(!exported_raw.contains("AKIA_SHOULD_STRIP"));
+        assert!(!exported_raw.contains("secretuser"));
+
+        let imported = import_profiles_from_json_file(&export_path).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].name, "Team WebDAV");
+        assert_eq!(imported[0].webdav_endpoint, "https://nas.local:5006/dav");
+        assert!(imported[0].file_lock_enabled);
+        assert!(!imported[0].auto_mount);
+        assert!(imported[0].encrypted_secret_hex.is_empty());
+        assert!(!imported[0].id.is_empty());
+        assert_ne!(imported[0].id, sftp_p.id);
+
+        let _ = fs::remove_file(&export_path);
         let _ = fs::remove_file(&tmp_json);
     }
 }

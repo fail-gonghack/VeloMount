@@ -5,6 +5,7 @@
 //! and aggressive negative caching for Explorer shell probes (`desktop.ini`, `Thumbs.db`, etc.).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,12 @@ use crate::backend::{
 
 const ROOT_INDEX_NUMBER: u64 = 1;
 
+/// Callback invoked whenever a remote refresh discovers that an existing file's content
+/// fingerprint (`size`, `last_write_time`, or `etag`) changed out-of-band (`(file_id, canonical_path)`).
+pub type RemoteChangeHook = Arc<dyn Fn(u64, &str) + Send + Sync>;
+
 /// Configuration for `MetadataCache`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MetadataCacheConfig {
     /// Positive entry metadata TTL (default: 15s).
     pub entry_ttl: Duration,
@@ -27,8 +32,26 @@ pub struct MetadataCacheConfig {
     pub negative_ttl: Duration,
     /// Extended negative lookup TTL for Explorer shell probes like `desktop.ini` / `Thumbs.db` (default: 120s).
     pub shell_negative_ttl: Duration,
+    /// Short positive TTL for collaborative application lock files (`~$*`, `.~lock.*#`, `*.dwl*`, `.velolock.*`).
+    pub app_lock_ttl: Duration,
     /// Maximum cached metadata entries before sweeping/evicting (default: 32,768).
     pub max_entries: usize,
+    /// Optional hook fired outside internal locks when remote content metadata changes.
+    pub on_remote_change: Option<RemoteChangeHook>,
+}
+
+impl fmt::Debug for MetadataCacheConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetadataCacheConfig")
+            .field("entry_ttl", &self.entry_ttl)
+            .field("dir_ttl", &self.dir_ttl)
+            .field("negative_ttl", &self.negative_ttl)
+            .field("shell_negative_ttl", &self.shell_negative_ttl)
+            .field("app_lock_ttl", &self.app_lock_ttl)
+            .field("max_entries", &self.max_entries)
+            .field("has_remote_change_hook", &self.on_remote_change.is_some())
+            .finish()
+    }
 }
 
 impl Default for MetadataCacheConfig {
@@ -38,7 +61,9 @@ impl Default for MetadataCacheConfig {
             dir_ttl: Duration::from_secs(15),
             negative_ttl: Duration::from_secs(30),
             shell_negative_ttl: Duration::from_secs(120),
+            app_lock_ttl: Duration::from_secs(1),
             max_entries: 32_768,
+            on_remote_change: None,
         }
     }
 }
@@ -101,6 +126,29 @@ pub fn is_shell_probe_name(leaf_name: &str) -> bool {
     )
 }
 
+/// Returns `true` for well-known multi-user editor/cooperative lock companion files
+/// (Microsoft Office `~$*`, LibreOffice `.~lock.*#`, AutoCAD `*.dwl`/`*.dwl2`, VeloMount `.velolock.*`).
+///
+/// These files bypass long negative caches and flush promptly so sibling PCs see locks immediately.
+pub fn is_app_lock_file_name(leaf_name: &str) -> bool {
+    if leaf_name.starts_with("~$") {
+        return true;
+    }
+    let lower = leaf_name.to_ascii_lowercase();
+    if lower.starts_with(".velolock.") {
+        return true;
+    }
+    if lower.starts_with(".~lock.") && lower.ends_with('#') {
+        return true;
+    }
+    lower.ends_with(".dwl") || lower.ends_with(".dwl2") || lower.ends_with(".hwp.lock") || lower.ends_with(".hwpx.lock")
+}
+
+/// Returns `true` if the leaf component of `rel_path` is a collaborative application lock file.
+pub fn is_app_lock_rel_path(rel_path: &str) -> bool {
+    split_parent_and_leaf(rel_path).is_some_and(|(_, leaf)| is_app_lock_file_name(leaf))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FoldedKey(String);
 
@@ -154,12 +202,14 @@ pub struct MetadataCache {
     inner: Mutex<CacheInner>,
     /// Singleflight map coalescing concurrent `list_dir` misses on the same directory.
     dir_inflight: Mutex<HashMap<FoldedKey, Arc<DirInFlightSlot>>>,
+    on_remote_change: Mutex<Option<RemoteChangeHook>>,
 }
 
 impl MetadataCache {
     pub fn new(config: MetadataCacheConfig) -> Self {
         let mut index_by_key = HashMap::new();
         index_by_key.insert(FoldedKey::from_norm("/"), ROOT_INDEX_NUMBER);
+        let initial_hook = config.on_remote_change.clone();
         Self {
             config,
             inner: Mutex::new(CacheInner {
@@ -170,6 +220,31 @@ impl MetadataCache {
                 negatives: HashMap::new(),
             }),
             dir_inflight: Mutex::new(HashMap::new()),
+            on_remote_change: Mutex::new(initial_hook),
+        }
+    }
+
+    /// Registers or replaces the remote-change notification hook (e.g. `ChunkCache::invalidate_file`).
+    pub fn set_on_remote_change(&self, hook: RemoteChangeHook) {
+        *self
+            .on_remote_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn fire_remote_changes(&self, changed: &[(u64, String)]) {
+        if changed.is_empty() {
+            return;
+        }
+        let hook = self
+            .on_remote_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            for (file_id, path) in changed {
+                cb(*file_id, path);
+            }
         }
     }
 
@@ -189,6 +264,120 @@ impl MetadataCache {
         inner.negatives.clear();
     }
 
+    /// Invalidates a single entry (and its parent's complete directory snapshot) so the next
+    /// lookup queries the remote backend immediately.
+    pub fn invalidate_entry(&self, raw_rel_path: &str) {
+        let norm = normalize_rel_path(raw_rel_path);
+        let key = FoldedKey::from_norm(&norm);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.remove(&key);
+        inner.negatives.remove(&key);
+        if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
+            let pk = FoldedKey::from_norm(parent_norm);
+            inner.complete_dirs.remove(&pk);
+        }
+    }
+
+    /// Invalidates a directory listing snapshot so the next `list_dir` refreshes from remote.
+    pub fn invalidate_dir(&self, raw_dir_path: &str) {
+        let norm = normalize_rel_path(raw_dir_path);
+        let key = FoldedKey::from_norm(&norm);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.complete_dirs.remove(&key);
+    }
+
+    /// Looks up the stable virtual inode (`index_number`) for `raw_rel_path` without performing I/O.
+    pub fn get_index_number(&self, raw_rel_path: &str) -> Option<u64> {
+        let norm = normalize_rel_path(raw_rel_path);
+        let key = FoldedKey::from_norm(&norm);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .index_by_key
+            .get(&key)
+            .copied()
+    }
+
+    /// Bypasses positive/negative TTLs to stat `raw_rel_path` directly on `backend`, updating
+    /// the cache and firing `on_remote_change` if the remote file's content fingerprint changed.
+    pub fn resolve_fresh<B: StorageBackend>(
+        &self,
+        backend: &B,
+        raw_rel_path: &str,
+    ) -> BackendResult<ResolvedNode> {
+        let norm = normalize_rel_path(raw_rel_path);
+        let key = FoldedKey::from_norm(&norm);
+
+        let canonical_guess = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .entries
+                .get(&key)
+                .map(|e| e.node.canonical_path.clone())
+                .unwrap_or_else(|| norm.clone())
+        };
+
+        let md = match backend.stat(&canonical_guess) {
+            Ok(m) => m,
+            Err(BackendError::NotFound) => {
+                let mut changed = Vec::new();
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(prev) = inner.entries.remove(&key) {
+                        changed.push((prev.node.index_number, prev.node.canonical_path));
+                    }
+                    if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
+                        let pk = FoldedKey::from_norm(parent_norm);
+                        if let Some(pdir) = inner.complete_dirs.get_mut(&pk) {
+                            pdir.child_keys.retain(|ck| *ck != key);
+                        }
+                    }
+                    let ttl = self.negative_ttl_for_path(&norm);
+                    if !ttl.is_zero() {
+                        inner.negatives.insert(key, Instant::now() + ttl);
+                    }
+                }
+                self.fire_remote_changes(&changed);
+                return Err(BackendError::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let leaf = split_parent_and_leaf(&canonical_guess)
+            .map(|(_, l)| l.to_string())
+            .unwrap_or_default();
+        let ttl = self.positive_ttl_for_path(&canonical_guess);
+        let now = Instant::now();
+
+        let (node, changed) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ino = Self::assign_index(&mut inner, &key);
+            let mut changed = Vec::new();
+            if let Some(prev) = inner.entries.get(&key) {
+                if prev.node.metadata.content_fingerprint_changed(&md) {
+                    changed.push((ino, canonical_guess.clone()));
+                }
+            }
+            let node = ResolvedNode {
+                canonical_path: canonical_guess,
+                display_name: leaf,
+                index_number: ino,
+                metadata: md,
+            };
+            inner.negatives.remove(&key);
+            inner.entries.insert(
+                key,
+                CachedEntry {
+                    node: node.clone(),
+                    expires_at: now + ttl,
+                },
+            );
+            (node, changed)
+        };
+        self.fire_remote_changes(&changed);
+        Ok(node)
+    }
+
     fn assign_index(inner: &mut CacheInner, key: &FoldedKey) -> u64 {
         if let Some(&id) = inner.index_by_key.get(key) {
             return id;
@@ -199,8 +388,16 @@ impl MetadataCache {
         id
     }
 
+    fn positive_ttl_for_path(&self, norm_path: &str) -> Duration {
+        match split_parent_and_leaf(norm_path) {
+            Some((_, leaf)) if is_app_lock_file_name(leaf) => self.config.app_lock_ttl,
+            _ => self.config.entry_ttl,
+        }
+    }
+
     fn negative_ttl_for_path(&self, norm_path: &str) -> Duration {
         match split_parent_and_leaf(norm_path) {
+            Some((_, leaf)) if is_app_lock_file_name(leaf) => Duration::ZERO,
             Some((_, leaf)) if is_shell_probe_name(leaf) => self.config.shell_negative_ttl,
             _ => self.config.negative_ttl,
         }
@@ -235,6 +432,8 @@ impl MetadataCache {
         let norm = normalize_rel_path(raw_rel_path);
         let key = FoldedKey::from_norm(&norm);
         let now = Instant::now();
+        let is_lock_companion = split_parent_and_leaf(&norm)
+            .is_some_and(|(_, leaf)| is_app_lock_file_name(leaf));
 
         // Fast path under lock: positive cache -> negative cache -> cached complete parent inference
         {
@@ -244,18 +443,22 @@ impl MetadataCache {
                     return Ok(entry.node.clone());
                 }
             }
-            if let Some(&neg_exp) = inner.negatives.get(&key) {
-                if neg_exp > now {
-                    return Err(BackendError::NotFound);
-                }
-            }
-            if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
-                let parent_key = FoldedKey::from_norm(parent_norm);
-                if let Some(parent_dir) = inner.complete_dirs.get(&parent_key) {
-                    if parent_dir.expires_at > now && !parent_dir.child_keys.contains(&key) {
-                        let ttl = self.negative_ttl_for_path(&norm);
-                        inner.negatives.insert(key, now + ttl);
+            if !is_lock_companion {
+                if let Some(&neg_exp) = inner.negatives.get(&key) {
+                    if neg_exp > now {
                         return Err(BackendError::NotFound);
+                    }
+                }
+                if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
+                    let parent_key = FoldedKey::from_norm(parent_norm);
+                    if let Some(parent_dir) = inner.complete_dirs.get(&parent_key) {
+                        if parent_dir.expires_at > now && !parent_dir.child_keys.contains(&key) {
+                            let ttl = self.negative_ttl_for_path(&norm);
+                            if !ttl.is_zero() {
+                                inner.negatives.insert(key, now + ttl);
+                            }
+                            return Err(BackendError::NotFound);
+                        }
                     }
                 }
             }
@@ -282,11 +485,18 @@ impl MetadataCache {
             return Ok(node);
         }
 
-        // Non-root cold miss: resolve parent directory & populate via 1 `list_dir` call!
-        let (parent_norm, _leaf) = split_parent_and_leaf(&norm).ok_or(BackendError::InvalidPath)?;
+        // Non-root cold miss: resolve parent directory
+        let (parent_norm, leaf) = split_parent_and_leaf(&norm).ok_or(BackendError::InvalidPath)?;
         let parent_node = self.resolve(backend, parent_norm)?;
         if !parent_node.metadata.is_dir() {
             return Err(BackendError::NotADirectory);
+        }
+
+        // Collaborative editor lock files (`~$*`, `.~lock.*#`, `*.dwl*`, `.velolock.*`) perform a
+        // direct fresh `stat` rather than relying on stale 15s directory snapshots or 30s negatives.
+        if is_lock_companion {
+            let direct_path = join_rel_path(&parent_node.canonical_path, leaf);
+            return self.resolve_fresh(backend, &direct_path);
         }
 
         let _ = self.list_dir(backend, &parent_node.canonical_path)?;
@@ -299,7 +509,9 @@ impl MetadataCache {
 
         // Confirmed absent from fresh directory listing -> record negative cache entry
         let ttl = self.negative_ttl_for_path(&norm);
-        inner.negatives.insert(key, Instant::now() + ttl);
+        if !ttl.is_zero() {
+            inner.negatives.insert(key, Instant::now() + ttl);
+        }
         Err(BackendError::NotFound)
     }
 
@@ -405,17 +617,23 @@ impl MetadataCache {
             completed: false,
         };
 
+        let mut changed_nodes: Vec<(u64, String)> = Vec::new();
         let fetch_res: BackendResult<Vec<ResolvedNode>> = (|| {
             let mut remote_children: Vec<RemoteEntry> = backend.list_dir(&canonical_dir)?;
             // Deterministic case-folded sort for stable WinFsp Marker pagination
             remote_children.sort_by_key(|a| a.name.to_uppercase());
 
             let fetched_at = Instant::now();
-            let entry_exp = fetched_at + self.config.entry_ttl;
             let dir_exp = fetched_at + self.config.dir_ttl;
 
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             self.maybe_sweep_capacity(&mut inner, fetched_at);
+
+            let prev_child_keys = inner
+                .complete_dirs
+                .get(&dir_key)
+                .map(|cd| cd.child_keys.clone())
+                .unwrap_or_default();
 
             let mut child_keys = Vec::with_capacity(remote_children.len());
             let mut out_nodes = Vec::with_capacity(remote_children.len());
@@ -427,6 +645,15 @@ impl MetadataCache {
                 let child_canonical = join_rel_path(&canonical_dir, &item.name);
                 let ck = FoldedKey::from_norm(&child_canonical);
                 let ino = Self::assign_index(&mut inner, &ck);
+
+                // Detect out-of-band remote file modifications so ChunkCache drops stale blocks.
+                if let Some(prev) = inner.entries.get(&ck) {
+                    if prev.node.metadata.content_fingerprint_changed(&item.metadata) {
+                        changed_nodes.push((ino, child_canonical.clone()));
+                    }
+                }
+
+                let entry_exp = fetched_at + self.positive_ttl_for_path(&child_canonical);
                 let node = ResolvedNode {
                     canonical_path: child_canonical,
                     display_name: item.name,
@@ -445,6 +672,15 @@ impl MetadataCache {
                 out_nodes.push(node);
             }
 
+            // Detect entries that disappeared remotely so stale chunks/entries are evicted.
+            for old_ck in prev_child_keys {
+                if !child_keys.contains(&old_ck) {
+                    if let Some(removed) = inner.entries.remove(&old_ck) {
+                        changed_nodes.push((removed.node.index_number, removed.node.canonical_path));
+                    }
+                }
+            }
+
             inner.complete_dirs.insert(
                 dir_key.clone(),
                 CachedDirectory {
@@ -456,6 +692,9 @@ impl MetadataCache {
 
             Ok(out_nodes)
         })();
+
+        // Fire remote-change hooks strictly OUTSIDE `inner` and `dir_inflight` locks.
+        self.fire_remote_changes(&changed_nodes);
 
         {
             let mut res_guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
@@ -667,6 +906,7 @@ impl MetadataCache {
             creation_time: now_ft,
             last_access_time: now_ft,
             last_write_time: now_ft,
+            etag: None,
         }
     }
 }

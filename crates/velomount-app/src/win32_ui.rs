@@ -27,6 +27,8 @@ pub const WM_APP_MOUNT_UPDATED: u32 = WM_APP + 3;
 pub const WM_APP_NOTIFICATION: u32 = WM_APP + 4;
 pub const WM_APP_OAUTH_DONE: u32 = WM_APP + 5;
 pub const WM_APP_TEST_CONN_DONE: u32 = WM_APP + 6;
+pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 7;
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 // ─── Standard Win32 Window Constants ─────────────────────────────────────────
 pub const WM_CREATE: u32 = 0x0001;
@@ -34,8 +36,10 @@ pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_SETFONT: u32 = 0x0030;
@@ -55,6 +59,9 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_POWERBROADCAST: u32 = 0x0218;
+pub const PBT_APMRESUMESUSPEND: usize = 0x0007;
+pub const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
@@ -208,14 +215,23 @@ pub const NIIF_INFO: u32 = 0x0000_0001;
 pub const NIIF_WARNING: u32 = 0x0000_0002;
 pub const NIIF_ERROR: u32 = 0x0000_0003;
 
-// Registry & SHBrowseForFolder constants
+// Registry & SHBrowseForFolder / SHChangeNotify constants
 pub const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+pub const DELETE: u32 = 0x0001_0000;
 pub const KEY_READ: u32 = 0x0002_0019;
 pub const KEY_SET_VALUE: u32 = 0x0000_0002;
+pub const KEY_WRITE: u32 = 0x0002_0006;
 pub const REG_SZ: u32 = 1;
 pub const REG_DWORD: u32 = 4;
+pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+pub const ERROR_NO_MORE_ITEMS: i32 = 259;
 pub const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
 pub const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+pub const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
+pub const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+pub const SHCNF_IDLIST: u32 = 0x0000;
+pub const SHCNF_PATHW: u32 = 0x0005;
+pub const SHCNF_FLUSHNOWAIT: u32 = 0x3000;
 
 pub const MB_OK: u32 = 0x0000_0000;
 pub const MB_YESNO: u32 = 0x0000_0004;
@@ -546,6 +562,7 @@ extern "system" {
     pub fn GetDpiForSystem() -> u32;
     pub fn GetDpiForWindow(hwnd: isize) -> u32;
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+    pub fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
     pub fn CreateWindowExW(
         dw_ex_style: u32,
         lp_class_name: *const u16,
@@ -748,6 +765,19 @@ extern "system" {
     ) -> isize;
     pub fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
     pub fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    pub fn SHChangeNotify(
+        w_event_id: i32,
+        u_flags: u32,
+        dw_item1: *const c_void,
+        dw_item2: *const c_void,
+    );
+    pub fn ExtractIconExW(
+        lpsz_file: *const u16,
+        n_icon_index: i32,
+        phicon_large: *mut isize,
+        phicon_small: *mut isize,
+        n_icons: u32,
+    ) -> u32;
 }
 
 #[link(name = "ole32")]
@@ -793,6 +823,17 @@ extern "system" {
         cb_data: u32,
     ) -> i32;
     pub fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
+    pub fn RegDeleteKeyW(h_key: isize, lp_sub_key: *const u16) -> i32;
+    pub fn RegEnumKeyExW(
+        h_key: isize,
+        dw_index: u32,
+        lp_name: *mut u16,
+        lpcch_name: *mut u32,
+        lp_reserved: *mut u32,
+        lp_class: *mut u16,
+        lpcch_class: *mut u32,
+        lpft_last_write_time: *mut c_void,
+    ) -> i32;
     pub fn RegCloseKey(h_key: isize) -> i32;
 }
 
@@ -804,6 +845,7 @@ extern "system" {
 #[link(name = "comdlg32")]
 extern "system" {
     pub fn GetOpenFileNameW(arg1: *mut OPENFILENAMEW) -> i32;
+    pub fn GetSaveFileNameW(arg1: *mut OPENFILENAMEW) -> i32;
 }
 
 #[link(name = "crypt32")]
@@ -1080,8 +1122,32 @@ pub fn create_ui_font(point_size: i32, bold: bool, dpi: u32) -> isize {
     }
 }
 
-/// Renders a clean 32x32 32-bit ARGB icon in memory (`active = false` -> Cobalt Blue,
-/// `active = true` -> Emerald Green with active mount indicator).
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (bx - r);
+    let qy = (py - cy).abs() - (by - r);
+    let out_x = qx.max(0.0);
+    let out_y = qy.max(0.0);
+    (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Renders a clean 32x32 SDF anti-aliased 32-bit ARGB icon in memory (`active = false` -> Cobalt
+/// Blue, `active = true` -> Emerald Green with active mount indicator).
 pub fn create_brand_icon(active: bool) -> isize {
     let width = 32i32;
     let height = 32i32;
@@ -1105,60 +1171,58 @@ pub fn create_brand_icon(active: bool) -> isize {
         return 0;
     }
 
-    // Fill 32x32 BGRA pixels: rounded squircle badge + crisp white 'V' drive glyph
-    let (bg_b, bg_g, bg_r) = if active {
-        (0x81u8, 0xB9u8, 0x10u8) // Emerald #10B981
+    // Top-to-bottom subtle Fluent gradient matching build.rs's embedded multi-size .ico
+    let (top_rgb, bot_rgb) = if active {
+        ((24.0f32, 198.0f32, 134.0f32), (12.0f32, 154.0f32, 102.0f32))
     } else {
-        (0xF5u8, 0x66u8, 0x1Eu8) // Cobalt #1E66F5
+        ((38.0f32, 120.0f32, 255.0f32), (20.0f32, 84.0f32, 214.0f32))
     };
 
     let pixels =
         unsafe { core::slice::from_raw_parts_mut(bits_ptr as *mut u32, (width * height) as usize) };
+    let mut mask_bytes = [0u8; 128]; // 32x32 1-bpp AND mask (4 bytes/row)
     for y in 0..height {
+        let fy = y as f32 + 0.5;
+        let grad_t = ((fy - 2.0) / 28.0).clamp(0.0, 1.0);
+        let bg_r = top_rgb.0 + (bot_rgb.0 - top_rgb.0) * grad_t;
+        let bg_g = top_rgb.1 + (bot_rgb.1 - top_rgb.1) * grad_t;
+        let bg_b = top_rgb.2 + (bot_rgb.2 - top_rgb.2) * grad_t;
+
         for x in 0..width {
+            let fx = x as f32 + 0.5;
             let idx = (y * width + x) as usize;
-            // Rounded 4px corner mask inside [2..30, 2..30]
-            if !(2..30).contains(&x) || !(2..30).contains(&y) {
+            let d_badge = sd_rounded_box(fx, fy, 16.0, 16.0, 14.0, 14.0, 6.4);
+            let badge_cov = (0.5 - d_badge).clamp(0.0, 1.0);
+            if badge_cov <= 0.0 {
                 pixels[idx] = 0x0000_0000;
-                continue;
-            }
-            let cx = if x < 6 {
-                6 - x
-            } else if x > 25 {
-                x - 25
-            } else {
-                0
-            };
-            let cy = if y < 6 {
-                6 - y
-            } else if y > 25 {
-                y - 25
-            } else {
-                0
-            };
-            if cx * cx + cy * cy > 16 {
-                pixels[idx] = 0x0000_0000;
+                mask_bytes[(y as usize) * 4 + (x as usize) / 8] |= 0x80 >> (x % 8);
                 continue;
             }
 
-            // Draw stylized 'V' + horizontal drive bar at bottom
-            let in_drive_bar = (23..=25).contains(&y) && (8..=23).contains(&x);
-            let v_half = (20 - y).max(0) / 2;
-            let in_left_leg = (7..=20).contains(&y) && (x - (15 - v_half)).abs() <= 1;
-            let in_right_leg = (7..=20).contains(&y) && (x - (16 + v_half)).abs() <= 1;
+            let d_left = sd_segment(fx, fy, 9.2, 7.8, 16.0, 19.0) - 1.62;
+            let d_right = sd_segment(fx, fy, 16.0, 19.0, 22.8, 7.8) - 1.62;
+            let d_bar = sd_segment(fx, fy, 8.8, 24.2, 23.2, 24.2) - 1.38;
+            let d_glyph = d_left.min(d_right).min(d_bar);
+            let glyph_cov = (0.5 - d_glyph).clamp(0.0, 1.0);
 
-            if in_drive_bar || in_left_leg || in_right_leg {
-                pixels[idx] = 0xFFFF_FFFF; // Opaque White
-            } else {
-                pixels[idx] = 0xFF00_0000
-                    | ((bg_r as u32) << 16)
-                    | ((bg_g as u32) << 8)
-                    | (bg_b as u32);
+            let r = (bg_r * (1.0 - glyph_cov) + 255.0 * glyph_cov)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let g = (bg_g * (1.0 - glyph_cov) + 255.0 * glyph_cov)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let b = (bg_b * (1.0 - glyph_cov) + 255.0 * glyph_cov)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let a = (badge_cov * 255.0).round().clamp(0.0, 255.0) as u32;
+
+            pixels[idx] = (a << 24) | (r << 16) | (g << 8) | b;
+            if a < 128 {
+                mask_bytes[(y as usize) * 4 + (x as usize) / 8] |= 0x80 >> (x % 8);
             }
         }
     }
 
-    let mask_bytes = [0u8; 128]; // 32x32 1-bpp mask
     let hbm_mask = unsafe { CreateBitmap(width, height, 1, 1, mask_bytes.as_ptr() as *const c_void) };
     let ii = ICONINFO {
         f_icon: 1,
@@ -1213,6 +1277,73 @@ pub fn pick_open_file(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
 
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
     if ok != 0 {
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if end > 0 {
+            return Some(PathBuf::from(OsString::from_wide(&file_buf[..end])));
+        }
+    }
+    None
+}
+
+/// Opens a native Win32 JSON file picker dialog (`GetOpenFileNameW`).
+pub fn pick_open_json_file(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w = to_wide(title);
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.l_struct_size = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwnd_owner = owner_hwnd;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_title = title_w.as_ptr();
+    ofn.flags = 0x0000_0800 | 0x0000_1000 | 0x0000_0008; // OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        if end > 0 {
+            return Some(PathBuf::from(OsString::from_wide(&file_buf[..end])));
+        }
+    }
+    None
+}
+
+/// Opens a native Win32 Save File dialog for JSON export (`GetSaveFileNameW`).
+pub fn pick_save_json_file(
+    owner_hwnd: isize,
+    title: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    let filter: Vec<u16> = "JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext = to_wide("json");
+    let title_w = to_wide(title);
+    let mut file_buf = vec![0u16; 1024];
+    let init_w = to_wide(default_name);
+    let copy_len = init_w.len().min(file_buf.len());
+    file_buf[..copy_len].copy_from_slice(&init_w[..copy_len]);
+
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.l_struct_size = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwnd_owner = owner_hwnd;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.lpstr_file = file_buf.as_mut_ptr();
+    ofn.n_max_file = file_buf.len() as u32;
+    ofn.lpstr_title = title_w.as_ptr();
+    ofn.lpstr_def_ext = def_ext.as_ptr();
+    ofn.flags = 0x0000_0002 | 0x0000_0800 | 0x0000_0008; // OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+
+    if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
         let end = file_buf
             .iter()
             .position(|&c| c == 0)
@@ -1337,7 +1468,7 @@ pub fn set_windows_startup_enabled(enable: bool) -> Result<(), String> {
     let res = if enable {
         let exe = std::env::current_exe()
             .map_err(|e| crate::i18n::tf("err.startup_exe_path", &[("error", &e.to_string())]))?;
-        let cmd = format!("\"{}\"", exe.display());
+        let cmd = format!("\"{}\" --minimized", exe.display());
         let cmd_w = to_wide(&cmd);
         let byte_len = (cmd_w.len() * size_of::<u16>()) as u32;
         let w = unsafe {
@@ -1375,6 +1506,51 @@ pub fn set_windows_startup_enabled(enable: bool) -> Result<(), String> {
         RegCloseKey(hkey);
     }
     res
+}
+
+/// Upgrades an older `HKCU\...\Run\VeloMount` entry pointing to the current executable
+/// (without `--minimized`) so Windows logon auto-start stays quietly in the tray while
+/// manual double-click launches open the Dashboard window directly.
+pub fn ensure_startup_minimized_flag() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let subkey_w = to_wide(RUN_REG_SUBKEY);
+    let val_w = to_wide(RUN_VALUE_NAME);
+    let mut hkey: isize = 0;
+    let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if st != 0 || hkey == 0 {
+        return;
+    }
+    let mut reg_type: u32 = 0;
+    let mut buf = vec![0u16; 1024];
+    let mut cb = (buf.len() * size_of::<u16>()) as u32;
+    let q = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            core::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if q != 0 || reg_type != REG_SZ || cb < 2 {
+        return;
+    }
+    let wlen = (cb as usize) / size_of::<u16>();
+    let end = buf[..wlen.min(buf.len())]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(wlen.min(buf.len()));
+    let existing = String::from_utf16_lossy(&buf[..end]);
+    let old_exact = format!("\"{}\"", exe.display());
+    if existing.trim().eq_ignore_ascii_case(&old_exact) {
+        let _ = set_windows_startup_enabled(true);
+    }
 }
 
 /// Opens a path or URL in Windows Explorer / default browser (`ShellExecuteW`).
