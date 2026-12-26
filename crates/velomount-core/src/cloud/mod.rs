@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Cloud and WebDAV `StorageBackend` built on Apache OpenDAL (`opendal 0.60`, Apache-2.0)
-//! with `rustls` + `ring` TLS transport.
+//! with `rustls` + `ring` TLS transport, plus VeloMount's native Microsoft Graph OneDrive backend.
 //!
 //! Supported providers:
 //! - **WebDAV** (Nextcloud, ownCloud, Synology/QNAP NAS, RFC 4918 servers)
 //! - **S3-compatible Object Storage** (AWS S3, Cloudflare R2, MinIO, Backblaze B2)
 //! - **Google Drive** (OAuth2 Access Token or Refresh Token + Client ID/Secret)
-//! - **Microsoft OneDrive** (OAuth2 Access Token or Refresh Token + Client ID/Secret)
+//! - **Microsoft OneDrive** (native Microsoft Graph v1.0 backend in `cloud::onedrive`)
 //!
 //! Uses `WriteStrategy::StageAndUpload` so `VeloVfs` automatically layers fixed-block
 //! HTTP Range `ChunkCache` + Read-ahead and local disk `StagingManager` background uploads.
 
 pub mod http_transport;
 pub mod oauth;
+pub mod onedrive;
 pub(crate) mod webdav_lock;
 
 use std::collections::HashMap;
@@ -87,13 +88,6 @@ pub enum CloudProvider {
         client_id: Option<String>,
         client_secret: Option<SecretString>,
         drive_id: Option<String>,
-    },
-    /// Microsoft OneDrive via Microsoft Graph OAuth 2.0 (`access_token` OR `refresh_token` + `client_id`).
-    OneDrive {
-        access_token: Option<SecretString>,
-        refresh_token: Option<SecretString>,
-        client_id: Option<String>,
-        client_secret: Option<SecretString>,
     },
 }
 
@@ -1087,34 +1081,6 @@ fn build_operator(
             let op = Operator::new(b).map_err(map_opendal_err)?;
             Ok((op, false, "gdrive", None, None))
         }
-        CloudProvider::OneDrive {
-            access_token,
-            refresh_token,
-            client_id,
-            client_secret,
-        } => {
-            let mut b = opendal::services::Onedrive::default().root(root);
-
-            // OpenDAL OneDrive also requires `refresh_token` and `access_token` to be mutually exclusive.
-            if let Some(rt_tok) = refresh_token.as_ref().filter(|s| !s.is_empty()) {
-                let cid = client_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(BackendError::PermissionDenied)?;
-                b = b.refresh_token(rt_tok.expose()).client_id(cid);
-                if let Some(csec) = client_secret.as_ref().filter(|s| !s.is_empty()) {
-                    b = b.client_secret(csec.expose());
-                }
-            } else if let Some(at) = access_token.as_ref().filter(|s| !s.is_empty()) {
-                b = b.access_token(at.expose());
-            } else {
-                return Err(BackendError::PermissionDenied);
-            }
-
-            let op = Operator::new(b).map_err(map_opendal_err)?;
-            Ok((op, false, "onedrive", None, None))
-        }
     }
 }
 
@@ -1775,22 +1741,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gd_scheme, "gdrive");
-
-        // OneDrive builds cleanly with refresh_token without requiring client_secret (native app flow)
-        let (_, _, od_scheme, _, _) = build_operator(
-            &CloudProvider::OneDrive {
-                access_token: None,
-                refresh_token: Some(SecretString::new("M.R3_BL2.dummy")),
-                client_id: Some("app-guid-1234".into()),
-                client_secret: None,
-            },
-            "/Documents",
-            &TlsCertPolicy::SystemRoots,
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        assert_eq!(od_scheme, "onedrive");
 
         // Empty bucket rejected for S3
         assert!(matches!(

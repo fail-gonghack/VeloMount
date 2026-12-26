@@ -817,6 +817,24 @@ impl MetadataCache {
 
     /// Coherently updates positive, directory, negative, and inode maps across a file or subtree rename.
     pub fn on_renamed(&self, old_canonical: &str, new_canonical: &str) {
+        self.on_renamed_with_meta(old_canonical, new_canonical, None, false);
+    }
+
+    /// Coherently updates positive, directory, negative, and inode maps across a rename while
+    /// incorporating the server's post-rename `RemoteMetadata` when available.
+    ///
+    /// When `fresh_meta` is `None` and `invalidate_file_meta_if_unknown` is `true` (used by
+    /// `StageAndUpload` cloud/WebDAV backends whose `rename` may mutate `ETag`/`last_write_time`
+    /// server-side without returning the new metadata), the renamed file's cached metadata entry
+    /// is invalidated while preserving its stable inode so immediate subsequent overwrites fetch
+    /// the real post-rename fingerprint instead of triggering false conflict backups.
+    pub fn on_renamed_with_meta(
+        &self,
+        old_canonical: &str,
+        new_canonical: &str,
+        fresh_meta: Option<RemoteMetadata>,
+        invalidate_file_meta_if_unknown: bool,
+    ) {
         let old_norm = normalize_rel_path(old_canonical);
         let new_norm = normalize_rel_path(new_canonical);
         let old_key = FoldedKey::from_norm(&old_norm);
@@ -830,10 +848,21 @@ impl MetadataCache {
             let new_leaf = split_parent_and_leaf(&new_norm)
                 .map(|(_, l)| l.to_string())
                 .unwrap_or_default();
+            let mut drop_stale_file = false;
             if let Some(entry) = inner.entries.get_mut(&old_key) {
                 entry.node.canonical_path = new_norm.clone();
                 entry.node.display_name = new_leaf;
-                entry.expires_at = now + self.config.entry_ttl;
+                if let Some(md) = fresh_meta {
+                    entry.node.metadata = md;
+                    entry.expires_at = now + self.config.entry_ttl;
+                } else if !entry.node.metadata.is_dir() && invalidate_file_meta_if_unknown {
+                    drop_stale_file = true;
+                } else {
+                    entry.expires_at = now + self.config.entry_ttl;
+                }
+            }
+            if drop_stale_file {
+                inner.entries.remove(&old_key);
             }
             if let Some(cdir) = inner.complete_dirs.get_mut(&old_key) {
                 cdir.canonical_dir_path = new_norm;
@@ -868,21 +897,43 @@ impl MetadataCache {
         );
         inner.negatives.remove(&new_key);
 
-        if let Some(mut ce) = moved_entry {
-            let new_leaf = split_parent_and_leaf(&new_norm)
-                .map(|(_, l)| l.to_string())
-                .unwrap_or_default();
-            let ino = Self::assign_index(&mut inner, &new_key);
-            ce.node.canonical_path = new_norm.clone();
-            ce.node.display_name = new_leaf;
-            ce.node.index_number = ino;
-            ce.expires_at = now + self.config.entry_ttl;
-            let is_dir = ce.node.metadata.is_dir();
+        let new_leaf = split_parent_and_leaf(&new_norm)
+            .map(|(_, l)| l.to_string())
+            .unwrap_or_default();
+        let ino = Self::assign_index(&mut inner, &new_key);
+
+        if let Some(md) = fresh_meta {
+            let is_dir = md.is_dir();
+            let ce = CachedEntry {
+                node: ResolvedNode {
+                    canonical_path: new_norm.clone(),
+                    display_name: new_leaf,
+                    index_number: ino,
+                    metadata: md,
+                },
+                expires_at: now + self.config.entry_ttl,
+            };
             inner.entries.insert(new_key.clone(), ce);
             if is_dir {
-                // Directory contents weren't changed by moving, but invalidate complete_dirs
-                // so child paths get the updated canonical prefix on next listing.
                 inner.complete_dirs.remove(&new_key);
+            }
+        } else if let Some(mut ce) = moved_entry {
+            let is_dir = ce.node.metadata.is_dir();
+            if !is_dir && invalidate_file_meta_if_unknown {
+                // Keep inode mapping & parent membership but force a fresh remote lookup on next
+                // access so post-rename ETag/mtime changes never cause false conflict backups.
+                inner.entries.remove(&new_key);
+            } else {
+                ce.node.canonical_path = new_norm.clone();
+                ce.node.display_name = new_leaf;
+                ce.node.index_number = ino;
+                ce.expires_at = now + self.config.entry_ttl;
+                inner.entries.insert(new_key.clone(), ce);
+                if is_dir {
+                    // Directory contents weren't changed by moving, but invalidate complete_dirs
+                    // so child paths get the updated canonical prefix on next listing.
+                    inner.complete_dirs.remove(&new_key);
+                }
             }
         }
 

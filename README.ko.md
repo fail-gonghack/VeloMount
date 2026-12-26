@@ -31,8 +31,8 @@ Windows 탐색기에 원격 드라이브를 표시하려면 무료 오픈소스 
 
 **2단계. VeloMount 다운로드 및 실행**
 👉 [VeloMount 다운로드 페이지(Releases)](https://github.com/fail-gonghack/VeloMount/releases/latest)에서 편한 방식 하나를 선택하세요.
-- **일반 설치형 (초보자 추천):** `velomount-v0.1.4-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
-- **무설치 포터블:** `velomount-v0.1.4-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
+- **일반 설치형 (초보자 추천):** `velomount-v0.1.5-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
+- **무설치 포터블:** `velomount-v0.1.5-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
 
 > **파란색 "Windows의 PC 보호(SmartScreen)" 창이 뜨나요?**
 > 비영리 오픈소스 초기 버전에는 유료 기업용 코드 서명이 아직 적용되어 있지 않아 Windows가 확인 창을 띄울 수 있습니다. 창 왼쪽의 **`추가 정보`**를 누른 뒤 **`실행`**을 클릭하시면 정상 실행됩니다.
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 릴리스 페이지의 `SHA256SUMS.txt`와 다운로드한 파일 해시 비교:
 ```powershell
-Get-FileHash .\velomount-v0.1.4-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -66,8 +66,8 @@ Get-FileHash .\velomount-v0.1.4-windows-x64-portable.zip -Algorithm SHA256
 | --- | --- | --- |
 | **커널 브리지** | 자체 구현 **`winfsp-dl`** (Zero-SDK · Zero-Dependency Rust FFI) | POSIX FUSE 변환 없이 Windows 커널(`FSP_FILE_SYSTEM_INTERFACE`)과 UTF-16으로 직결됩니다. WinFsp SDK(`.h`/`.lib`)나 `bindgen` 없이 순수 `cargo build`로 컴파일되며, 모든 C 콜백 경계를 `catch_unwind`로 보호합니다. |
 | **VFS & 캐시 엔진** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% 메모리 안전 Rust로 탐색기 프리징을 원천 차단합니다. 탐색기 스팸 네거티브 캐시(`desktop.ini`/`Thumbs.db` 등 원격 RPC `0`회), 썸네일 폭주 동시성 세마포어, **2단계 적응형 청크 캐시**(`256 KiB` 랜덤 시크 → `4 MiB` 순차 + Read-Ahead 자동 승격), 원격 플러시 검증 기반 **소형 파일 Write-Through 캐시**(`<= 1 MiB`)를 통합했습니다. |
-| **데스크톱 & 트레이 UI** | 순수 **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Electron·WebView2·상주 GPU 프레임워크 없이 네이티브 Windows 11 Fluent 2-뷰 UI를 구현했습니다(OS 내장 `Segoe Fluent Icons`/`Segoe MDL2 Assets` 런타임 프로브, 다크/라이트 실시간 동기화, 네이티브 `EDIT` 한글 IME 100% 호환, [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 기반 실시간 **한국어/영어** 다국어 전환). 설정 창을 닫으면 모든 창을 즉시 파괴(`DestroyWindow`)해 마운트를 유지한 채 **`~3.4 MiB`**로 상주합니다. |
-| **프로토콜 & 암호화** | 순수 Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | 메타데이터/데이터 TCP+SSH를 물리 분리한 **Dual-Plane 파이프라이닝 SFTP**(최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + 저사양 서버용 `ChaCha20` 모드)와 외부 C 라이브러리 없는 순수 Rust 유저스페이스 **SMB 2.1/3.0** · **NFS v3** 클라이언트를 내장했습니다. 단일 `ring` 크립토 스택으로 OpenSSL·`aws-lc-rs`를 배제하고 전체 319개 의존성 중 **카피레프트 0건**을 유지합니다. |
+| **데스크톱 & 트레이 UI** | 순수 **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Electron·WebView2·상주 GPU 프레임워크 없이 네이티브 Windows 11 Fluent 2-뷰 UI를 구현했습니다(OS 내장 `Segoe Fluent Icons`/`Segoe MDL2 Assets` 런타임 프로브, 다크/라이트 실시간 동기화, 커스텀 Fluent 팝업 메뉴, 원격 폴더 브라우저, 실시간 전송 속도·업로드 진행률, 인메모리 활동 로그 뷰어, mDNS LAN 자동 검색, [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 기반 실시간 **한국어/영어** 다국어 전환). 설정 창을 닫으면 모든 창을 즉시 파괴(`DestroyWindow`)해 마운트를 유지한 채 **`~3.4 MiB`**로 상주합니다. |
+| **프로토콜 & 암호화** | 순수 Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | 메타데이터/데이터 TCP+SSH를 물리 분리한 **Dual-Plane 파이프라이닝 SFTP**(최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + 저사양 서버용 `ChaCha20` 모드)와 외부 C 라이브러리 없는 순수 Rust 네이티브 **Microsoft Graph v1.0 OneDrive** · **SMB 2.1/3.0** · **NFS v3** 클라이언트를 내장했습니다. 단일 `ring` 크립토 스택으로 OpenSSL·`aws-lc-rs`를 배제하고 전체 316개 의존성 중 **카피레프트 0건**을 유지합니다. |
 | **자격증명 & 호스트 보안** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 핀 고정** | 디스크(`%APPDATA%\VeloMount\profiles.json`)에 비밀번호·개인키·토큰 평문을 일절 저장하지 않고 Windows DPAPI 암호문으로만 보관합니다. 무검증 `accept-all` 연결을 금지하며, SSH 다중 데이터 세션 **Anti-Split-MITM 지문 핀 고정**, 악성 원격 파일명(`..`, ADS, `CON`/`NUL`) 및 FTP Bounce SSRF 차단을 기본 적용했습니다. |
 
 ---
@@ -85,7 +85,7 @@ Get-FileHash .\velomount-v0.1.4-windows-x64-portable.zip -Algorithm SHA256
 | **FTP / FTPES / FTPS** | 스테이징 업로드 | 평문, Explicit TLS(`AUTH TLS` + `PROT P`), Implicit TLS; `REST` 바이트 범위 부분 읽기(전체 다운로드 0%), FTP Bounce SSRF 방어, 한글 `UTF-8` + `CP949(EUC-KR)` 자동 폴백 |
 | **HTTP / HTTPS 웹 폴더** | 읽기 전용 | Apache, Nginx(HTML/JSON), lighttpd, Caddy, Python 디렉터리 인덱스(Autoindex)를 HTTP `Range` 부분 시크로 마운트 |
 | **S3 / MinIO / R2 / B2** | 스테이징 업로드 | AWS SigV4, 가상 폴더 지원, 8 MiB 멀티파트 스트리밍 업로드, 서버사이드 `CopyObject` 리네임, 자체 서명 MinIO TLS 핀/TOFU 지원 |
-| **Microsoft OneDrive** | 스테이징 업로드 | 내장 RFC 8252 + RFC 7636 OAuth2 PKCE 브라우저 로그인 및 토큰 자동 갱신 |
+| **Microsoft OneDrive** | 스테이징 업로드 | 순수 Rust 네이티브 Microsoft Graph v1.0 클라이언트(개인용·비즈니스 모두 지원), RFC 8252 + RFC 7636 퍼블릭 클라이언트 PKCE 로그인 및 DPAPI 리프레시 토큰 자동 회전 저장, 6.25 MiB 스트리밍 대용량 업로드 세션, 1-RTT 사전 서명 CDN Range 읽기 |
 | **Google Drive** *(고급)* | 스테이징 업로드 | 개인 Google 데스크톱 앱 `client_secret_*.json` 원클릭 임포트 + PKCE 브라우저 로그인 *(비영리 오픈소스 특성상 연간 유료 CASA 감사 없이 안전하게 사용 가능)* |
 | **로컬 폴더** | 직접 / 스테이징 | 로컬 폴더 가상 드라이브 매핑 및 엄격한 읽기 전용 마운트 지원 |
 

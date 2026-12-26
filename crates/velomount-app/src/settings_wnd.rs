@@ -6034,9 +6034,20 @@ impl SettingsState {
                     }
                 }
                 let apply_res = if let Some(rt) = tokens.refresh_token {
-                    self.editing_profile.encrypted_secret_hex.clear();
-                    self.editing_profile
-                        .set_oauth_refresh_token_plaintext(rt.expose())
+                    if provider == OAuthProvider::OneDrive {
+                        // Native OneDriveBackend uses the fresh access_token immediately and
+                        // transparently refreshes via refresh_token on expiry / 401.
+                        self.editing_profile
+                            .set_secret_plaintext(tokens.access_token.expose())
+                            .and_then(|()| {
+                                self.editing_profile
+                                    .set_oauth_refresh_token_plaintext(rt.expose())
+                            })
+                    } else {
+                        self.editing_profile.encrypted_secret_hex.clear();
+                        self.editing_profile
+                            .set_oauth_refresh_token_plaintext(rt.expose())
+                    }
                 } else {
                     self.editing_profile
                         .set_secret_plaintext(tokens.access_token.expose())

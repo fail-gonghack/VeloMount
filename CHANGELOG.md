@@ -5,6 +5,37 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [v0.1.5] - 2026-12-27
+
+### Bug Fixes & Native OneDrive Engine / OneDrive 네이티브 엔진 교체 및 버그 수정
+- **Fixed Personal & Business Microsoft OneDrive sign-in and mount failures ([#1](https://github.com/fail-gonghack/VeloMount/issues/1)) — Native Microsoft Graph v1.0 Backend:**
+  Replaced `opendal-service-onedrive` with a pure safe-Rust (`#![forbid(unsafe_code)]`) Microsoft Graph v1.0 backend (`velomount-core`), reducing external dependencies from `319` to `316` while keeping zero copyleft crates.
+  - Implements RFC 6749 Public Client OAuth2 refresh-token renewal (omits `client_secret` and hardcoded scopes, fixing `AADSTS700025` / `AADSTS65001`), aligns the PKCE scope to `Files.ReadWrite offline_access`, and persists rotated refresh tokens securely via Windows DPAPI.
+  - Handles Personal OneDrive quirks cleanly: permissive JSON deserialization skipping Personal Vault, OneNote `package`, and `remoteItem` shortcuts; automatic HTTP `400` `$select` fallback; explicit `Content-Length: 0` on empty `PUT .../content` uploads (fixing HTTP `411 Length Required`); `6.25 MiB` streaming resumable upload sessions (`201 Created` and `200 OK` overwrites, flat RAM); 1-RTT pre-signed CDN Range reads; `cTag` content-tag fingerprinting; and real drive quota reporting.
+  - Verified live on both Personal OneDrive (5 GiB) and OneDrive for Business (1024 GiB) mounted simultaneously with the same Public Client ID.
+- **개인용·비즈니스 Microsoft OneDrive 접속 불가 해결 ([#1](https://github.com/fail-gonghack/VeloMount/issues/1)) — 네이티브 Microsoft Graph v1.0 백엔드 자체 구현:**
+  기존 `opendal-service-onedrive` 의존성을 제거하고 순수 안전 Rust(`#![forbid(unsafe_code)]`)로 Microsoft Graph v1.0 네이티브 백엔드를 직접 구현했습니다(외부 의존성 `319 → 316`개 축소, 카피레프트 `0`건 유지).
+  - 퍼블릭 클라이언트(데스크톱 앱) OAuth2 토큰 갱신 시 `client_secret` 및 잘못된 `scope` 전송을 제거해 `AADSTS700025`·`AADSTS65001` 오류를 근본 해결하고, 갱신된 리프레시 토큰을 Windows DPAPI로 안전하게 자동 저장합니다.
+  - 개인용 OneDrive 특수 항목(개인 중요 보관소, OneNote `package`, `remoteItem`) 안전 필터링, `$select` 400 자동 폴백, 0바이트 파일 `Content-Length: 0` 명시(`HTTP 411` 방지), 6.25 MiB 스트리밍 대용량 업로드 세션(`201`/`200` 덮어쓰기 모두 지원), 1-RTT CDN Range 부분 읽기, `cTag` 콘텐츠 지문 추적 및 실제 용량 조회를 지원합니다.
+- **Prevented concurrent double-upload collisions & post-rename false conflict backups across all Cloud/WebDAV backends (`StagingManager` / `MetadataCache` / `VeloVfs`):**
+  - `StagingManager::sync_file_now()` now waits and coalesces with any in-flight background upload instead of launching a duplicate upload session to the same path during rapid atomic-save (`write → close → rename`) workflows, and suppresses spurious error notifications for files deleted mid-upload.
+  - Synchronizes server-updated post-rename `cTag`/`eTag` and modification times immediately after `rename` (zero extra round-trips on OneDrive; safe file-entry invalidation on S3, WebDAV, and Google Drive) so overwriting a freshly renamed file within cache TTL no longer triggers false `(conflict - ...)` backup copies or unnecessary cache invalidations.
+- **클라우드·WebDAV 동시 중복 업로드 경쟁 및 이름 변경 직후 오탐 충돌 백업 수정:**
+  - `write → close → rename` 같은 빠른 원자적 저장 흐름에서 진행 중인 백그라운드 업로드와 동기 업로드가 같은 경로에 중복 전송되던 경쟁 조건을 대기·병합으로 해결하고, 업로드 도중 삭제된 파일의 허위 오류 알림을 차단했습니다.
+  - 이름 변경(`rename`) 직후 SharePoint·S3·WebDAV 등에서 갱신된 `cTag`/`eTag`와 수정 시각을 캐시·스테이징에 즉시 동기화하여, 이름 변경 직후 파일을 덮어쓸 때 오탐 충돌 사본이 생성되거나 읽기 캐시가 불필요하게 비워지던 문제를 해결했습니다.
+
+### Added / 주요 기능 및 UX 개선
+- **Live Transfer Throughput, Per-File Upload Progress & In-Memory Activity Log Viewer:**
+  Displays live read/write throughput and active upload progress bars directly on Dashboard drive cards, paired with an on-demand Fluent **Activity Log** viewer (zero disk logs, level filters, 1-click copy) accessible from the Dashboard and tray menu.
+- **Zero-Dependency LAN Server Auto-Discovery (mDNS / DNS-SD):**
+  Pure-Rust RFC 6762 / RFC 6763 local network scanner discovers nearby NAS and servers (`SFTP`, `SMB`, `WebDAV`, `FTP`, `NFS`, `HTTP`) with one-click autofill in Edit Profile.
+- **Fluent Dashboard & Edit Profile Overhaul:**
+  Added native Windows 11 Fluent popup menus, an interactive **Remote Folder Browser** modal for picking mount roots visually, a **Smart Address URI Parser** (`sftp://`, `smb://`, `webdavs://`, UNC `\\host\share`, `user@host:/path`), password visibility toggle, automatic drive display-name suggestion, dirty-state prompt with 1-click **Save & Reconnect**, and drag-and-drop drive profile reordering.
+- **실시간 전송 속도·업로드 진행률·메모리 활동 로그 뷰어·LAN 자동 검색(mDNS)·원격 폴더 브라우저 추가:**
+  대시보드 카드에 실시간 읽기/쓰기 속도 및 업로드 진행률 표시, 디스크에 로그를 남기지 않는 인메모리 **활동 로그** 창(레벨 필터·원클릭 복사), 외부 크레이트 없는 순수 Rust **mDNS 로컬 NAS/서버 자동 검색**, 시각적 **원격 폴더 브라우저**, 스마트 주소 URI 자동 파싱, 드래그 앤 드롭 드라이브 순서 변경 및 1클릭 **저장 후 재연결**을 추가했습니다.
+
+---
+
 ## [v0.1.4] - 2026-12-26
 
 ### Performance / 성능 개선

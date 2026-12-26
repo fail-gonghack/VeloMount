@@ -12,7 +12,7 @@ In accordance with the WinFsp GPLv3 FLOSS Special Exception:
 
   WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)
 
-2. Rust Crate Dependencies (319 crates from Cargo.lock)
+2. Rust Crate Dependencies (316 crates from Cargo.lock)
 -------------------------------------------------------------------------
 All resolved Rust dependencies are used under permissive open-source licenses
 (Apache-2.0 / MIT / BSD / ISC / Zlib / Unicode-3.0 / CC0-1.0 / Unlicense / BSL-1.0).
@@ -162,7 +162,6 @@ opendal-http-transport-reqwest         0.60.0         Apache-2.0                
 opendal-layer-retry                    0.60.0         Apache-2.0                                       https://github.com/apache/opendal
 opendal-layer-timeout                  0.60.0         Apache-2.0                                       https://github.com/apache/opendal
 opendal-service-gdrive                 0.60.0         Apache-2.0                                       https://github.com/apache/opendal
-opendal-service-onedrive               0.60.0         Apache-2.0                                       https://github.com/apache/opendal
 opendal-service-s3                     0.60.0         Apache-2.0                                       https://github.com/apache/opendal
 opendal-service-webdav                 0.60.0         Apache-2.0                                       https://github.com/apache/opendal
 openssl-probe                          0.2.2          MIT OR Apache-2.0                                https://github.com/rustls/openssl-probe
@@ -203,8 +202,6 @@ reqsign-core                           4.0.0          Apache-2.0                
 reqsign-crypto-rustcrypto              1.0.0          Apache-2.0                                       https://github.com/apache/reqsign
 reqsign-file-read-tokio                4.0.0          Apache-2.0                                       https://github.com/apache/reqsign
 reqsign-google                         4.0.0          Apache-2.0                                       https://github.com/apache/reqsign
-reqsign-oauth2                         1.0.0          Apache-2.0                                       https://github.com/apache/reqsign
-reqsign-onedrive                       1.0.0          Apache-2.0                                       https://github.com/apache/reqsign
 reqwest                                0.13.5         MIT OR Apache-2.0                                https://github.com/seanmonstar/reqwest
 rfc6979                                0.6.0          Apache-2.0 OR MIT                                https://github.com/RustCrypto/signatures
 ring                                   0.17.14        Apache-2.0 AND ISC                               https://github.com/briansmith/ring

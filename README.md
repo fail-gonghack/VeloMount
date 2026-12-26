@@ -31,8 +31,8 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.4-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.4-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.5-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.5-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.4-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -66,8 +66,8 @@ Get-FileHash .\velomount-v0.1.4-windows-x64-portable.zip -Algorithm SHA256
 | --- | --- | --- |
 | **Kernel Bridge** | Custom **`winfsp-dl`** (Zero-SDK, Zero-Dependency Rust FFI) | Talks directly to `FSP_FILE_SYSTEM_INTERFACE` in native UTF-16 (no POSIX FUSE layer). Compiles with plain `cargo build` (no WinFsp SDK `.h`/`.lib` or `bindgen`). Every C callback is wrapped in `catch_unwind`. |
 | **VFS & Cache Engine** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% memory-safe virtual filesystem isolating Windows Explorer from network latency via shell-spam negative caching (`0` remote RPCs for `desktop.ini`/`Thumbs.db`), thumbnail-storm concurrency semaphores, adaptive 2-tier chunk caching (`256 KiB` random seeks → `4 MiB` sequential + Read-Ahead), and post-flush small-file Write-Through caching. |
-| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, dark/light sync, native `EDIT` IME support, and live **English / Korean** i18n via [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
-| **Protocols & Crypto** | Pure-Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | Dual-Plane pipelined SFTP (dedicated Metadata + multi-TCP Data lanes, 64-deep raw `SSH_FXP_READ`/`WRITE`, `AES-256-GCM` default + `ChaCha20` Low-Spec mode), plus pure-Rust user-space **SMB 2.1/3.0** and **NFS v3** clients. Single audited `ring` crypto stack — no OpenSSL, no `aws-lc-rs`, **0 copyleft crates** across all 319 dependencies. |
+| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, dark/light sync, custom Fluent popup menus, Remote Folder Browser, live transfer throughput/progress, in-memory Activity Log, mDNS LAN discovery, and live **English / Korean** i18n via [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
+| **Protocols & Crypto** | Pure-Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | Dual-Plane pipelined SFTP (dedicated Metadata + multi-TCP Data lanes, 64-deep raw `SSH_FXP_READ`/`WRITE`, `AES-256-GCM` default + `ChaCha20` Low-Spec mode), plus pure-Rust native **Microsoft Graph v1.0 OneDrive**, **SMB 2.1/3.0**, and **NFS v3** clients. Single audited `ring` crypto stack — no OpenSSL, no `aws-lc-rs`, **0 copyleft crates** across all 316 dependencies. |
 | **Credential & Host Security** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 Pinning** | Zero plaintext secrets on disk (`%APPDATA%\VeloMount\profiles.json` stores DPAPI ciphertext only). Blind `accept-all` modes are disallowed; SSH secondary Data lanes enforce Anti-Split-MITM host-key pinning; malicious remote filenames (`..`, ADS, `CON`/`NUL`) and FTP Bounce SSRF are blocked. |
 
 ---
@@ -85,7 +85,7 @@ All 10 backends ship in a single `~16.9 MiB` standalone executable (`7.4 MiB` po
 | **FTP / FTPES / FTPS** | Stage & Upload | Plain, Explicit TLS (`AUTH TLS` + `PROT P`), Implicit TLS; `REST` partial range seeks (no full download), FTP Bounce SSRF defense, automatic `UTF-8` + `CP949 (EUC-KR)` fallback |
 | **HTTP / HTTPS Autoindex** | Read-Only | Mount Apache, Nginx (HTML/JSON), lighttpd, Caddy, or Python web directory listings with HTTP `Range` partial seeking |
 | **S3 / MinIO / R2 / B2** | Stage & Upload | AWS SigV4, virtual folder handling, 8 MiB streaming multipart uploads, server-side `CopyObject` rename, custom TLS pin/TOFU for self-hosted MinIO |
-| **Microsoft OneDrive** | Stage & Upload | Built-in RFC 8252 + RFC 7636 OAuth2 PKCE browser sign-in with automatic refresh token management |
+| **Microsoft OneDrive** | Stage & Upload | Pure-Rust native Microsoft Graph v1.0 client (Personal & Business), RFC 8252 + RFC 7636 Public Client PKCE sign-in with DPAPI refresh-token rotation, 6.25 MiB streaming upload sessions, and 1-RTT pre-signed CDN Range reads |
 | **Google Drive** *(Advanced)* | Stage & Upload | One-click import of personal Google Desktop OAuth `client_secret_*.json` + PKCE browser login *(avoids paid annual CASA audit requirements for open-source apps)* |
 | **Local Folder** | Direct or Staged | Local directory drive mapping, including strict Read-Only mount mode |
 

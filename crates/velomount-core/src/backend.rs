@@ -393,6 +393,22 @@ pub trait StorageBackend: Send + Sync + 'static {
         self.rename(src_path, dst_path, overwrite)
     }
 
+    /// Atomically renames `src_path` to `dst_path` and optionally returns the server's
+    /// post-rename `RemoteMetadata` when the protocol returns it in the same response
+    /// (e.g. Microsoft Graph `PATCH` returning the updated `cTag`/`eTag` and `lastModifiedDateTime`
+    /// with 0 extra round-trips).
+    fn rename_with_lock_returning_meta(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<Option<RemoteMetadata>> {
+        self.rename_with_lock(src_path, dst_path, overwrite, src_token, dst_token)?;
+        Ok(None)
+    }
+
     /// Removes `rel_path`, attaching the caller-owned lock token when present.
     fn remove_file_with_lock(
         &self,

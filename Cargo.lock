@@ -1389,7 +1389,6 @@ dependencies = [
  "opendal-layer-retry",
  "opendal-layer-timeout",
  "opendal-service-gdrive",
- "opendal-service-onedrive",
  "opendal-service-s3",
  "opendal-service-webdav",
 ]
@@ -1484,25 +1483,6 @@ dependencies = [
  "reqsign-google",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "opendal-service-onedrive"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6479974212f7a06c76b64af88ee71c7398f82fcb90ad8a300809d7fd22919f8a"
-dependencies = [
- "asyncband",
- "bytes",
- "http",
- "log",
- "opendal-core",
- "reqsign-core",
- "reqsign-oauth2",
- "reqsign-onedrive",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -1978,33 +1958,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "reqsign-oauth2"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "427d46a092190fdad55876b44f06402e264855c000ae162b50aeda5f49e39d27"
-dependencies = [
- "asyncband",
- "form_urlencoded",
- "http",
- "jiff",
- "reqsign-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "reqsign-onedrive"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "476ceee7a17178ea44e58b504652565f74ce6af4b2d6b37d428bae53d9ef8cc5"
-dependencies = [
- "http",
- "jiff",
- "reqsign-core",
- "reqsign-oauth2",
 ]
 
 [[package]]
@@ -2959,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "velomount-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2968,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "velomount-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "base64",
@@ -3321,7 +3274,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winfsp-dl"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "wnaf"

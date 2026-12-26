@@ -1560,7 +1560,6 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 staging
                     .sync_file_now(src_node.index_number)
                     .map_err(|e| e.to_ntstatus())?;
-                staging.on_renamed(src_node.index_number, &dst_canonical);
             }
         }
 
@@ -1577,8 +1576,9 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
 
         let src_token = self.file_lock.owned_token_for(&src_node.canonical_path);
         let dst_token = self.file_lock.owned_token_for(&dst_canonical);
-        self.backend
-            .rename_with_lock(
+        let fresh_md = self
+            .backend
+            .rename_with_lock_returning_meta(
                 &src_node.canonical_path,
                 &dst_canonical,
                 replace_if_exists,
@@ -1586,6 +1586,16 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 dst_token.as_deref(),
             )
             .map_err(|e| e.to_ntstatus())?;
+
+        if let Some(staging) = &self.staging {
+            if !src_node.metadata.is_dir() {
+                staging.on_renamed_with_meta(
+                    src_node.index_number,
+                    &dst_canonical,
+                    fresh_md.as_ref(),
+                );
+            }
+        }
 
         self.file_lock
             .on_renamed(&src_node.canonical_path, &dst_canonical);
@@ -1599,8 +1609,12 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
         }
         self.chunk_cache.invalidate_file(src_node.index_number);
-        self.meta_cache
-            .on_renamed(&src_node.canonical_path, &dst_canonical);
+        self.meta_cache.on_renamed_with_meta(
+            &src_node.canonical_path,
+            &dst_canonical,
+            fresh_md,
+            self.staging.is_some(),
+        );
         *context
             .canonical_path
             .lock()
@@ -2632,5 +2646,226 @@ mod tests {
 
         drop(vfs);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn overwrite_immediately_after_rename_does_not_false_conflict_when_remote_mutates_etag_and_mtime() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU64;
+
+        type MockFileMap = HashMap<String, (Vec<u8>, u64, u64)>;
+
+        struct SharePointLikeBackend {
+            files: Mutex<MockFileMap>,
+            ver: AtomicU64,
+            return_meta_on_rename: bool,
+        }
+        impl SharePointLikeBackend {
+            fn new(return_meta_on_rename: bool) -> Self {
+                Self {
+                    files: Mutex::new(HashMap::new()),
+                    ver: AtomicU64::new(1),
+                    return_meta_on_rename,
+                }
+            }
+            fn make_md(size: u64, ver: u64, mtime: u64) -> RemoteMetadata {
+                RemoteMetadata {
+                    kind: EntryKind::File,
+                    size,
+                    read_only: false,
+                    creation_time: mtime,
+                    last_access_time: mtime,
+                    last_write_time: mtime,
+                    etag: Some(format!("\"{{GUID}},{ver}\"")),
+                }
+            }
+        }
+        impl StorageBackend for SharePointLikeBackend {
+            fn write_strategy(&self) -> WriteStrategy {
+                WriteStrategy::StageAndUpload
+            }
+            fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
+                if rel_path == "/" {
+                    return Ok(RemoteMetadata {
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        read_only: false,
+                        creation_time: 100,
+                        last_access_time: 100,
+                        last_write_time: 100,
+                        etag: None,
+                    });
+                }
+                let guard = self.files.lock().unwrap();
+                guard
+                    .get(rel_path)
+                    .map(|(d, v, m)| Self::make_md(d.len() as u64, *v, *m))
+                    .ok_or(BackendError::NotFound)
+            }
+            fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<crate::backend::RemoteEntry>> {
+                if rel_path != "/" {
+                    return Err(BackendError::NotFound);
+                }
+                let guard = self.files.lock().unwrap();
+                Ok(guard
+                    .iter()
+                    .map(|(k, (d, v, m))| crate::backend::RemoteEntry {
+                        name: k.trim_start_matches('/').to_string(),
+                        metadata: Self::make_md(d.len() as u64, *v, *m),
+                    })
+                    .collect())
+            }
+            fn read_at(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
+                let guard = self.files.lock().unwrap();
+                let (data, _, _) = guard.get(rel_path).ok_or(BackendError::NotFound)?;
+                let start = (offset as usize).min(data.len());
+                let n = (data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            fn create_dir(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::Unsupported)
+            }
+            fn remove_file(&self, rel_path: &str) -> BackendResult<()> {
+                self.files.lock().unwrap().remove(rel_path);
+                Ok(())
+            }
+            fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
+                Err(BackendError::Unsupported)
+            }
+            fn rename(&self, src_path: &str, dst_path: &str, _overwrite: bool) -> BackendResult<()> {
+                let mut guard = self.files.lock().unwrap();
+                let (data, _, _) = guard.remove(src_path).ok_or(BackendError::NotFound)?;
+                // Simulate SharePoint / S3 bumping BOTH ETag version and mtime on rename!
+                let new_ver = self.ver.fetch_add(1, Ordering::SeqCst) + 1;
+                let new_mtime = 10_000 + new_ver * 1000;
+                guard.insert(dst_path.to_string(), (data, new_ver, new_mtime));
+                Ok(())
+            }
+            fn rename_with_lock_returning_meta(
+                &self,
+                src_path: &str,
+                dst_path: &str,
+                overwrite: bool,
+                _src_token: Option<&str>,
+                _dst_token: Option<&str>,
+            ) -> BackendResult<Option<RemoteMetadata>> {
+                self.rename(src_path, dst_path, overwrite)?;
+                if self.return_meta_on_rename {
+                    Ok(Some(self.stat(dst_path)?))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn put_staged_file(
+                &self,
+                rel_path: &str,
+                staged_path: &std::path::Path,
+                _expected_size: u64,
+            ) -> BackendResult<RemoteMetadata> {
+                let bytes = fs::read(staged_path).map_err(|e| BackendError::Io(e.to_string()))?;
+                let new_ver = self.ver.fetch_add(1, Ordering::SeqCst) + 1;
+                let new_mtime = 10_000 + new_ver * 1000;
+                let md = Self::make_md(bytes.len() as u64, new_ver, new_mtime);
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(rel_path.to_string(), (bytes, new_ver, new_mtime));
+                Ok(md)
+            }
+        }
+
+        // Test BOTH modes: backend returning fresh meta on rename (OneDrive) AND backend returning None (S3/WebDAV/GDrive)
+        for return_meta in [true, false] {
+            let conflicts = Arc::new(Mutex::new(Vec::<String>::new()));
+            let conf_cb = conflicts.clone();
+            let backend = Arc::new(SharePointLikeBackend::new(return_meta));
+            let vfs = VeloVfs::new(
+                backend.clone(),
+                VeloVfsConfig {
+                    staging: StagingConfig {
+                        conflict_protection: true,
+                        on_upload_conflict: Some(Arc::new(move |orig, backup, reason| {
+                            conf_cb
+                                .lock()
+                                .unwrap()
+                                .push(format!("{orig} -> {backup}: {reason}"));
+                        })),
+                        ..StagingConfig::default()
+                    },
+                    ..VeloVfsConfig::default()
+                },
+            )
+            .unwrap();
+
+            // 1. Create a.tmp (128 KiB), close, immediately rename a.tmp -> a.bin
+            let w_tmp = wide_path(r"\a.tmp");
+            let p_tmp = FspPath::from_u16_slice(&w_tmp);
+            let w_bin = wide_path(r"\a.bin");
+            let p_bin = FspPath::from_u16_slice(&w_bin);
+            let (ctx, _) = vfs
+                .create(
+                    &p_tmp,
+                    CreateRequest {
+                        create_options: FILE_NON_DIRECTORY_FILE,
+                        file_attributes: FILE_ATTRIBUTE_ARCHIVE,
+                        security_descriptor: None,
+                        allocation_size: 0,
+                        granted_access: ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+                    },
+                )
+                .unwrap();
+            let v1 = vec![0xAAu8; 128 * 1024];
+            vfs.write(
+                &ctx,
+                WriteMode {
+                    offset: 0,
+                    write_to_eof: false,
+                    constrained_io: false,
+                },
+                &v1,
+            )
+            .unwrap();
+            vfs.cleanup(&ctx, None, CleanupFlags::NONE);
+            vfs.close(ctx);
+
+            let (rctx, _) = vfs
+                .open(&p_tmp, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_WRITE_DATA)
+                .unwrap();
+            vfs.rename(&rctx, &p_tmp, &p_bin, true).unwrap();
+            vfs.cleanup(&rctx, None, CleanupFlags::NONE);
+            vfs.close(rctx);
+
+            // 2. Immediately overwrite a.bin with v2 (64 KiB) within MetadataCache TTL!
+            let (octx, _) = vfs
+                .open(&p_bin, FILE_NON_DIRECTORY_FILE, ACCESS_FILE_WRITE_DATA)
+                .unwrap();
+            vfs.overwrite(&octx, FILE_ATTRIBUTE_ARCHIVE, true, 0)
+                .unwrap();
+            let v2 = vec![0xBBu8; 64 * 1024];
+            vfs.write(
+                &octx,
+                WriteMode {
+                    offset: 0,
+                    write_to_eof: false,
+                    constrained_io: false,
+                },
+                &v2,
+            )
+            .unwrap();
+            vfs.cleanup(&octx, None, CleanupFlags::NONE);
+            vfs.close(octx);
+            assert!(vfs.flush_pending_uploads(Duration::from_secs(5)));
+
+            // Must NOT create any conflict copy, and remote `/a.bin` MUST hold v2 (64 KiB)!
+            assert!(
+                conflicts.lock().unwrap().is_empty(),
+                "return_meta={return_meta}: unexpected false conflicts: {:?}",
+                *conflicts.lock().unwrap()
+            );
+            let remote_files = backend.files.lock().unwrap();
+            assert_eq!(remote_files.len(), 1);
+            assert_eq!(remote_files.get("/a.bin").unwrap().0, v2);
+        }
     }
 }

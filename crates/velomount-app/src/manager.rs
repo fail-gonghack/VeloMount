@@ -17,9 +17,10 @@ use velomount_core::{
     ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, FileLockConfig, FileLockMode,
     FileLockNoticeHook, FtpBackend, FtpConfig, FtpEncoding, FtpSecurityMode, HostKeyPolicy,
     HttpDirAuth, HttpDirBackend, HttpDirConfig, LocalBackend, LockSnapshotEntry, NfsBackend,
-    NfsConfig, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig, StagingConfig,
-    StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs,
-    VeloVfsConfig, VfsTransferSnapshot, WriteStrategy,
+    NfsConfig, OneDriveBackend, OneDriveConfig, RefreshTokenRotatedHook, SftpAuth, SftpBackend,
+    SftpConfig, SmbBackend, SmbConfig, StagingConfig, StorageBackend, TlsCertPolicy,
+    UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs, VeloVfsConfig,
+    VfsTransferSnapshot, WriteStrategy,
 };
 
 use crate::about_wnd::{refresh_about_if_open, velomount_file_lock_guide_url};
@@ -687,12 +688,14 @@ impl MountManager {
                 let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
                 let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
                 let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
+                let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
                 let res = build_and_mount_profile(
                     &profile,
                     Some(upload_ok_hook),
                     Some(upload_hook),
                     Some(conflict_hook),
                     Some(lock_hook),
+                    Some(od_refresh_hook),
                     &lock_owner_override,
                     &share_tag,
                     true,
@@ -877,6 +880,31 @@ impl MountManager {
         })
     }
 
+    fn make_onedrive_refresh_hook(
+        self: &Arc<Self>,
+        profile_id: String,
+    ) -> RefreshTokenRotatedHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |new_rt| {
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(prof) = guard
+                    .config
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == profile_id)
+                {
+                    if prof
+                        .set_oauth_refresh_token_plaintext(new_rt.expose())
+                        .is_ok()
+                    {
+                        let _ = guard.config.save_default();
+                    }
+                }
+            }
+        })
+    }
+
     /// Synchronously mounts `profile_id` (used for `--self-test` deterministic verification).
     pub fn mount_blocking(self: &Arc<Self>, profile_id: &str) -> Result<String, String> {
         let (profile, lock_owner_override, share_tag) = {
@@ -903,6 +931,7 @@ impl MountManager {
         let upload_hook = self.make_upload_error_hook(profile.name.clone());
         let conflict_hook = self.make_upload_conflict_hook(profile.name.clone());
         let lock_hook = self.make_file_lock_notice_hook(profile.name.clone());
+        let od_refresh_hook = self.make_onedrive_refresh_hook(profile.id.clone());
         let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
         let prof_name = profile.name.clone();
         match build_and_mount_profile(
@@ -911,6 +940,7 @@ impl MountManager {
             Some(upload_hook),
             Some(conflict_hook),
             Some(lock_hook),
+            Some(od_refresh_hook),
             &lock_owner_override,
             &share_tag,
             false,
@@ -1216,6 +1246,7 @@ fn build_and_mount_profile(
     upload_error_hook: Option<UploadErrorHook>,
     upload_conflict_hook: Option<UploadConflictHook>,
     file_lock_notice_hook: Option<FileLockNoticeHook>,
+    onedrive_refresh_hook: Option<RefreshTokenRotatedHook>,
     lock_owner_override: &str,
     share_tag_override: &str,
     apply_drive_icon: bool,
@@ -1292,10 +1323,32 @@ fn build_and_mount_profile(
     };
 
     match prof.backend_kind {
+        ProfileBackendKind::OneDrive => {
+            let cfg =
+                build_onedrive_config_for_profile(prof, remote_root, onedrive_refresh_hook)?;
+            let backend = Arc::new(OneDriveBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "OneDrive"), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
+            mount_vfs_host(
+                vfs,
+                MountOptions::network("velomount", share_tag_override)
+                    .with_file_system_name("VeloOneDrive")
+                    .with_read_only(prof.read_only),
+                mp_arg,
+                apply_drive_icon,
+            )
+        }
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
-        | ProfileBackendKind::GoogleDrive
-        | ProfileBackendKind::OneDrive => {
+        | ProfileBackendKind::GoogleDrive => {
             let spec = build_cloud_config_for_profile(prof, remote_root)?;
             let backend = Arc::new(CloudBackend::connect(spec.config).map_err(|e| {
                 let err = e.to_string();
@@ -1707,36 +1760,8 @@ fn build_cloud_config_for_profile(
                 target_desc,
             })
         }
-        ProfileBackendKind::OneDrive => {
-            let access_token = prof.decrypt_secret()?;
-            let refresh_token = prof.decrypt_oauth_refresh_token()?;
-            let client_secret = prof.decrypt_oauth_client_secret()?;
-            let client_id = {
-                let cid = prof.cloud_client_id.trim();
-                if cid.is_empty() { None } else { Some(cid.to_string()) }
-            };
-
-            if access_token.is_none() && refresh_token.is_none() {
-                return Err(String::from(t("err.onedrive_token_required")));
-            }
-            if refresh_token.is_some() && client_id.is_none() {
-                return Err(String::from(t("err.onedrive_client_required")));
-            }
-            let config = CloudConfig::new(CloudProvider::OneDrive {
-                access_token,
-                refresh_token,
-                client_id,
-                client_secret,
-            })
-            .with_root(remote_root);
-            Ok(PreparedCloudProfile {
-                config,
-                display_name: "OneDrive",
-                fs_name: "VeloOneDrive",
-                target_desc: String::from("Microsoft OneDrive (Graph API)"),
-            })
-        }
-        ProfileBackendKind::Sftp
+        ProfileBackendKind::OneDrive
+        | ProfileBackendKind::Sftp
         | ProfileBackendKind::Ftp
         | ProfileBackendKind::Smb
         | ProfileBackendKind::Nfs
@@ -1745,6 +1770,38 @@ fn build_cloud_config_for_profile(
             Err(String::from("internal: unexpected non-cloud backend kind"))
         }
     }
+}
+
+fn build_onedrive_config_for_profile(
+    prof: &DriveProfile,
+    remote_root: &str,
+    rotation_hook: Option<RefreshTokenRotatedHook>,
+) -> Result<OneDriveConfig, String> {
+    let access_token = prof.decrypt_secret()?;
+    let refresh_token = prof.decrypt_oauth_refresh_token()?;
+    let client_secret = prof.decrypt_oauth_client_secret()?;
+    let client_id = {
+        let cid = prof.cloud_client_id.trim();
+        if cid.is_empty() {
+            None
+        } else {
+            Some(cid.to_string())
+        }
+    };
+
+    if access_token.is_none() && refresh_token.is_none() {
+        return Err(String::from(t("err.onedrive_token_required")));
+    }
+    if refresh_token.is_some() && client_id.is_none() {
+        return Err(String::from(t("err.onedrive_client_required")));
+    }
+
+    let mut cfg = OneDriveConfig::new(access_token, refresh_token, client_id, client_secret)
+        .with_root(remote_root);
+    if let Some(hook) = rotation_hook {
+        cfg = cfg.with_refresh_token_rotated_hook(hook);
+    }
+    Ok(cfg)
 }
 
 fn build_sftp_config_for_profile(
@@ -1913,10 +1970,48 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
                 ),
             })
         }
+        ProfileBackendKind::OneDrive => {
+            let cfg = build_onedrive_config_for_profile(prof, remote_root, None)?;
+            let backend = OneDriveBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "OneDrive"), ("error", err.as_str())],
+                )
+            })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.remote_root_stat_failed",
+                    &[("root", remote_root), ("error", err.as_str())],
+                )
+            })?;
+            if !root_md.is_dir() {
+                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+            }
+            let _ = backend.space_info();
+            let ms = started.elapsed().as_millis().to_string();
+            drop(backend);
+
+            Ok(ConnectionTestReport {
+                status_bar_summary: tf(
+                    "conn.cloud_summary",
+                    &[("proto", "OneDrive"), ("ms", ms.as_str())],
+                ),
+                dialog_body: tf(
+                    "conn.cloud_dialog",
+                    &[
+                        ("proto", "OneDrive"),
+                        ("target", "Microsoft OneDrive (Graph API)"),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
+                ),
+            })
+        }
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
-        | ProfileBackendKind::GoogleDrive
-        | ProfileBackendKind::OneDrive => {
+        | ProfileBackendKind::GoogleDrive => {
             let spec = build_cloud_config_for_profile(prof, remote_root)?;
             let backend = CloudBackend::connect(spec.config).map_err(|e| {
                 let err = e.to_string();
@@ -2379,10 +2474,24 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
                 initial_rel_path: requested_path,
             })
         }
+        ProfileBackendKind::OneDrive => {
+            let cfg = build_onedrive_config_for_profile(prof, "/", None)?;
+            let backend = OneDriveBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "OneDrive"), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
-        | ProfileBackendKind::GoogleDrive
-        | ProfileBackendKind::OneDrive => {
+        | ProfileBackendKind::GoogleDrive => {
             let spec = build_cloud_config_for_profile(prof, "/")?;
             let backend = CloudBackend::connect(spec.config).map_err(|e| {
                 let err = e.to_string();

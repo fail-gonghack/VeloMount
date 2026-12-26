@@ -39,6 +39,7 @@ pub use cloud::{
         parse_google_client_secret_json, run_pkce_browser_login, ImportedGoogleClient,
         OAuthPkceRequest, OAuthProvider, OAuthTokenResult, DEFAULT_OAUTH_CALLBACK_PORT,
     },
+    onedrive::{OneDriveBackend, OneDriveConfig, RefreshTokenRotatedHook},
     CloudBackend, CloudConfig, CloudProvider,
 };
 #[cfg(feature = "lan")]

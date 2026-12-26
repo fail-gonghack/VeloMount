@@ -58,7 +58,7 @@ impl OAuthProvider {
     const fn scope(self) -> &'static str {
         match self {
             Self::GoogleDrive => "https://www.googleapis.com/auth/drive",
-            Self::OneDrive => "Files.ReadWrite.All offline_access",
+            Self::OneDrive => "Files.ReadWrite offline_access",
         }
     }
 }
