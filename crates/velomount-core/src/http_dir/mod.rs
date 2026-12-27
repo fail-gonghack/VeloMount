@@ -167,7 +167,12 @@ impl HttpDirBackend {
         };
 
         // Eagerly verify root listing reachability & credentials
-        let _ = backend.list_dir("/")?;
+        if let Err(err) = backend.list_dir("/") {
+            if let Some(rej) = backend.tls_peer_slot.take_rejection() {
+                return Err(BackendError::TlsUntrusted(rej));
+            }
+            return Err(err);
+        }
         Ok(backend)
     }
 

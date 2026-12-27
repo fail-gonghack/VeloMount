@@ -218,6 +218,11 @@ struct StagedState {
     /// in-flight upload errors to coalesced `sync_file_now` waiters without starting a
     /// duplicate concurrent upload.
     last_upload_error: Option<(u64, BackendError)>,
+    /// Set when a local staging write/resize failed (e.g. `DiskFull` exceeding `max_staging_bytes`
+    /// or local disk I/O error). Prevents uploading a truncated/corrupted partial file on handle close.
+    write_failed: Option<BackendError>,
+    /// Ensures the write-failure notification hook fires at most once per failed write cycle.
+    failure_notified: bool,
     /// Reusable local staging `File` handle held open across consecutive `write_at` / `set_len` /
     /// `read_at` IRPs to avoid Windows Defender (`MsMpEng.exe`) real-time scan hooks and NTFS
     /// open/close churn on every 64 KiB block. Always closed via `close_active_file()` before any
@@ -436,7 +441,11 @@ impl<B: StorageBackend> StagingManager<B> {
         };
         let should_enqueue = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.deleted && st.dirty_generation > st.uploaded_generation && !st.uploading {
+            if !st.deleted
+                && st.write_failed.is_none()
+                && st.dirty_generation > st.uploaded_generation
+                && !st.uploading
+            {
                 st.uploading = true;
                 true
             } else {
@@ -461,7 +470,9 @@ impl<B: StorageBackend> StagingManager<B> {
             return false;
         };
         let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        !st.deleted && (st.uploading || st.dirty_generation > st.uploaded_generation)
+        !st.deleted
+            && st.write_failed.is_none()
+            && (st.uploading || st.dirty_generation > st.uploaded_generation)
     }
 
     /// Returns the number of staged files currently uploading or waiting to upload.
@@ -478,7 +489,9 @@ impl<B: StorageBackend> StagingManager<B> {
             .into_iter()
             .filter(|entry| {
                 let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                !st.deleted && (st.uploading || st.dirty_generation > st.uploaded_generation)
+                !st.deleted
+                    && st.write_failed.is_none()
+                    && (st.uploading || st.dirty_generation > st.uploaded_generation)
             })
             .count()
     }
@@ -650,6 +663,8 @@ impl<B: StorageBackend> StagingManager<B> {
                 uploading: false,
                 deleted: false,
                 last_upload_error: None,
+                write_failed: None,
+                failure_notified: false,
                 active_file: Some(active_file),
             }),
             upload_cvar: Condvar::new(),
@@ -692,6 +707,8 @@ impl<B: StorageBackend> StagingManager<B> {
         st.last_write_time = now;
         st.dirty_generation += 1;
         st.last_upload_error = None;
+        st.write_failed = None;
+        st.failure_notified = false;
         Ok(now)
     }
 
@@ -777,6 +794,9 @@ impl<B: StorageBackend> StagingManager<B> {
         let newly_tracked = !existed_before && !opened_already_counted;
 
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref prev_err) = st.write_failed {
+            return Err(prev_err.clone());
+        }
         let start = if write_to_eof { st.size } else { offset };
         let write_len = if constrained_io {
             if start >= st.size {
@@ -787,14 +807,18 @@ impl<B: StorageBackend> StagingManager<B> {
             data.len()
         };
 
-        let new_end = start
-            .checked_add(write_len as u64)
-            .ok_or(BackendError::DiskFull)?;
+        let Some(new_end) = start.checked_add(write_len as u64) else {
+            st.write_failed = Some(BackendError::DiskFull);
+            return Err(BackendError::DiskFull);
+        };
         let new_size = st.size.max(new_end);
-        self.adjust_staged_bytes(st.size, new_size)?;
-
         let old_size = st.size;
-        {
+        if let Err(err) = self.adjust_staged_bytes(old_size, new_size) {
+            st.write_failed = Some(err.clone());
+            return Err(err);
+        }
+
+        let write_io_res: BackendResult<()> = (|| {
             let f = st.open_active_file_mut()?;
             if start > old_size {
                 f.set_len(start)
@@ -804,6 +828,12 @@ impl<B: StorageBackend> StagingManager<B> {
                 .map_err(|e| BackendError::Io(e.to_string()))?;
             f.write_all(&data[..write_len])
                 .map_err(|e| BackendError::Io(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_io_res {
+            let _ = self.adjust_staged_bytes(new_size, old_size);
+            st.write_failed = Some(err.clone());
+            return Err(err);
         }
 
         let now = now_filetime();
@@ -841,11 +871,23 @@ impl<B: StorageBackend> StagingManager<B> {
         let newly_tracked = !existed_before && !opened_already_counted;
 
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.adjust_staged_bytes(st.size, new_size)?;
-        {
+        if let Some(ref prev_err) = st.write_failed {
+            return Err(prev_err.clone());
+        }
+        let old_size = st.size;
+        if let Err(err) = self.adjust_staged_bytes(old_size, new_size) {
+            st.write_failed = Some(err.clone());
+            return Err(err);
+        }
+        let resize_res: BackendResult<()> = (|| {
             let f = st.open_active_file_mut()?;
             f.set_len(new_size)
-                .map_err(|e| BackendError::Io(e.to_string()))?;
+                .map_err(|e| BackendError::Io(e.to_string()))
+        })();
+        if let Err(err) = resize_res {
+            let _ = self.adjust_staged_bytes(new_size, old_size);
+            st.write_failed = Some(err.clone());
+            return Err(err);
         }
 
         let now = now_filetime();
@@ -877,6 +919,7 @@ impl<B: StorageBackend> StagingManager<B> {
         };
 
         let mut evict_clean = false;
+        let mut aborted_write_notice: Option<(String, BackendError)> = None;
         let should_enqueue = {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if was_counted {
@@ -890,6 +933,18 @@ impl<B: StorageBackend> StagingManager<B> {
             }
             if st.deleted {
                 if st.open_handles == 0 && st.write_handles == 0 && !st.uploading {
+                    evict_clean = true;
+                }
+                false
+            } else if st.write_handles == 0 && st.write_failed.is_some() {
+                // Never upload a truncated/corrupted staged file after a write or DiskFull failure!
+                if !st.failure_notified {
+                    st.failure_notified = true;
+                    if let Some(ref err) = st.write_failed {
+                        aborted_write_notice = Some((st.canonical_path.clone(), err.clone()));
+                    }
+                }
+                if st.open_handles == 0 && !st.uploading {
                     evict_clean = true;
                 }
                 false
@@ -912,6 +967,15 @@ impl<B: StorageBackend> StagingManager<B> {
             }
         };
 
+        if let Some((path, err)) = aborted_write_notice {
+            self.core.failed_uploads.fetch_add(1, Ordering::Relaxed);
+            self.core.chunk_cache.invalidate_file(file_id);
+            self.core.meta_cache.invalidate_entry(&path);
+            if let Some(hook) = &self.core.on_upload_error {
+                hook(&path, &err);
+            }
+        }
+
         if should_enqueue {
             self.enqueue_upload(file_id, &entry);
         } else if evict_clean {
@@ -920,8 +984,9 @@ impl<B: StorageBackend> StagingManager<B> {
             if (st.deleted
                 || (st.open_handles == 0
                     && st.write_handles == 0
-                    && st.exists_on_remote
-                    && st.dirty_generation == st.uploaded_generation))
+                    && (st.write_failed.is_some()
+                        || (st.exists_on_remote
+                            && st.dirty_generation == st.uploaded_generation))))
                 && !st.uploading
             {
                 st.close_active_file();
@@ -986,6 +1051,9 @@ impl<B: StorageBackend> StagingManager<B> {
             }
             if st.deleted || st.dirty_generation <= st.uploaded_generation {
                 return Ok(());
+            }
+            if let Some(ref wf_err) = st.write_failed {
+                return Err(wf_err.clone());
             }
             if waited_for_in_flight {
                 if let Some((err_gen, err)) = st.last_upload_error.as_ref() {
@@ -1193,7 +1261,11 @@ impl<B: StorageBackend> StagingManager<B> {
             let mut out = Vec::new();
             for (&fid, entry) in map.iter() {
                 let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.deleted && st.dirty_generation > st.uploaded_generation && !st.uploading {
+                if !st.deleted
+                    && st.write_failed.is_none()
+                    && st.dirty_generation > st.uploaded_generation
+                    && !st.uploading
+                {
                     st.uploading = true;
                     out.push((fid, entry.clone()));
                 }
@@ -1396,6 +1468,8 @@ impl<B: StorageBackend> StagingManager<B> {
                 uploading: false,
                 deleted: false,
                 last_upload_error: None,
+                write_failed: None,
+                failure_notified: false,
                 active_file: None,
             }),
             upload_cvar: Condvar::new(),
@@ -1631,7 +1705,10 @@ impl<B: StorageBackend> StagingManager<B> {
             // Snapshot current dirty generation so foreground reads/writes remain unblocked during upload
             let snapshot_info = {
                 let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.deleted || st.dirty_generation <= st.uploaded_generation {
+                if st.deleted
+                    || st.write_failed.is_some()
+                    || st.dirty_generation <= st.uploaded_generation
+                {
                     st.uploading = false;
                     entry.upload_cvar.notify_all();
                     None
@@ -2444,6 +2521,110 @@ mod tests {
         drop(mgr);
         drop(cc);
         l2.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_disk_full_aborts_truncated_upload_and_reclaims_quota() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_diskfull_guard_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let remote_root = tmp.join("remote");
+        let stage_root = tmp.join("stage");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let backend = Arc::new(InstrumentedBackend::new(
+            LocalBackend::new(&remote_root, WriteStrategy::StageAndUpload).unwrap(),
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(4));
+        let cc = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+
+        let err_events = Arc::new(Mutex::new(Vec::<(String, BackendError)>::new()));
+        let err_clone = err_events.clone();
+
+        // Minimum enforced ceiling is 1 MiB (`max_staging_bytes.max(1024 * 1024)`).
+        let mgr = StagingManager::new(
+            backend.clone(),
+            meta,
+            cc,
+            StagingConfig {
+                staging_dir: Some(stage_root),
+                upload_workers: 1,
+                max_staging_bytes: 1024 * 1024,
+                on_upload_error: Some(Arc::new(move |p, e| {
+                    err_clone
+                        .lock()
+                        .unwrap()
+                        .push((p.to_string(), e.clone()));
+                })),
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let base_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+        let chunk_700k = vec![0xABu8; 700 * 1024];
+
+        // 1. Write 700 KiB -> succeeds; write another 700 KiB (1.4 MiB > 1 MiB ceiling) -> DiskFull!
+        mgr.create_new_staged(901, "/giant.mkv").unwrap();
+        mgr.write_at(901, "/giant.mkv", &base_md, 0, false, false, &chunk_700k, true)
+            .unwrap();
+        let err = mgr
+            .write_at(
+                901,
+                "/giant.mkv",
+                &base_md,
+                700 * 1024,
+                false,
+                false,
+                &chunk_700k,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err, BackendError::DiskFull);
+
+        // 2. App closes handle without deleting -> MUST NOT upload truncated 700 KiB file!
+        mgr.on_handle_closed(901);
+        assert!(mgr.flush_all(Duration::from_secs(3)));
+        assert_eq!(
+            backend.upload_calls.load(Ordering::SeqCst),
+            0,
+            "truncated staged file after DiskFull must NEVER be uploaded"
+        );
+        assert_eq!(
+            backend.stat("/giant.mkv"),
+            Err(BackendError::NotFound),
+            "remote must not receive truncated partial file"
+        );
+        assert_eq!(
+            mgr.core.total_staged_bytes.load(Ordering::SeqCst),
+            0,
+            "aborted staged bytes must be reclaimed immediately"
+        );
+        let logged = err_events.lock().unwrap();
+        assert_eq!(logged.len(), 1);
+        assert_eq!(logged[0].0, "/giant.mkv");
+        assert_eq!(logged[0].1, BackendError::DiskFull);
+
+        drop(logged);
+        drop(mgr);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

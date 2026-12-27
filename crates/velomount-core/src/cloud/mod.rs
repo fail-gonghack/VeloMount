@@ -196,7 +196,16 @@ impl CloudBackend {
         };
 
         // Eagerly probe root reachability & auth credentials at mount time
-        backend.verify_connection()?;
+        if let Err(err) = backend.verify_connection() {
+            if let Some(rej) = backend
+                .tls_peer_slot
+                .as_ref()
+                .and_then(|s| s.take_rejection())
+            {
+                return Err(BackendError::TlsUntrusted(rej));
+            }
+            return Err(err);
+        }
         // Probe RFC 4918 Class 2 LOCK support once on WebDAV servers (non-fatal)
         if let Some(ref dav) = backend.webdav_client {
             let _ = backend.rt.block_on(dav.probe_capabilities());
@@ -407,6 +416,32 @@ impl CloudBackend {
         Ok(out)
     }
 
+    /// Checks whether `rel_path` contains ANY remote child **before** Windows filename filtering.
+    /// Protects recursive-delete backends (WebDAV RFC 4918 `DELETE`, Google Drive `DELETE`)
+    /// from silently destroying hidden/Windows-incompatible files such as `Icon\r` or `10:30.txt`.
+    async fn has_any_raw_child_async(&self, rel_path: &str) -> BackendResult<bool> {
+        let dir_key = Self::to_dir_key(rel_path)?;
+        let entries = self.op.list_with(&dir_key).await.map_err(map_opendal_err)?;
+        let dir_norm = dir_key.trim_matches('/');
+
+        for entry in entries {
+            let raw_path = entry.path().trim_matches('/');
+            if raw_path.is_empty() || raw_path == dir_norm {
+                continue;
+            }
+            if dir_norm.is_empty() {
+                return Ok(true);
+            }
+            if raw_path
+                .strip_prefix(dir_norm)
+                .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn rename_object_store_dir(
         &self,
         src_dir: &str,
@@ -527,14 +562,19 @@ impl StorageBackend for CloudBackend {
         })
     }
 
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        self.rt
+            .block_on(self.has_any_raw_child_async(rel_path))
+            .map(|has_child| !has_child)
+    }
+
     fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
         let dir_key = Self::to_dir_key(rel_path)?;
         if dir_key == "/" {
             return Err(BackendError::PermissionDenied);
         }
         self.rt.block_on(async {
-            let children = self.list_dir_async(rel_path).await?;
-            if !children.is_empty() {
+            if self.has_any_raw_child_async(rel_path).await? {
                 return Err(BackendError::DirectoryNotEmpty);
             }
             match self.op.delete(&dir_key).await {
@@ -2112,5 +2152,36 @@ mod tests {
         );
         backend.remove_file("/media/doc.txt").unwrap();
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cloud_remove_dir_refuses_to_delete_folder_with_hidden_windows_unsafe_child() {
+        // Memory OpenDAL operator simulates WebDAV/Google Drive listing raw keys before Windows filtering.
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let backend = CloudBackend::from_operator(op.clone(), false).unwrap();
+
+        backend.rt.block_on(async {
+            op.create_dir("mac_share/").await.unwrap();
+            // Colon in filename is hidden by `check_remote_entry_name` on Windows!
+            op.write("mac_share/meeting 10:30.txt", b"important notes".to_vec())
+                .await
+                .unwrap();
+        });
+
+        // Filtered `list_dir` sees 0 Windows-safe entries...
+        assert!(backend.list_dir("/mac_share").unwrap().is_empty());
+        // ...but raw empty-dir check & `remove_dir` MUST block deletion to prevent data loss!
+        assert!(!backend.is_dir_empty_for_delete("/mac_share").unwrap());
+        assert_eq!(
+            backend.remove_dir("/mac_share"),
+            Err(BackendError::DirectoryNotEmpty)
+        );
+        // Verify the hidden file was NOT deleted!
+        let still_there = backend
+            .rt
+            .block_on(op.read("mac_share/meeting 10:30.txt"))
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&still_there[..], b"important notes");
     }
 }

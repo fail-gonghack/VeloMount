@@ -9,20 +9,26 @@ use std::sync::OnceLock;
 use crate::status::NtStatus;
 use crate::win32;
 
-/// Standard permissive SDDL granting Full Access to SYSTEM, Administrators,
-/// Authenticated Users, and Everyone — appropriate for user-mounted virtual/remote volumes
-/// that do not store native NTFS ACLs.
-const DEFAULT_PERMISSIVE_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;AU)(A;;FA;;;WD)\0";
+/// Fallback restrictive SDDL (used only if querying the current process user SID fails).
+/// Grants Full Access strictly to SYSTEM and local Administrators — NEVER Everyone (`WD`) or
+/// Authenticated Users (`AU`).
+const FALLBACK_ADMIN_ONLY_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)\0";
 
 static DEFAULT_SD: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Returns a cached, valid self-relative `SECURITY_DESCRIPTOR` byte slice.
+/// Returns a cached, valid self-relative `SECURITY_DESCRIPTOR` granting Full Access strictly to
+/// `SYSTEM`, local `Administrators`, and the **current mounting Windows user's SID** (preventing
+/// cross-user access through machine-global `WinFsp.Net` MUP UNC paths on shared PCs/RDS).
 pub fn default_security_descriptor() -> &'static [u8] {
     DEFAULT_SD.get_or_init(build_default_sd).as_slice()
 }
 
 fn build_default_sd() -> Vec<u8> {
-    let wide_sddl: Vec<u16> = DEFAULT_PERMISSIVE_SDDL.encode_utf16().collect();
+    let sddl_string = match win32::current_user_sid_string() {
+        Some(sid) => format!("O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})\0"),
+        None => String::from(FALLBACK_ADMIN_ONLY_SDDL),
+    };
+    let wide_sddl: Vec<u16> = sddl_string.encode_utf16().collect();
     let mut sd_ptr: *mut c_void = core::ptr::null_mut();
     let mut sd_len: u32 = 0;
 
@@ -127,5 +133,49 @@ mod tests {
             unsafe { write_security_descriptor(sd, exact.as_mut_ptr() as *mut c_void, &mut size) };
         assert_eq!(st_ok, NtStatus::SUCCESS);
         assert_eq!(exact, sd);
+    }
+
+    #[test]
+    fn default_sd_restricts_access_to_current_user_and_excludes_everyone() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let user_sid = win32::current_user_sid_string().expect("must resolve current Windows user SID");
+        assert!(user_sid.starts_with("S-1-"), "unexpected SID: {user_sid}");
+
+        let sd = default_security_descriptor();
+        let mut sddl_ptr: *mut u16 = core::ptr::null_mut();
+        let mut sddl_len: u32 = 0;
+        let ok = unsafe {
+            win32::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd.as_ptr() as *const c_void,
+                win32::SDDL_REVISION_1,
+                win32::OWNER_SECURITY_INFORMATION
+                    | win32::GROUP_SECURITY_INFORMATION
+                    | win32::DACL_SECURITY_INFORMATION,
+                &mut sddl_ptr,
+                &mut sddl_len,
+            )
+        };
+        assert!(ok != 0 && !sddl_ptr.is_null() && sddl_len > 0);
+        let slice = unsafe { core::slice::from_raw_parts(sddl_ptr, sddl_len as usize) };
+        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let rendered = OsString::from_wide(&slice[..nul]).to_string_lossy().into_owned();
+        unsafe {
+            win32::LocalFree(sddl_ptr as *mut c_void);
+        }
+
+        assert!(
+            rendered.contains(&user_sid),
+            "SDDL must grant access to current user SID {user_sid}, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains(";;;WD)"),
+            "SDDL must NEVER grant Everyone (WD) access: {rendered}"
+        );
+        assert!(
+            !rendered.contains(";;;AU)"),
+            "SDDL must NEVER grant Authenticated Users (AU) access: {rendered}"
+        );
     }
 }

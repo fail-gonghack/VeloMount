@@ -16,7 +16,8 @@ use crate::fluent_ui::{
 };
 use crate::i18n::{t, tf};
 use crate::manager::{
-    prompt_manage_profile_locks_modal, ActivityLevel, MountManager, MountState, NoticeLevel,
+    prompt_manage_profile_locks_modal, prompt_tls_certificate_trust, ActivityLevel, MountManager,
+    MountState, NoticeLevel,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::settings_wnd::{
@@ -33,7 +34,8 @@ use crate::win32_ui::{
     Shell_NotifyIconW, TranslateMessage, GWLP_USERDATA, MSG, NIF_ICON, NIF_MESSAGE, NIF_TIP,
     NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
     NOTIFYICONDATAW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, POINT, WM_APP_MOUNT_UPDATED,
-    WM_APP_NOTIFICATION, WM_APP_SHOW_SETTINGS, WM_APP_TRAY_ICON, WM_CLOSE, WM_COMMAND,
+    WM_APP_NOTIFICATION, WM_APP_SHOW_SETTINGS, WM_APP_TLS_PROMPT, WM_APP_TRAY_ICON, WM_CLOSE,
+    WM_COMMAND,
     WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
@@ -178,10 +180,10 @@ impl TrayHost {
     pub fn run_message_loop(&self, open_settings_initially: bool) {
         let winfsp_missing = is_winfsp_missing();
         if !winfsp_missing {
-            // Trigger auto-mount profiles in the background
+            // Trigger auto-mount profiles in the background (non-interactive: never block on modal popups)
             for (prof, _) in self.manager.snapshot() {
                 if prof.auto_mount {
-                    self.manager.start_mount_async(&prof.id);
+                    self.manager.start_mount_background_async(&prof.id);
                 }
             }
         }
@@ -603,6 +605,50 @@ unsafe extern "system" fn tray_wnd_proc(
                         };
                         st.manager.set_last_notice_url(notice.action_url);
                         show_tray_balloon(hwnd, TRAY_ICON_ID, &notice.title, &notice.body, flags);
+                    }
+                }
+                0
+            }
+            WM_APP_TLS_PROMPT => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    for prompt in st.manager.drain_tls_prompts() {
+                        let owner = {
+                            let sh = settings_window_hwnd();
+                            if sh != 0 { sh } else { hwnd }
+                        };
+                        match prompt_tls_certificate_trust(owner, &prompt.rejection) {
+                            Ok(true) => {
+                                let port_s = prompt.rejection.port.to_string();
+                                st.manager.record_activity(
+                                    ActivityLevel::Info,
+                                    prompt.profile_name.clone(),
+                                    tf(
+                                        "alog.ev.tls_pinned",
+                                        &[
+                                            ("host", prompt.rejection.host.as_str()),
+                                            ("port", port_s.as_str()),
+                                            ("sha256", prompt.rejection.actual_sha256.as_str()),
+                                        ],
+                                    ),
+                                );
+                                st.manager.start_mount_async(&prompt.profile_id);
+                            }
+                            Ok(false) => {
+                                st.manager.record_activity(
+                                    ActivityLevel::Warning,
+                                    prompt.profile_name.clone(),
+                                    t("tls.err.user_declined"),
+                                );
+                            }
+                            Err(save_err) => {
+                                st.manager.push_notice(
+                                    t("notice.mount_fail_title"),
+                                    save_err,
+                                    NoticeLevel::Error,
+                                );
+                            }
+                        }
                     }
                 }
                 0

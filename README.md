@@ -127,10 +127,10 @@ All numbers below are reproducible with `cargo run --release -p velomount-core -
 | --- | ---: | --- |
 | **Idle Tray Resident Memory** | **`2.7 ~ 3.4 MiB`** | On-demand Win32 `DestroyWindow` + working-set trim |
 | **Active Transfer Working Set** | **`~35.9 MiB`** | Fixed-ceiling byte-bounded LRU `ChunkCache` |
-| **LAN (`0 ms`) Seq Read (`VFS + RA`, 64K IRP)** | **`259.66 MiB/s`** | Zero-copy `Arc<Vec<u8>>` blocks + multi-TCP Read-Ahead |
-| **WAN (`30 ms` RTT) Seq Read (`VFS + RA`)** | **`74.18 MiB/s`** *(vs `9.91` stop-and-wait, **`7.5×`**)* | 64-deep raw `SSH_FXP_READ` pipelining + 3 Data TCP lanes |
-| **Concurrent `stat` During Saturated Transfer** | **`p50 0.39 ms`** *(LAN)* / **`0 ms` HoL stall** *(WAN)* | Physically isolated Metadata TCP+SSH lane |
-| **Cold Random Seek (`16×64K`, distinct 4M chunks)** | **`0.009 s`** *(LAN, **`42.4×`** faster)* / **`30.6 ms`** *(Wi-Fi HTTPS)* | Adaptive `256 KiB` sub-chunk fetch (`16×` less wire traffic) |
+| **LAN (`0 ms`, loopback synthetic) Seq Read (`VFS + RA`, 64K IRP)** | **`259.66 MiB/s`** | Zero-copy `Arc<Vec<u8>>` blocks + multi-TCP Read-Ahead |
+| **WAN (`30 ms` RTT, synthetic proxy) Seq Read (`VFS + RA`)** | **`74.18 MiB/s`** *(vs `9.91` stop-and-wait, **`7.5×`**)* | 64-deep raw `SSH_FXP_READ` pipelining + 3 Data TCP lanes |
+| **Concurrent `stat` During Saturated Transfer** | **`p50 0.39 ms`** *(LAN synthetic)* / **`0 ms` HoL stall** *(WAN synthetic)* | Physically isolated Metadata TCP+SSH lane |
+| **Cold Random Seek (`16×64K`, distinct 4M chunks)** | **`0.009 s`** *(LAN synthetic, **`42.4×`** faster)* / **`30.6 ms`** *(live Wi-Fi HTTPS)* | Adaptive `256 KiB` sub-chunk fetch (`16×` less wire traffic) |
 | **Small `30×32K` Write → Immediate Read** | **`0.0001 s`** *(0 remote reads)* | Verified post-flush Write-Through chunk caching |
 
 ---
@@ -209,3 +209,5 @@ All source code in this repository is licensed under the **Apache License, Versi
 VeloMount dynamically links to the user-installed **WinFsp** runtime at run time (`LoadLibraryExW`) without bundling WinFsp binaries, and includes the following copyright notice pursuant to the WinFsp **GPLv3 FLOSS Special Exception**:
 
 > WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)
+
+**Note for downstream / proprietary adopters:** While VeloMount and `winfsp-dl` are licensed under `Apache-2.0`, the WinFsp GPLv3 FLOSS Special Exception applies **only to software distributed under a qualifying FOSS license** and explicitly excludes mixing with proprietary/closed-source software. If you fork VeloMount or integrate `winfsp-dl` into a closed-source / proprietary product that links to WinFsp, you must obtain a separate **WinFsp Commercial License** from the WinFsp author.

@@ -740,25 +740,11 @@ pub(crate) fn parse_owner_tag(raw_owner: &str) -> (String, Option<String>) {
     if let Some(pos) = trimmed.rfind(OWNER_TAG_PREFIX) {
         let rest = &trimmed[pos + OWNER_TAG_PREFIX.len()..];
         if let Some(cid) = rest.strip_suffix(']') {
-            let human = trimmed[..pos].trim();
-            return (
-                if human.is_empty() {
-                    String::from("another user")
-                } else {
-                    human.to_string()
-                },
-                Some(cid.trim().to_string()),
-            );
+            let human = crate::file_lock::sanitize_remote_lock_owner(&trimmed[..pos]);
+            return (human, Some(cid.trim().to_string()));
         }
     }
-    (
-        if trimmed.is_empty() {
-            String::from("another user")
-        } else {
-            trimmed.to_string()
-        },
-        None,
-    )
+    (crate::file_lock::sanitize_remote_lock_owner(trimmed), None)
 }
 
 fn escape_xml(input: &str) -> String {

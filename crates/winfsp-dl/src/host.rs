@@ -124,6 +124,11 @@ impl MountOptions {
         self.read_only = read_only;
         self
     }
+
+    pub fn with_dispatcher_threads(mut self, threads: u32) -> Self {
+        self.dispatcher_threads = threads;
+        self
+    }
 }
 
 /// Errors produced when creating, mounting, or starting a `FileSystemHost`.

@@ -127,10 +127,10 @@ Get-FileHash .\velomount-v0.1.6-windows-x64-portable.zip -Algorithm SHA256
 | --- | ---: | --- |
 | **평시 트레이 단독 메모리** | **`2.7 ~ 3.4 MiB`** | 온디맨드 Win32 `DestroyWindow` + 워킹셋 트림 |
 | **전송 중 메모리 사용량 (Working Set)** | **`~35.9 MiB`** | 엄격한 바이트 상한 LRU `ChunkCache` |
-| **LAN (`0 ms`) 순차 읽기 (`VFS + RA`, 64K IRP)** | **`259.66 MiB/s`** | `Arc<Vec<u8>>` 제로카피 + 다중 TCP Read-Ahead |
-| **WAN (`30 ms` RTT) 순차 읽기 (`VFS + RA`)** | **`74.18 MiB/s`** *(Stop-and-Wait `9.91` 대비 **`7.5×`**)* | 64패킷 Raw `SSH_FXP_READ` 파이프라이닝 + Data 3세션 |
-| **전송 중 동시 메타데이터 `stat` 지연** | **`p50 0.39 ms`** *(LAN)* / **`0 ms` HoL 지연** *(WAN)* | 물리 분리된 Metadata 전용 TCP+SSH 세션 |
-| **Cold 랜덤 시크 (`16×64K`, 고유 4M 청크)** | **`0.009 s`** *(LAN, **`42.4×`** 가속)* / **`30.6 ms`** *(Wi-Fi HTTPS)* | `256 KiB` 적응형 서브청크 페치(전송량 `16×` 절감) |
+| **LAN (`0 ms`, 루프백 합성) 순차 읽기 (`VFS + RA`, 64K IRP)** | **`259.66 MiB/s`** | `Arc<Vec<u8>>` 제로카피 + 다중 TCP Read-Ahead |
+| **WAN (`30 ms` RTT, 합성 프록시) 순차 읽기 (`VFS + RA`)** | **`74.18 MiB/s`** *(Stop-and-Wait `9.91` 대비 **`7.5×`**)* | 64패킷 Raw `SSH_FXP_READ` 파이프라이닝 + Data 3세션 |
+| **전송 중 동시 메타데이터 `stat` 지연** | **`p50 0.39 ms`** *(LAN 합성)* / **`0 ms` HoL 지연** *(WAN 합성)* | 물리 분리된 Metadata 전용 TCP+SSH 세션 |
+| **Cold 랜덤 시크 (`16×64K`, 고유 4M 청크)** | **`0.009 s`** *(LAN 합성, **`42.4×`** 가속)* / **`30.6 ms`** *(Wi-Fi HTTPS 실측)* | `256 KiB` 적응형 서브청크 페치(전송량 `16×` 절감) |
 | **소형 파일 `30×32K` 쓰기 → 직후 읽기** | **`0.0001 s`** *(원격 읽기 0회)* | 원격 플러시 검증 후 Write-Through 청크 캐시 적재 |
 
 ---
@@ -209,3 +209,5 @@ cargo run --release -p velomount-core --example sftp_mount -- --bench --size-mib
 본 소프트웨어는 런타임에 동적 링크(`LoadLibraryExW`) 방식으로 **WinFsp**를 사용하며, WinFsp의 **GPLv3 FLOSS Special Exception** 조항에 따라 아래 저작권 고지를 포함합니다.
 
 > WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)
+
+**다운스트림 및 상용(폐쇄 소스) 채택 시 유의사항:** VeloMount와 `winfsp-dl` 자체는 `Apache-2.0` 라이선스이지만, WinFsp의 GPLv3 FLOSS Special Exception은 **자유/오픈소스(FOSS) 라이선스로 배포되는 소프트웨어에만 적용**되며 폐쇄 소스(독점) 소프트웨어와의 결합은 허용되지 않습니다. VeloMount를 포크하거나 `winfsp-dl`을 폐쇄 소스 상용 제품에 통합해 WinFsp와 함께 사용하려면 WinFsp 저작권자로부터 별도의 **WinFsp 상용 라이선스**를 취득해야 합니다.

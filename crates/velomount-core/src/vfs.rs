@@ -1486,6 +1486,20 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             if !children.is_empty() {
                 return Err(NtStatus::DIRECTORY_NOT_EMPTY);
             }
+            // Double-check unfiltered remote children so hidden/unsupported remote items
+            // (e.g. OneNote packages, Dropbox `.paper`, macOS `:`/`Icon\r`) are never wiped
+            // by recursive-delete cloud/WebDAV backends!
+            let raw_empty = self
+                .backend
+                .is_dir_empty_for_delete(&node.canonical_path)
+                .map_err(|e| e.to_ntstatus())?;
+            if !raw_empty {
+                eprintln!(
+                    "[velomount-vfs] blocked deleting directory {:?}: hidden or Windows-unsupported remote items exist",
+                    node.canonical_path
+                );
+                return Err(NtStatus::DIRECTORY_NOT_EMPTY);
+            }
         }
 
         Ok(())

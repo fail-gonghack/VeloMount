@@ -800,6 +800,49 @@ impl OneDriveBackend {
         Ok(out)
     }
 
+    /// Checks whether `rel_path` has ANY non-deleted child on OneDrive **before** filtering
+    /// unsupported special items (OneNote `package`, Personal Vault, `remoteItem`) or
+    /// Windows-unsafe filenames (`:`, control chars, reserved device names).
+    /// Prevents Graph recursive folder `DELETE` from wiping hidden items.
+    async fn has_any_raw_child_async(&self, rel_path: &str) -> BackendResult<bool> {
+        let full_path = self.resolve_full_path(rel_path)?;
+        let base_children_url = self.item_action_url(&full_path, "children");
+        let mut next_link_url: Option<String> = None;
+
+        for _page in 0..500 {
+            let resp = match next_link_url.take() {
+                Some(u) => {
+                    self.send_graph_request(reqwest::Method::GET, &u, &[], None)
+                        .await?
+                }
+                None => {
+                    self.send_item_get_with_select_fallback(&base_children_url, Some("$top=5"))
+                        .await?
+                }
+            };
+            if !resp.status().is_success() {
+                return Err(parse_graph_error(resp).await);
+            }
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| map_reqwest_err("OneDrive 폴더 비어있음 확인 수신", e))?;
+            let page: GraphChildrenPage = serde_json::from_slice(&body).map_err(|e| {
+                BackendError::Io(format!("OneDrive 폴더 목록 JSON 파싱 실패: {e}"))
+            })?;
+
+            if page.value.iter().any(|item| item.deleted.is_none()) {
+                return Ok(true);
+            }
+
+            match page.next_link.filter(|u| !u.is_empty()) {
+                Some(u) => next_link_url = Some(u),
+                None => break,
+            }
+        }
+        Ok(false)
+    }
+
     async fn read_at_async(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -985,9 +1028,9 @@ impl OneDriveBackend {
         if full_path == "/" {
             return Err(BackendError::PermissionDenied);
         }
-        // Graph DELETE on a folder deletes recursively; enforce POSIX/Windows empty-dir check first.
-        let children = self.list_dir_async(rel_path).await?;
-        if !children.is_empty() {
+        // Graph DELETE on a folder deletes recursively; enforce RAW unfiltered empty-dir check first
+        // so hidden OneNote notebooks, Personal Vault, remoteItems, or colon-named files are never wiped!
+        if self.has_any_raw_child_async(rel_path).await? {
             return Err(BackendError::DirectoryNotEmpty);
         }
         let url = self.item_url(&full_path);
@@ -1429,6 +1472,12 @@ impl StorageBackend for OneDriveBackend {
 
     fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
         self.rt.block_on(self.remove_dir_async(rel_path))
+    }
+
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        self.rt
+            .block_on(self.has_any_raw_child_async(rel_path))
+            .map(|has_child| !has_child)
     }
 
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
@@ -2893,5 +2942,36 @@ mod tests {
             1,
             "backend must remember select fallback for the rest of the session"
         );
+    }
+
+    #[test]
+    fn onedrive_remove_dir_refuses_to_delete_folder_containing_hidden_unsafe_item() {
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (graph_base, token_ep, state) = srv_rt.block_on(spawn_mock_onedrive());
+        {
+            let mut s = state.lock().unwrap();
+            s.dirs.insert(String::from("/MacNotes"));
+            // Colon in filename is dropped by Windows-safe `list_dir`
+            s.files
+                .insert(String::from("/MacNotes/Log 10:30.txt"), b"secret".to_vec());
+        }
+
+        let mut cfg = OneDriveConfig::new(Some(SecretString::new("access-v1")), None, None, None);
+        cfg.graph_base_url_override = Some(graph_base);
+        cfg.token_endpoint_override = Some(token_ep);
+
+        let backend = OneDriveBackend::connect(cfg).unwrap();
+        assert!(backend.list_dir("/MacNotes").unwrap().is_empty());
+        assert!(!backend.is_dir_empty_for_delete("/MacNotes").unwrap());
+        assert_eq!(
+            backend.remove_dir("/MacNotes"),
+            Err(BackendError::DirectoryNotEmpty)
+        );
+        assert!(state.lock().unwrap().dirs.contains("/MacNotes"));
+        assert!(state.lock().unwrap().files.contains_key("/MacNotes/Log 10:30.txt"));
     }
 }

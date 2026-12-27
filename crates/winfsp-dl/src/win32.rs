@@ -21,6 +21,22 @@ pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 pub const SDDL_REVISION_1: u32 = 1;
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const TOKEN_USER_INFO_CLASS: u32 = 1;
+pub const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+pub const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
+pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+#[repr(C)]
+pub struct SID_AND_ATTRIBUTES {
+    pub sid: *mut c_void,
+    pub attributes: u32,
+}
+
+#[repr(C)]
+pub struct TOKEN_USER {
+    pub user: SID_AND_ATTRIBUTES,
+}
 
 // Standard Windows File Attributes
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -47,6 +63,8 @@ extern "system" {
     pub fn FreeLibrary(h_lib_module: isize) -> i32;
     pub fn GetLastError() -> u32;
     pub fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    pub fn GetCurrentProcess() -> isize;
+    pub fn CloseHandle(h_object: isize) -> i32;
     pub fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut u64);
     pub fn GetDiskFreeSpaceExW(
         lp_directory_name: *const u16,
@@ -83,6 +101,120 @@ extern "system" {
         security_descriptor: *mut *mut c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+
+    pub fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *const c_void,
+        requested_string_sd_revision: u32,
+        security_information: u32,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut u32,
+    ) -> i32;
+
+    pub fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
+
+    pub fn GetTokenInformation(
+        token_handle: isize,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+
+    pub fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
+}
+
+/// Queries the current Windows process token and returns the calling user's SID in canonical
+/// string form (e.g. `"S-1-5-21-..."`), or `None` if unavailable.
+pub fn current_user_sid_string() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut token: isize = 0;
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token == 0 {
+        return None;
+    }
+
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_INFO_CLASS,
+            core::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed < core::mem::size_of::<TOKEN_USER>() as u32 || needed > 65_536 {
+        return None;
+    }
+
+    // Allocate aligned storage for `TOKEN_USER` + trailing variable-length SID bytes
+    let word_len = (needed as usize).div_ceil(core::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    let ok_info = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_INFO_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok_info == 0 {
+        return None;
+    }
+
+    let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    if tu.user.sid.is_null() {
+        return None;
+    }
+
+    let mut wide_ptr: *mut u16 = core::ptr::null_mut();
+    let ok_str = unsafe { ConvertSidToStringSidW(tu.user.sid, &mut wide_ptr) };
+    if ok_str == 0 || wide_ptr.is_null() {
+        return None;
+    }
+
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _str_guard = LocalGuard(wide_ptr as *mut c_void);
+
+    let mut len = 0usize;
+    while len < 256 && unsafe { *wide_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(wide_ptr, len) };
+    let sid_str = OsString::from_wide(slice).to_string_lossy().into_owned();
+    if sid_str.starts_with("S-1-") {
+        Some(sid_str)
+    } else {
+        None
+    }
 }
 
 /// Returns the current UTC system time as a Windows FILETIME

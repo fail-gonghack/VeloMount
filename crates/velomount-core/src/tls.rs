@@ -16,6 +16,7 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +30,9 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 
 use crate::backend::{BackendError, BackendResult};
+pub use crate::backend::{TlsCertRejection, TlsRejectKind};
+
+const WEBPKI_MARKER_TOKEN: &str = "WEBPKI";
 
 /// TLS server certificate verification policy.
 ///
@@ -38,18 +42,28 @@ pub enum TlsCertPolicy {
     /// Standard WebPKI validation against the operating system's trusted root CA store.
     #[default]
     SystemRoots,
-    /// OpenSSH `accept-new` style TOFU: trusts standard WebPKI roots, or for self-signed LAN
-    /// certificates pins `SHA256:<base64>` in `path` on first connection and blocks MITM changes.
+    /// Interactive TOFU (recommended default for desktop GUI):
+    /// 1. Accepts valid OS WebPKI certificates and records a `WEBPKI` downgrade-protection marker.
+    /// 2. Accepts certificates explicitly pinned in `path` (e.g. previously approved LAN NAS).
+    /// 3. Rejects unpinned self-signed certificates (`UntrustedNew`), WebPKI downgrades
+    ///    (`WebPkiDowngrade`), and changed pins (`FingerprintChanged`) **prior to sending any
+    ///    credentials**, returning structured fingerprint details so the UI can prompt the user.
+    InteractiveTofu { path: PathBuf },
+    /// Non-interactive OpenSSH `accept-new` style TOFU (for CLI/automated LAN testbeds):
+    /// trusts standard WebPKI roots (recording `WEBPKI` to block downgrade MITM), or for new
+    /// self-signed certificates pins `SHA256:<base64>` in `path` on first connect and blocks changes.
     TrustOnFirstUse { path: PathBuf },
     /// Pins an explicit leaf certificate SHA-256 fingerprint (`SHA256:<base64>` or 64-hex / `AA:BB:...`).
     PinSha256(String),
 }
 
 /// Thread-safe slot recording the leaf certificate SHA-256 fingerprint verified during a session,
-/// and enforcing Anti-Split-MITM consistency across all pooled connections/reconnections.
+/// enforcing Anti-Split-MITM consistency across pooled connections, and capturing structured
+/// rejection info when certificate validation fails prior to credential transmission.
 #[derive(Default)]
 pub struct TlsPeerFingerprintSlot {
     pinned_digest: Mutex<Option<[u8; 32]>>,
+    last_rejection: Mutex<Option<TlsCertRejection>>,
 }
 
 impl fmt::Debug for TlsPeerFingerprintSlot {
@@ -64,6 +78,36 @@ impl TlsPeerFingerprintSlot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map(|d| format!("SHA256:{}", STANDARD.encode(d)))
+    }
+
+    /// Returns and clears the most recent structured certificate rejection captured on this slot.
+    pub fn take_rejection(&self) -> Option<TlsCertRejection> {
+        self.last_rejection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Returns a clone of the most recent structured certificate rejection, if any.
+    pub fn last_rejection(&self) -> Option<TlsCertRejection> {
+        self.last_rejection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_rejection(&self, rej: TlsCertRejection) {
+        *self
+            .last_rejection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rej);
+    }
+
+    fn clear_rejection(&self) {
+        *self
+            .last_rejection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn enforce_and_record(&self, digest: [u8; 32]) -> Result<(), String> {
@@ -81,6 +125,71 @@ impl TlsPeerFingerprintSlot {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `host` refers to a private RFC 1918 / RFC 6598 / loopback / link-local /
+/// ULA IP address or local network hostname (`localhost`, `.local`, `.lan`, single-label NAS name).
+pub fn is_private_or_local_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || (o[0] == 100 && (o[1] & 0xC0) == 64) // RFC 6598 CGNAT / Tailscale 100.64.0.0/10
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    let o = mapped_v4.octets();
+                    return mapped_v4.is_private()
+                        || mapped_v4.is_loopback()
+                        || mapped_v4.is_link_local()
+                        || (o[0] == 100 && (o[1] & 0xC0) == 64);
+                }
+                let s = v6.segments();
+                v6.is_loopback()
+                    || (s[0] & 0xFE00) == 0xFC00 // fc00::/7 Unique Local
+                    || (s[0] & 0xFFC0) == 0xFE80 // fe80::/10 Link-Local
+            }
+        };
+    }
+
+    clean == "localhost"
+        || !clean.contains('.')
+        || clean.ends_with(".local")
+        || clean.ends_with(".lan")
+        || clean.ends_with(".home")
+        || clean.ends_with(".home.arpa")
+        || clean.ends_with(".localdomain")
+        || clean.ends_with(".internal")
+        || clean.ends_with(".intranet")
+        || clean.ends_with(".corp")
+}
+
+/// Formats a `"SHA256:<base64>"` (or hex) fingerprint into readable uppercase colon-separated hex
+/// (`"AA:BB:CC:..."`) for user verification dialogs.
+pub fn format_sha256_colon_hex(sha256_fp: &str) -> Option<String> {
+    let bytes = parse_sha256_pin_bytes(sha256_fp)?;
+    let mut out = String::with_capacity(32 * 3 - 1);
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push(':');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    Some(out)
 }
 
 /// Computes `[u8; 32]` SHA-256 digest of a DER-encoded X.509 certificate.
@@ -208,17 +317,45 @@ struct LanTlsServerVerifier {
 }
 
 impl LanTlsServerVerifier {
+    fn make_rejection(&self, actual: &[u8; 32], kind: TlsRejectKind) -> TlsCertRejection {
+        TlsCertRejection {
+            host: self.host.clone(),
+            port: self.port,
+            actual_sha256: format_sha256_fingerprint(actual),
+            is_private_network: is_private_or_local_host(&self.host),
+            kind,
+        }
+    }
+
     fn verify_against_policy(&self, leaf_der: &[u8]) -> Result<(), String> {
         let actual = cert_sha256_digest(leaf_der);
         match &self.policy {
-            TlsCertPolicy::SystemRoots => Err(String::from("certificate not trusted by system roots")),
+            TlsCertPolicy::SystemRoots => {
+                self.peer_slot
+                    .record_rejection(self.make_rejection(&actual, TlsRejectKind::SystemRootsRejected));
+                Err(String::from("certificate not trusted by system roots"))
+            }
             TlsCertPolicy::PinSha256(pin_str) => {
                 let Some(expected) = parse_sha256_pin_bytes(pin_str) else {
+                    self.peer_slot.record_rejection(self.make_rejection(
+                        &actual,
+                        TlsRejectKind::PinMismatch {
+                            expected_sha256: pin_str.clone(),
+                        },
+                    ));
                     return Err(String::from("invalid SHA-256 certificate pin format"));
                 };
                 if ct_eq_32(&actual, &expected) {
+                    self.peer_slot.clear_rejection();
                     self.peer_slot.enforce_and_record(actual)
                 } else {
+                    let expected_str = format_sha256_fingerprint(&expected);
+                    self.peer_slot.record_rejection(self.make_rejection(
+                        &actual,
+                        TlsRejectKind::PinMismatch {
+                            expected_sha256: expected_str,
+                        },
+                    ));
                     Err(format!(
                         "TLS certificate SHA-256 pin mismatch for {}:{} (got {})",
                         self.host,
@@ -227,9 +364,31 @@ impl LanTlsServerVerifier {
                     ))
                 }
             }
+            TlsCertPolicy::InteractiveTofu { path } => {
+                match check_known_tls_cert_store(path, &self.host, self.port, &actual, false) {
+                    Ok(()) => {
+                        self.peer_slot.clear_rejection();
+                        self.peer_slot.enforce_and_record(actual)
+                    }
+                    Err((kind, reason)) => {
+                        self.peer_slot
+                            .record_rejection(self.make_rejection(&actual, kind));
+                        Err(reason)
+                    }
+                }
+            }
             TlsCertPolicy::TrustOnFirstUse { path } => {
-                check_or_record_tofu_tls_cert(path, &self.host, self.port, &actual)?;
-                self.peer_slot.enforce_and_record(actual)
+                match check_known_tls_cert_store(path, &self.host, self.port, &actual, true) {
+                    Ok(()) => {
+                        self.peer_slot.clear_rejection();
+                        self.peer_slot.enforce_and_record(actual)
+                    }
+                    Err((kind, reason)) => {
+                        self.peer_slot
+                            .record_rejection(self.make_rejection(&actual, kind));
+                        Err(reason)
+                    }
+                }
             }
         }
     }
@@ -244,7 +403,7 @@ impl ServerCertVerifier for LanTlsServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        // For SystemRoots and TrustOnFirstUse, try standard WebPKI validation first
+        // For SystemRoots, InteractiveTofu, and TrustOnFirstUse, try standard WebPKI validation first
         if !matches!(self.policy, TlsCertPolicy::PinSha256(_)) {
             if let Some(ref wp) = self.webpki {
                 if wp
@@ -252,13 +411,22 @@ impl ServerCertVerifier for LanTlsServerVerifier {
                     .is_ok()
                 {
                     let digest = cert_sha256_digest(end_entity.as_ref());
+                    self.peer_slot.clear_rejection();
                     self.peer_slot
                         .enforce_and_record(digest)
                         .map_err(|_| TlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure))?;
+                    if let TlsCertPolicy::InteractiveTofu { path }
+                    | TlsCertPolicy::TrustOnFirstUse { path } = &self.policy
+                    {
+                        let _ = record_webpki_marker_if_absent(path, &self.host, self.port);
+                    }
                     return Ok(ServerCertVerified::assertion());
                 }
             }
             if matches!(self.policy, TlsCertPolicy::SystemRoots) {
+                let actual = cert_sha256_digest(end_entity.as_ref());
+                self.peer_slot
+                    .record_rejection(self.make_rejection(&actual, TlsRejectKind::SystemRootsRejected));
                 return Err(TlsError::InvalidCertificate(
                     CertificateError::UnknownIssuer,
                 ));
@@ -308,54 +476,112 @@ impl ServerCertVerifier for LanTlsServerVerifier {
     }
 }
 
-fn check_or_record_tofu_tls_cert(
+fn tls_store_file_lock() -> &'static Mutex<()> {
+    static FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    FILE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StoredTlsEntry {
+    WebPkiOnly,
+    Pinned([u8; 32]),
+    Corrupt,
+}
+
+fn lookup_tls_store_entry_locked(path: &Path, token: &str) -> Result<Option<StoredTlsEntry>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading TLS TOFU store '{}': {e}", path.display()))?;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(host_tok) = parts.next() else {
+            continue;
+        };
+        let Some(fp_tok) = parts.next() else {
+            continue;
+        };
+        if host_tok.eq_ignore_ascii_case(token) {
+            if fp_tok.eq_ignore_ascii_case(WEBPKI_MARKER_TOKEN) {
+                return Ok(Some(StoredTlsEntry::WebPkiOnly));
+            }
+            return match parse_sha256_pin_bytes(fp_tok) {
+                Some(stored) => Ok(Some(StoredTlsEntry::Pinned(stored))),
+                None => Ok(Some(StoredTlsEntry::Corrupt)),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn check_known_tls_cert_store(
     path: &Path,
     host: &str,
     port: u16,
     actual: &[u8; 32],
-) -> Result<(), String> {
-    static FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = FILE_LOCK
-        .get_or_init(|| Mutex::new(()))
+    auto_record_new: bool,
+) -> Result<(), (TlsRejectKind, String)> {
+    let _guard = tls_store_file_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-
     let token = format_tls_endpoint_token(host, port);
-    if path.exists() {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading TLS TOFU store '{}': {e}", path.display()))?;
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let Some(host_tok) = parts.next() else {
-                continue;
-            };
-            let Some(fp_tok) = parts.next() else {
-                continue;
-            };
-            if host_tok.eq_ignore_ascii_case(&token) {
-                let Some(stored) = parse_sha256_pin_bytes(fp_tok) else {
-                    return Err(format!(
-                        "corrupt SHA-256 entry for {token} in '{}'",
-                        path.display()
-                    ));
-                };
-                if ct_eq_32(&stored, actual) {
-                    return Ok(());
-                } else {
-                    return Err(format!(
-                        "REMOTE TLS CERTIFICATE HAS CHANGED for {token} (expected {}, got {} — potential MITM)",
-                        format_sha256_fingerprint(&stored),
-                        format_sha256_fingerprint(actual)
-                    ));
-                }
-            }
+
+    match lookup_tls_store_entry_locked(path, &token)
+        .map_err(|e| (TlsRejectKind::SystemRootsRejected, e))?
+    {
+        Some(StoredTlsEntry::WebPkiOnly) => {
+            return Err((
+                TlsRejectKind::WebPkiDowngrade,
+                format!(
+                    "REMOTE TLS DOWNGRADE BLOCKED for {token}: previously verified by public CA, got untrusted {}",
+                    format_sha256_fingerprint(actual)
+                ),
+            ));
         }
+        Some(StoredTlsEntry::Pinned(stored)) => {
+            if ct_eq_32(&stored, actual) {
+                return Ok(());
+            }
+            let expected_str = format_sha256_fingerprint(&stored);
+            return Err((
+                TlsRejectKind::FingerprintChanged {
+                    expected_sha256: expected_str.clone(),
+                },
+                format!(
+                    "REMOTE TLS CERTIFICATE HAS CHANGED for {token} (expected {expected_str}, got {} — potential MITM)",
+                    format_sha256_fingerprint(actual)
+                ),
+            ));
+        }
+        Some(StoredTlsEntry::Corrupt) => {
+            return Err((
+                TlsRejectKind::SystemRootsRejected,
+                format!("corrupt SHA-256 entry for {token} in '{}'", path.display()),
+            ));
+        }
+        None => {}
     }
 
+    if !auto_record_new {
+        return Err((
+            TlsRejectKind::UntrustedNew,
+            format!(
+                "untrusted TLS certificate for {token} ({}) requires explicit user confirmation",
+                format_sha256_fingerprint(actual)
+            ),
+        ));
+    }
+
+    append_tls_store_line_locked(path, &token, &format_sha256_fingerprint(actual))
+        .map_err(|e| (TlsRejectKind::SystemRootsRejected, e))
+}
+
+fn append_tls_store_line_locked(path: &Path, token: &str, value: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -371,8 +597,83 @@ fn check_or_record_tofu_tls_cert(
         .append(true)
         .open(path)
         .map_err(|e| format!("failed opening TLS TOFU store '{}': {e}", path.display()))?;
-    writeln!(f, "{token} {}", format_sha256_fingerprint(actual))
+    writeln!(f, "{token} {value}")
         .map_err(|e| format!("failed writing TLS TOFU store '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+/// Records `[host]:port WEBPKI` in `path` if no entry exists yet for `(host, port)`,
+/// preventing future silent or interactive downgrades from a public CA certificate to a
+/// self-signed MITM certificate on untrusted networks.
+pub fn record_webpki_marker_if_absent(path: &Path, host: &str, port: u16) -> Result<(), String> {
+    let _guard = tls_store_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let token = format_tls_endpoint_token(host, port);
+    if lookup_tls_store_entry_locked(path, &token)?.is_some() {
+        return Ok(());
+    }
+    append_tls_store_line_locked(path, &token, WEBPKI_MARKER_TOKEN)
+}
+
+/// Atomically upserts an explicitly user-approved leaf certificate SHA-256 fingerprint for
+/// `(host, port)` in `path`, replacing any prior pin or marker for the same endpoint.
+pub fn record_trusted_tls_fingerprint(
+    path: &Path,
+    host: &str,
+    port: u16,
+    sha256_fp: &str,
+) -> Result<(), String> {
+    let digest = parse_sha256_pin_bytes(sha256_fp)
+        .ok_or_else(|| String::from("invalid SHA-256 fingerprint"))?;
+    let canonical_fp = format_sha256_fingerprint(&digest);
+    let token = format_tls_endpoint_token(host, port);
+
+    let _guard = tls_store_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut kept_lines: Vec<String> = Vec::new();
+    if path.exists() {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading TLS TOFU store '{}': {e}", path.display()))?;
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            let same_host = !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && trimmed
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&token));
+            if !same_host {
+                kept_lines.push(raw_line.to_string());
+            }
+        }
+    }
+    kept_lines.push(format!("{token} {canonical_fp}"));
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed creating TLS TOFU directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let mut body = kept_lines.join("\n");
+    body.push('\n');
+
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp_path, body.as_bytes())
+        .map_err(|e| format!("failed writing temp TLS TOFU store '{}': {e}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, body.as_bytes())
+            .map_err(|e| format!("failed updating TLS TOFU store '{}': {e}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -453,12 +754,91 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         let dig_b = cert_sha256_digest(cert_b);
-        check_or_record_tofu_tls_cert(&tmp, "192.168.0.11", 8443, &dig_a)
-            .expect("first TOFU connection must record pin");
-        check_or_record_tofu_tls_cert(&tmp, "192.168.0.11", 8443, &dig_a)
+        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true)
+            .expect("first auto-TOFU connection must record pin");
+        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true)
             .expect("second TOFU connection with same cert must pass");
-        let mitm = check_or_record_tofu_tls_cert(&tmp, "192.168.0.11", 8443, &dig_b);
-        assert!(mitm.is_err(), "changed TLS cert must be blocked as MITM");
+        let mitm = check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_b, true);
+        assert!(
+            matches!(mitm, Err((TlsRejectKind::FingerprintChanged { .. }, _))),
+            "changed TLS cert must be blocked as FingerprintChanged"
+        );
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn interactive_tofu_prompts_on_new_self_signed_and_blocks_webpki_downgrade() {
+        let cert_a = b"synology-nas-self-signed-v1";
+        let cert_b = b"synology-nas-self-signed-v2";
+        let dig_a = cert_sha256_digest(cert_a);
+        let dig_b = cert_sha256_digest(cert_b);
+        let fp_a = format_sha256_fingerprint(&dig_a);
+        let fp_b = format_sha256_fingerprint(&dig_b);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_tls_interactive_test_{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        // 1. InteractiveTofu must NOT auto-accept a brand-new self-signed cert
+        let res_new = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false);
+        assert!(
+            matches!(res_new, Err((TlsRejectKind::UntrustedNew, _))),
+            "expected UntrustedNew before user confirmation, got {res_new:?}"
+        );
+
+        // 2. After user clicks Yes -> pin is persisted -> subsequent connects pass silently
+        record_trusted_tls_fingerprint(&tmp, "192.168.0.50", 5006, &fp_a).unwrap();
+        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false)
+            .expect("pinned NAS cert must pass silently");
+
+        // 3. If NAS cert rotates -> blocked with FingerprintChanged -> user approves replacement
+        let res_rot = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false);
+        assert!(
+            matches!(
+                res_rot,
+                Err((TlsRejectKind::FingerprintChanged { ref expected_sha256 }, _)) if expected_sha256 == &fp_a
+            ),
+            "expected FingerprintChanged with old fp, got {res_rot:?}"
+        );
+        record_trusted_tls_fingerprint(&tmp, "192.168.0.50", 5006, &fp_b).unwrap();
+        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false)
+            .expect("replaced NAS cert must pass after user re-trust");
+
+        // 4. WebPKI downgrade attack on a public HTTPS host must be blocked in BOTH modes!
+        record_webpki_marker_if_absent(&tmp, "cloud.example.com", 443).unwrap();
+        let downgrade_interactive =
+            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, false);
+        assert!(
+            matches!(downgrade_interactive, Err((TlsRejectKind::WebPkiDowngrade, _))),
+            "InteractiveTofu must hard-block WebPKI -> self-signed downgrade"
+        );
+        let downgrade_auto =
+            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, true);
+        assert!(
+            matches!(downgrade_auto, Err((TlsRejectKind::WebPkiDowngrade, _))),
+            "even auto TrustOnFirstUse must hard-block WebPKI -> self-signed downgrade"
+        );
+
+        // 5. Private/local vs public host classifier
+        assert!(is_private_or_local_host("192.168.0.10"));
+        assert!(is_private_or_local_host("10.0.0.5"));
+        assert!(is_private_or_local_host("172.16.4.2"));
+        assert!(is_private_or_local_host("100.64.12.3"));
+        assert!(is_private_or_local_host("127.0.0.1"));
+        assert!(is_private_or_local_host("[::1]"));
+        assert!(is_private_or_local_host("synology.local"));
+        assert!(is_private_or_local_host("my-nas"));
+        assert!(!is_private_or_local_host("cloud.example.com"));
+        assert!(!is_private_or_local_host("8.8.8.8"));
+        assert!(!is_private_or_local_host("172.32.0.1"));
+
+        // 6. Colon-hex display formatting
+        let hex_str = format_sha256_colon_hex(&fp_a).expect("valid colon hex");
+        assert_eq!(hex_str.len(), 32 * 3 - 1);
+        assert_eq!(parse_sha256_pin_bytes(&hex_str), Some(dig_a));
 
         let _ = fs::remove_file(&tmp);
     }

@@ -56,7 +56,10 @@ pub use sftp::{security::HostKeyPolicy, SftpAuth, SftpBackend, SftpConfig};
 #[cfg(feature = "lan")]
 pub use smb::{SmbBackend, SmbConfig};
 #[cfg(any(feature = "cloud", feature = "lan"))]
-pub use tls::TlsCertPolicy;
+pub use tls::{
+    format_sha256_colon_hex, is_private_or_local_host, record_trusted_tls_fingerprint,
+    record_webpki_marker_if_absent, TlsCertPolicy,
+};
 #[cfg(feature = "cloud")]
 pub use update::{
     check_latest_github_release, is_newer_semver, parse_semver_core, ReleaseCheckResult,
@@ -65,7 +68,7 @@ pub use update::{
 pub use backend::{
     system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind,
     InstrumentedBackend, LocalBackend, NativeLockOutcome, RemoteEntry, RemoteLockInfo,
-    RemoteMetadata, StorageBackend, WriteStrategy,
+    RemoteMetadata, StorageBackend, TlsCertRejection, TlsRejectKind, WriteStrategy,
 };
 pub use chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 pub use concurrency::{IoSemaphore, SemaphorePermit};
@@ -76,9 +79,9 @@ pub use disk_cache::{
     DiskCacheMasterKey, DiskCachePreset, DiskCacheStats, DiskCacheVerdict,
 };
 pub use file_lock::{
-    default_lock_owner_label, is_velolock_filename, lockfile_path_for, target_path_from_lockfile,
-    FileLockConfig, FileLockManager, FileLockMode, FileLockNoticeHook, LockAcquireOutcome,
-    LockMechanism, LockSnapshotEntry, VELOLOCK_PREFIX,
+    default_lock_owner_label, is_velolock_filename, lockfile_path_for, sanitize_remote_lock_owner,
+    target_path_from_lockfile, FileLockConfig, FileLockManager, FileLockMode, FileLockNoticeHook,
+    LockAcquireOutcome, LockMechanism, LockSnapshotEntry, VELOLOCK_PREFIX,
 };
 pub use mdns::{discover_lan_storage_services, DiscoveredLanService, MdnsStorageProtocol};
 pub use metadata_cache::{

@@ -8,20 +8,22 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use velomount_core::{
-    is_app_lock_rel_path, is_velolock_filename,
-    winfsp_dl::{FileSystemHost, MountOptions},
-    ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, DiskBlockCache,
+    format_sha256_colon_hex, is_app_lock_rel_path, is_velolock_filename,
+    record_trusted_tls_fingerprint, sanitize_remote_lock_owner,
+    winfsp_dl::{current_user_sid_string, FileSystemHost, MountOptions},
+    BackendError, ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, DiskBlockCache,
     DiskCacheCipherMode, DiskCacheConfig, DiskCacheHealthHook, DiskCacheStats, DropboxBackend,
     DropboxConfig, FileLockConfig, FileLockMode, FileLockNoticeHook, FtpBackend, FtpConfig,
     FtpEncoding, FtpSecurityMode, HostKeyPolicy, HttpDirAuth, HttpDirBackend, HttpDirConfig,
     LocalBackend, LockSnapshotEntry, NfsBackend, NfsConfig, OneDriveBackend, OneDriveConfig,
     RefreshTokenRotatedHook, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig,
-    StagingConfig, StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook,
-    UploadSuccessHook, VeloVfs, VeloVfsConfig, VfsTransferSnapshot, WriteStrategy,
+    StagingConfig, StorageBackend, TlsCertPolicy, TlsCertRejection, TlsRejectKind,
+    UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs, VeloVfsConfig,
+    VfsTransferSnapshot, WriteStrategy,
 };
 
 use crate::about_wnd::{
@@ -38,8 +40,9 @@ use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconG
 use crate::fluent_ui::backend_visual_spec;
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{
-    current_local_timestamps, to_wide, MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_OK,
-    MB_YESNO, WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION,
+    current_local_timestamps, to_wide, MessageBoxW, PostMessageW, IDYES, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, WM_APP_MOUNT_UPDATED,
+    WM_APP_NOTIFICATION, WM_APP_TLS_PROMPT,
 };
 
 const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
@@ -148,6 +151,237 @@ pub struct ConnectionTestReport {
     pub status_bar_summary: String,
     /// Multi-line localized diagnostic summary displayed in the result dialog.
     pub dialog_body: String,
+}
+
+/// Detailed connection failure carrying an optional structured TLS rejection so interactive
+/// UI flows can prompt the user before trusting a self-signed or rotated server certificate.
+#[derive(Clone, Debug)]
+pub struct ConnectFailure {
+    pub message: String,
+    pub tls_rejection: Option<TlsCertRejection>,
+}
+
+impl ConnectFailure {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            tls_rejection: None,
+        }
+    }
+
+    fn from_backend(proto_key: &'static str, proto_name: &str, err: BackendError) -> Self {
+        if let BackendError::TlsUntrusted(rej) = err {
+            Self {
+                message: format_tls_rejection_error(&rej),
+                tls_rejection: Some(rej),
+            }
+        } else {
+            let err_s = err.to_string();
+            let msg = if proto_key == "err.http_connect_failed" {
+                tf(proto_key, &[("error", err_s.as_str())])
+            } else {
+                tf(proto_key, &[("proto", proto_name), ("error", err_s.as_str())])
+            };
+            Self::plain(msg)
+        }
+    }
+}
+
+/// Pending interactive TLS certificate trust prompt queued for the main Win32 UI thread.
+#[derive(Clone, Debug)]
+pub struct PendingTlsPrompt {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub rejection: TlsCertRejection,
+}
+
+/// Returns `true` ONLY when `rej` is eligible for an interactive YES/NO fingerprint confirmation
+/// prompt (`UntrustedNew` or `FingerprintChanged`). Strictly returns `false` for `WebPkiDowngrade`
+/// (hard-blocked MITM downgrade), `SystemRootsRejected`, and explicit `PinMismatch`.
+pub fn is_promptable_tls_rejection(rej: &TlsCertRejection) -> bool {
+    matches!(
+        rej.kind,
+        TlsRejectKind::UntrustedNew | TlsRejectKind::FingerprintChanged { .. }
+    )
+}
+
+/// Formats a localized user-facing diagnostic error message for any `TlsCertRejection`.
+pub fn format_tls_rejection_error(rej: &TlsCertRejection) -> String {
+    let port_s = rej.port.to_string();
+    match &rej.kind {
+        TlsRejectKind::WebPkiDowngrade => tf(
+            "tls.err.webpki_downgrade",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("sha256", rej.actual_sha256.as_str()),
+            ],
+        ),
+        TlsRejectKind::UntrustedNew => tf(
+            "tls.err.untrusted_needs_confirm",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("sha256", rej.actual_sha256.as_str()),
+            ],
+        ),
+        TlsRejectKind::FingerprintChanged { .. } => tf(
+            "tls.err.changed_needs_confirm",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("sha256", rej.actual_sha256.as_str()),
+            ],
+        ),
+        TlsRejectKind::SystemRootsRejected => tf(
+            "tls.err.system_roots",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("sha256", rej.actual_sha256.as_str()),
+            ],
+        ),
+        TlsRejectKind::PinMismatch { expected_sha256 } => tf(
+            "tls.err.pin_mismatch",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("expected", expected_sha256.as_str()),
+                ("actual", rej.actual_sha256.as_str()),
+            ],
+        ),
+    }
+}
+
+/// Shows a Win32 YES/NO confirmation dialog on the UI thread displaying the server's SHA-256
+/// certificate fingerprint. If approved, persists the pin in `known_tls_certs` and returns
+/// `Ok(true)` so the caller can immediately retry connecting.
+pub fn prompt_tls_certificate_trust(
+    owner_hwnd: isize,
+    rej: &TlsCertRejection,
+) -> Result<bool, String> {
+    if !is_promptable_tls_rejection(rej) {
+        return Ok(false);
+    }
+    let port_s = rej.port.to_string();
+    let hex_s = format_sha256_colon_hex(&rej.actual_sha256).unwrap_or_else(|| rej.actual_sha256.clone());
+
+    let (title, body, icon_flag) = match &rej.kind {
+        TlsRejectKind::UntrustedNew if rej.is_private_network => (
+            t("tls.prompt.lan_title"),
+            tf(
+                "tls.prompt.lan_body",
+                &[
+                    ("host", rej.host.as_str()),
+                    ("port", port_s.as_str()),
+                    ("sha256", rej.actual_sha256.as_str()),
+                    ("hex", hex_s.as_str()),
+                ],
+            ),
+            MB_ICONQUESTION,
+        ),
+        TlsRejectKind::UntrustedNew => (
+            t("tls.prompt.public_title"),
+            tf(
+                "tls.prompt.public_body",
+                &[
+                    ("host", rej.host.as_str()),
+                    ("port", port_s.as_str()),
+                    ("sha256", rej.actual_sha256.as_str()),
+                    ("hex", hex_s.as_str()),
+                ],
+            ),
+            MB_ICONWARNING,
+        ),
+        TlsRejectKind::FingerprintChanged { expected_sha256 } => (
+            t("tls.prompt.changed_title"),
+            tf(
+                "tls.prompt.changed_body",
+                &[
+                    ("host", rej.host.as_str()),
+                    ("port", port_s.as_str()),
+                    ("old_sha256", expected_sha256.as_str()),
+                    ("new_sha256", rej.actual_sha256.as_str()),
+                    ("hex", hex_s.as_str()),
+                ],
+            ),
+            MB_ICONWARNING,
+        ),
+        _ => return Ok(false),
+    };
+
+    let title_w = to_wide(title);
+    let body_w = to_wide(&body);
+    let ans = unsafe {
+        MessageBoxW(
+            owner_hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | icon_flag | MB_DEFBUTTON2,
+        )
+    };
+    if ans == IDYES {
+        record_trusted_tls_fingerprint(
+            &default_known_tls_certs_path(),
+            &rej.host,
+            rej.port,
+            &rej.actual_sha256,
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Computes a deterministic NetBIOS-safe (`<= 15` chars) per-Windows-user UNC server name
+/// (`"velo-<6hex>"`) from `sid_or_user` so different Windows accounts on the same machine
+/// never collide in WinFsp's machine-global MUP namespace (`STATUS_OBJECT_NAME_COLLISION`).
+pub(crate) fn user_unc_server_for_identity(sid_or_user: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in sid_or_user.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let tag = (hash ^ (hash >> 24)) & 0x00FF_FFFF;
+    format!("velo-{tag:06x}")
+}
+
+fn current_user_unc_server() -> &'static str {
+    static UNC_SERVER: OnceLock<String> = OnceLock::new();
+    UNC_SERVER
+        .get_or_init(|| {
+            let ident = current_user_sid_string()
+                .or_else(|| std::env::var("USERNAME").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| String::from("default"));
+            user_unc_server_for_identity(&ident)
+        })
+        .as_str()
+}
+
+/// Computes the WinFsp dispatcher thread budget so metadata lookups (`stat`/`list_dir`)
+/// always retain free dispatcher threads even when all `effective_concurrent_reads` permits
+/// are occupied by slow remote reads.
+pub(crate) fn dispatcher_threads_for_mount(
+    effective_concurrent_reads: usize,
+    is_low_spec: bool,
+) -> u32 {
+    if is_low_spec {
+        effective_concurrent_reads.saturating_add(4).clamp(6, 12) as u32
+    } else {
+        effective_concurrent_reads.saturating_add(6).clamp(12, 24) as u32
+    }
+}
+
+fn make_mount_options(
+    share_tag: &str,
+    fs_name: &str,
+    read_only: bool,
+    dispatcher_threads: u32,
+) -> MountOptions {
+    MountOptions::network(current_user_unc_server(), share_tag)
+        .with_file_system_name(fs_name)
+        .with_read_only(read_only)
+        .with_dispatcher_threads(dispatcher_threads)
 }
 
 /// Polymorphic live mount guard erasing the concrete `StorageBackend` type.
@@ -262,6 +496,7 @@ struct ManagerInner {
     /// Lazily opened shared global L2 SSD block cache pool (`S3-FIFO` dual-zone slabs).
     disk_cache: Option<Arc<DiskBlockCache>>,
     pending_notices: VecDeque<TrayNotice>,
+    pending_tls_prompts: VecDeque<PendingTlsPrompt>,
     activity_log: VecDeque<ActivityLogEntry>,
     activity_seq: u64,
     last_notice_url: Option<String>,
@@ -293,6 +528,7 @@ impl MountManager {
                 active_share_tags: HashMap::new(),
                 disk_cache: None,
                 pending_notices: VecDeque::new(),
+                pending_tls_prompts: VecDeque::new(),
                 activity_log: VecDeque::with_capacity(64),
                 activity_seq: 0,
                 last_notice_url: None,
@@ -727,6 +963,30 @@ impl MountManager {
         guard.pending_notices.drain(..).collect()
     }
 
+    pub fn drain_tls_prompts(&self) -> Vec<PendingTlsPrompt> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_tls_prompts.drain(..).collect()
+    }
+
+    fn enqueue_tls_prompt(&self, prompt: PendingTlsPrompt) {
+        let hwnd = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard
+                .pending_tls_prompts
+                .iter()
+                .any(|p| p.profile_id == prompt.profile_id)
+            {
+                guard.pending_tls_prompts.push_back(prompt);
+            }
+            guard.notify_hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_TLS_PROMPT, 0, 0);
+            }
+        }
+    }
+
     pub fn set_last_notice_url(&self, url: Option<String>) {
         self.inner
             .lock()
@@ -896,8 +1156,19 @@ impl MountManager {
         count
     }
 
-    /// Starts mounting `profile_id` asynchronously on a background worker thread.
+    /// Starts mounting `profile_id` asynchronously from an explicit user action (allows
+    /// interactive YES/NO TLS certificate fingerprint confirmation on the UI thread).
     pub fn start_mount_async(self: &Arc<Self>, profile_id: &str) {
+        self.start_mount_async_inner(profile_id, true);
+    }
+
+    /// Starts mounting `profile_id` asynchronously in non-interactive background mode
+    /// (e.g. Windows logon `auto_mount` — never blocks on modal popups; notifies via tray).
+    pub fn start_mount_background_async(self: &Arc<Self>, profile_id: &str) {
+        self.start_mount_async_inner(profile_id, false);
+    }
+
+    fn start_mount_async_inner(self: &Arc<Self>, profile_id: &str, interactive: bool) {
         let (profile, lock_owner_override, share_tag) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active_hosts.contains_key(profile_id)
@@ -956,6 +1227,7 @@ impl MountManager {
                 );
                 let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
                 let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending_tls_prompt: Option<PendingTlsPrompt> = None;
                 let (notice, log_ev) = match res {
                     Ok((drive, handle)) => {
                         guard.active_hosts.insert(profile.id.clone(), handle);
@@ -992,31 +1264,85 @@ impl MountManager {
                             ),
                         )
                     }
-                    Err(err_msg) => {
+                    Err(fail) => {
                         guard.active_share_tags.remove(&profile.id);
-                        guard
-                            .states
-                            .insert(profile.id.clone(), MountState::Error(err_msg.clone()));
-                        (
-                            Some((
-                                String::from(t("notice.mount_fail_title")),
-                                tf(
-                                    "notice.mount_fail_body",
-                                    &[("name", profile.name.as_str()), ("error", err_msg.as_str())],
-                                ),
-                                NoticeLevel::Error,
-                            )),
+                        if interactive {
+                            if let Some(rej) =
+                                fail.tls_rejection.filter(is_promptable_tls_rejection)
+                            {
+                                guard
+                                    .states
+                                    .insert(profile.id.clone(), MountState::Stopped);
+                                pending_tls_prompt = Some(PendingTlsPrompt {
+                                    profile_id: profile.id.clone(),
+                                    profile_name: profile.name.clone(),
+                                    rejection: rej,
+                                });
+                                (
+                                    None,
+                                    (
+                                        ActivityLevel::Warning,
+                                        tf(
+                                            "alog.ev.mount_fail",
+                                            &[("error", fail.message.as_str())],
+                                        ),
+                                    ),
+                                )
+                            } else {
+                                guard
+                                    .states
+                                    .insert(profile.id.clone(), MountState::Error(fail.message.clone()));
+                                (
+                                    Some((
+                                        String::from(t("notice.mount_fail_title")),
+                                        tf(
+                                            "notice.mount_fail_body",
+                                            &[
+                                                ("name", profile.name.as_str()),
+                                                ("error", fail.message.as_str()),
+                                            ],
+                                        ),
+                                        NoticeLevel::Error,
+                                    )),
+                                    (
+                                        ActivityLevel::Error,
+                                        tf(
+                                            "alog.ev.mount_fail",
+                                            &[("error", fail.message.as_str())],
+                                        ),
+                                    ),
+                                )
+                            }
+                        } else {
+                            guard
+                                .states
+                                .insert(profile.id.clone(), MountState::Error(fail.message.clone()));
                             (
-                                ActivityLevel::Error,
-                                tf("alog.ev.mount_fail", &[("error", err_msg.as_str())]),
-                            ),
-                        )
+                                Some((
+                                    String::from(t("notice.mount_fail_title")),
+                                    tf(
+                                        "notice.mount_fail_body",
+                                        &[
+                                            ("name", profile.name.as_str()),
+                                            ("error", fail.message.as_str()),
+                                        ],
+                                    ),
+                                    NoticeLevel::Error,
+                                )),
+                                (
+                                    ActivityLevel::Error,
+                                    tf("alog.ev.mount_fail", &[("error", fail.message.as_str())]),
+                                ),
+                            )
+                        }
                     }
                 };
                 drop(guard);
                 mgr.record_activity(log_ev.0, profile.name.clone(), log_ev.1);
                 mgr.post_ui_update();
-                if let Some((title, body, level)) = notice {
+                if let Some(prompt) = pending_tls_prompt {
+                    mgr.enqueue_tls_prompt(prompt);
+                } else if let Some((title, body, level)) = notice {
                     mgr.push_notice(title, body, level);
                 }
             })
@@ -1109,12 +1435,13 @@ impl MountManager {
         Arc::new(move |remote_path, owner| {
             if let Some(mgr) = weak_mgr.upgrade() {
                 let file_name = remote_path.rsplit('/').next().unwrap_or(remote_path);
+                let safe_owner = sanitize_remote_lock_owner(owner);
                 mgr.record_activity(
                     ActivityLevel::Info,
                     profile_name.clone(),
                     tf(
                         "alog.ev.locked_readonly",
-                        &[("file", file_name), ("owner", owner)],
+                        &[("file", file_name), ("owner", safe_owner.as_str())],
                     ),
                 );
                 mgr.push_notice_with_url(
@@ -1124,7 +1451,7 @@ impl MountManager {
                         &[
                             ("name", profile_name.as_str()),
                             ("file", file_name),
-                            ("owner", owner),
+                            ("owner", safe_owner.as_str()),
                         ],
                     ),
                     NoticeLevel::Info,
@@ -1228,18 +1555,20 @@ impl MountManager {
                 self.post_ui_update();
                 Ok(drive)
             }
-            Err(e) => {
+            Err(fail) => {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_share_tags.remove(&profile.id);
-                guard.states.insert(profile.id, MountState::Error(e.clone()));
+                guard
+                    .states
+                    .insert(profile.id, MountState::Error(fail.message.clone()));
                 drop(guard);
                 self.record_activity(
                     ActivityLevel::Error,
                     prof_name,
-                    tf("alog.ev.mount_fail", &[("error", e.as_str())]),
+                    tf("alog.ev.mount_fail", &[("error", fail.message.as_str())]),
                 );
                 self.post_ui_update();
-                Err(e)
+                Err(fail.message)
             }
         }
     }
@@ -1476,9 +1805,10 @@ pub fn prompt_manage_profile_locks_modal(
         let line = if l.is_mine {
             tf("modal.locks_summary_mine", &[("path", &l.path)])
         } else {
+            let safe_owner = sanitize_remote_lock_owner(&l.owner);
             tf(
                 "modal.locks_summary_peer",
-                &[("path", &l.path), ("owner", &l.owner)],
+                &[("path", &l.path), ("owner", safe_owner.as_str())],
             )
         };
         lines.push(line);
@@ -1522,7 +1852,7 @@ fn build_and_mount_profile(
     lock_owner_override: &str,
     share_tag_override: &str,
     apply_drive_icon: bool,
-) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
+) -> Result<(String, Box<dyn ActiveMountHandle>), ConnectFailure> {
     let chunk_bytes = prof.chunk_size_mib.clamp(1, 16) * 1024 * 1024;
     let max_cache_bytes = prof.max_cache_mib.max(prof.chunk_size_mib).clamp(16, 4096) * 1024 * 1024;
     let effective_disk_cache =
@@ -1530,6 +1860,13 @@ fn build_and_mount_profile(
 
     let is_sftp_low_spec =
         prof.backend_kind == ProfileBackendKind::Sftp && prof.sftp_low_spec_server;
+    let effective_concurrent_reads = if is_sftp_low_spec {
+        prof.max_concurrent_reads.clamp(1, 2)
+    } else {
+        prof.max_concurrent_reads.clamp(1, 32)
+    };
+    let dispatcher_threads =
+        dispatcher_threads_for_mount(effective_concurrent_reads, is_sftp_low_spec);
     let effective_read_only = prof.read_only || prof.backend_kind == ProfileBackendKind::HttpDir;
     let lock_mode = if prof.file_lock_enabled && !effective_read_only {
         FileLockMode::Auto
@@ -1549,11 +1886,7 @@ fn build_and_mount_profile(
             prof.volume_label.trim().to_string()
         },
         read_only: effective_read_only,
-        max_concurrent_reads: if is_sftp_low_spec {
-            prof.max_concurrent_reads.clamp(1, 2)
-        } else {
-            prof.max_concurrent_reads.clamp(1, 32)
-        },
+        max_concurrent_reads: effective_concurrent_reads,
         chunk_cache: ChunkCacheConfig {
             chunk_size: chunk_bytes,
             max_cache_bytes,
@@ -1600,79 +1933,67 @@ fn build_and_mount_profile(
 
     match prof.backend_kind {
         ProfileBackendKind::OneDrive => {
-            let cfg =
-                build_onedrive_config_for_profile(prof, remote_root, onedrive_refresh_hook)?;
-            let backend = Arc::new(OneDriveBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "OneDrive"), ("error", err.as_str())],
-                )
-            })?);
+            let cfg = build_onedrive_config_for_profile(prof, remote_root, onedrive_refresh_hook)
+                .map_err(ConnectFailure::plain)?;
+            let backend = Arc::new(
+                OneDriveBackend::connect(cfg)
+                    .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "OneDrive", e))?,
+            );
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloOneDrive")
-                    .with_read_only(prof.read_only),
+                make_mount_options(share_tag_override, "VeloOneDrive", prof.read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::Dropbox => {
-            let cfg =
-                build_dropbox_config_for_profile(prof, remote_root, onedrive_refresh_hook)?;
-            let backend = Arc::new(DropboxBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "Dropbox"), ("error", err.as_str())],
-                )
-            })?);
+            let cfg = build_dropbox_config_for_profile(prof, remote_root, onedrive_refresh_hook)
+                .map_err(ConnectFailure::plain)?;
+            let backend = Arc::new(
+                DropboxBackend::connect(cfg)
+                    .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "Dropbox", e))?,
+            );
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloDropbox")
-                    .with_read_only(prof.read_only),
+                make_mount_options(share_tag_override, "VeloDropbox", prof.read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
         | ProfileBackendKind::GoogleDrive => {
-            let spec = build_cloud_config_for_profile(prof, remote_root)?;
+            let spec = build_cloud_config_for_profile(prof, remote_root)
+                .map_err(ConnectFailure::plain)?;
             let backend = Arc::new(CloudBackend::connect(spec.config).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", spec.display_name), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", spec.display_name, e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name(spec.fs_name)
-                    .with_read_only(prof.read_only),
+                make_mount_options(share_tag_override, spec.fs_name, prof.read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::LocalFolder => {
             let path_str = clean_user_path(&prof.local_backing_path);
             if path_str.is_empty() {
-                return Err(String::from(t("err.local_path_required")));
+                return Err(ConnectFailure::plain(t("err.local_path_required")));
             }
             let strategy = if prof.local_staged_mode {
                 WriteStrategy::StageAndUpload
@@ -1681,125 +2002,111 @@ fn build_and_mount_profile(
             };
             let backend = Arc::new(LocalBackend::new(path_str, strategy).map_err(|e| {
                 let err = e.to_string();
-                tf("err.local_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.local_init_failed", &[("error", err.as_str())]))
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloFS")
-                    .with_read_only(prof.read_only),
+                make_mount_options(share_tag_override, "VeloFS", prof.read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::Ftp => {
-            let (ftp_cfg, _default_share_tag) = build_ftp_config_for_profile(prof, remote_root)?;
+            let (ftp_cfg, _default_share_tag) =
+                build_ftp_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = Arc::new(FtpBackend::connect(ftp_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", "FTP/FTPS", e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloFTP")
-                    .with_read_only(effective_read_only),
+                make_mount_options(share_tag_override, "VeloFTP", effective_read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::Smb => {
-            let (smb_cfg, _default_share_tag) = build_smb_config_for_profile(prof, remote_root)?;
+            let (smb_cfg, _default_share_tag) =
+                build_smb_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = Arc::new(SmbBackend::connect(smb_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "SMB"), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", "SMB", e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloSMB")
-                    .with_read_only(effective_read_only),
+                make_mount_options(share_tag_override, "VeloSMB", effective_read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::Nfs => {
-            let (nfs_cfg, _default_share_tag) = build_nfs_config_for_profile(prof, remote_root)?;
+            let (nfs_cfg, _default_share_tag) =
+                build_nfs_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = Arc::new(NfsBackend::connect(nfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.nfs_connect_failed", &[("error", err.as_str())]))
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloNFS")
-                    .with_read_only(effective_read_only),
+                make_mount_options(share_tag_override, "VeloNFS", effective_read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::HttpDir => {
             let (http_cfg, _default_share_tag) =
-                build_http_dir_config_for_profile(prof, remote_root)?;
+                build_http_dir_config_for_profile(prof, remote_root)
+                    .map_err(ConnectFailure::plain)?;
             let backend = Arc::new(HttpDirBackend::connect(http_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.http_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::from_backend("err.http_connect_failed", "HTTP", e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloHTTP")
-                    .with_read_only(true),
+                make_mount_options(share_tag_override, "VeloHTTP", true, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
         ProfileBackendKind::Sftp => {
-            let (sftp_cfg, _default_share_tag) = build_sftp_config_for_profile(prof, remote_root)?;
+            let (sftp_cfg, _default_share_tag) =
+                build_sftp_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = Arc::new(SftpBackend::connect(sftp_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "SFTP"), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", "SFTP", e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.vfs_init_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.vfs_init_failed", &[("error", err.as_str())]))
             })?;
             mount_vfs_host(
                 vfs,
-                MountOptions::network("velomount", share_tag_override)
-                    .with_file_system_name("VeloSFTP")
-                    .with_read_only(prof.read_only),
+                make_mount_options(share_tag_override, "VeloSFTP", prof.read_only, dispatcher_threads),
                 mp_arg,
                 apply_drive_icon,
             )
+            .map_err(ConnectFailure::plain)
         }
     }
 }
@@ -1814,7 +2121,7 @@ struct PreparedCloudProfile {
 fn resolve_profile_tls_policy(prof: &DriveProfile) -> Result<TlsCertPolicy, String> {
     match prof.tls_trust_mode {
         TlsTrustKind::SystemRoots => Ok(TlsCertPolicy::SystemRoots),
-        TlsTrustKind::TrustOnFirstUse => Ok(TlsCertPolicy::TrustOnFirstUse {
+        TlsTrustKind::TrustOnFirstUse => Ok(TlsCertPolicy::InteractiveTofu {
             path: default_known_tls_certs_path(),
         }),
         TlsTrustKind::PinSha256 => {
@@ -2248,6 +2555,14 @@ fn build_sftp_config_for_profile(
 /// Validates credentials, handshake, and root directory reachability (`stat("/")` + `space_info()`)
 /// for `prof` without mounting a drive letter (works even when WinFsp is not installed yet).
 pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestReport, String> {
+    test_profile_connection_detailed(prof).map_err(|f| f.message)
+}
+
+/// Detailed variant of [`test_profile_connection`] preserving structured TLS rejection metadata
+/// so the Settings UI can present an interactive YES/NO fingerprint confirmation prompt.
+pub fn test_profile_connection_detailed(
+    prof: &DriveProfile,
+) -> Result<ConnectionTestReport, ConnectFailure> {
     let started = std::time::Instant::now();
     let remote_root = if prof.remote_root.trim().is_empty() {
         "/"
@@ -2257,25 +2572,23 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
 
     match prof.backend_kind {
         ProfileBackendKind::Sftp => {
-            let (sftp_cfg, _) = build_sftp_config_for_profile(prof, remote_root)?;
+            let (sftp_cfg, _) =
+                build_sftp_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             // Skip background Data TCP pre-warm since we drop the test session immediately.
             let backend = SftpBackend::connect(sftp_cfg.with_prewarm_data_session(false))
-                .map_err(|e| {
-                    let err = e.to_string();
-                    tf(
-                        "err.connect_auth_failed",
-                        &[("proto", "SFTP"), ("error", err.as_str())],
-                    )
-                })?;
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "SFTP", e))?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf(
+                ConnectFailure::plain(tf(
                     "err.remote_root_stat_failed",
                     &[("root", remote_root), ("error", err.as_str())],
-                )
+                ))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.remote_root_not_dir",
+                    &[("root", remote_root)],
+                )));
             }
             let _ = backend.space_info();
             let cipher = backend
@@ -2303,23 +2616,22 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::OneDrive => {
-            let cfg = build_onedrive_config_for_profile(prof, remote_root, None)?;
-            let backend = OneDriveBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "OneDrive"), ("error", err.as_str())],
-                )
-            })?;
+            let cfg = build_onedrive_config_for_profile(prof, remote_root, None)
+                .map_err(ConnectFailure::plain)?;
+            let backend = OneDriveBackend::connect(cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "OneDrive", e))?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf(
+                ConnectFailure::plain(tf(
                     "err.remote_root_stat_failed",
                     &[("root", remote_root), ("error", err.as_str())],
-                )
+                ))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.remote_root_not_dir",
+                    &[("root", remote_root)],
+                )));
             }
             let _ = backend.space_info();
             let ms = started.elapsed().as_millis().to_string();
@@ -2328,7 +2640,7 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             Ok(ConnectionTestReport {
                 status_bar_summary: tf(
                     "conn.cloud_summary",
-                    &[("proto", "OneDrive"), ("ms", ms.as_str())],
+                    &[("proto", "OneDrive"), ("ms", ms.as_str()), ("tls", "")],
                 ),
                 dialog_body: tf(
                     "conn.cloud_dialog",
@@ -2342,23 +2654,22 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::Dropbox => {
-            let cfg = build_dropbox_config_for_profile(prof, remote_root, None)?;
-            let backend = DropboxBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "Dropbox"), ("error", err.as_str())],
-                )
-            })?;
+            let cfg = build_dropbox_config_for_profile(prof, remote_root, None)
+                .map_err(ConnectFailure::plain)?;
+            let backend = DropboxBackend::connect(cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "Dropbox", e))?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf(
+                ConnectFailure::plain(tf(
                     "err.remote_root_stat_failed",
                     &[("root", remote_root), ("error", err.as_str())],
-                )
+                ))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.remote_root_not_dir",
+                    &[("root", remote_root)],
+                )));
             }
             let _ = backend.space_info();
             let ms = started.elapsed().as_millis().to_string();
@@ -2367,7 +2678,7 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             Ok(ConnectionTestReport {
                 status_bar_summary: tf(
                     "conn.cloud_summary",
-                    &[("proto", "Dropbox"), ("ms", ms.as_str())],
+                    &[("proto", "Dropbox"), ("ms", ms.as_str()), ("tls", "")],
                 ),
                 dialog_body: tf(
                     "conn.cloud_dialog",
@@ -2383,32 +2694,40 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
         | ProfileBackendKind::GoogleDrive => {
-            let spec = build_cloud_config_for_profile(prof, remote_root)?;
+            let spec = build_cloud_config_for_profile(prof, remote_root)
+                .map_err(ConnectFailure::plain)?;
             let backend = CloudBackend::connect(spec.config).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", spec.display_name), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", spec.display_name, e)
             })?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf(
+                ConnectFailure::plain(tf(
                     "err.remote_root_stat_failed",
                     &[("root", remote_root), ("error", err.as_str())],
-                )
+                ))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.remote_root_not_dir",
+                    &[("root", remote_root)],
+                )));
             }
             let _ = backend.space_info();
+            let tls_fp = backend
+                .peer_tls_sha256()
+                .map(|fp| format!(", TLS: {fp}"))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             drop(backend);
 
             Ok(ConnectionTestReport {
                 status_bar_summary: tf(
                     "conn.cloud_summary",
-                    &[("proto", spec.display_name), ("ms", ms.as_str())],
+                    &[
+                        ("proto", spec.display_name),
+                        ("ms", ms.as_str()),
+                        ("tls", tls_fp.as_str()),
+                    ],
                 ),
                 dialog_body: tf(
                     "conn.cloud_dialog",
@@ -2422,28 +2741,28 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::Ftp => {
-            let (ftp_cfg, _) = build_ftp_config_for_profile(prof, remote_root)?;
+            let (ftp_cfg, _) =
+                build_ftp_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let sec_label = match prof.ftp_security {
                 FtpSecurityKind::ExplicitTls => "FTPES (Explicit TLS)",
                 FtpSecurityKind::ImplicitTls => "FTPS (Implicit TLS)",
                 FtpSecurityKind::Plain => t("conn.ftp_plain"),
             };
             let backend = FtpBackend::connect(ftp_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", "FTP/FTPS", e)
             })?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf(
+                ConnectFailure::plain(tf(
                     "err.remote_root_stat_failed",
                     &[("root", remote_root), ("error", err.as_str())],
-                )
+                ))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.remote_root_not_dir",
+                    &[("root", remote_root)],
+                )));
             }
             let tls_fp = backend
                 .peer_tls_sha256()
@@ -2474,14 +2793,10 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::Smb => {
-            let (smb_cfg, _) = build_smb_config_for_profile(prof, remote_root)?;
-            let backend = SmbBackend::connect(smb_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "SMB"), ("error", err.as_str())],
-                )
-            })?;
+            let (smb_cfg, _) =
+                build_smb_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
+            let backend = SmbBackend::connect(smb_cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "SMB", e))?;
             let dialect = match backend.negotiated_dialect() {
                 0x0202 => "SMB 2.0.2",
                 0x0210 => "SMB 2.1",
@@ -2516,10 +2831,11 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::Nfs => {
-            let (nfs_cfg, _) = build_nfs_config_for_profile(prof, remote_root)?;
+            let (nfs_cfg, _) =
+                build_nfs_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = NfsBackend::connect(nfs_cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.nfs_connect_failed", &[("error", err.as_str())]))
             })?;
             let _ = backend.space_info();
             let ms = started.elapsed().as_millis().to_string();
@@ -2546,22 +2862,30 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             })
         }
         ProfileBackendKind::HttpDir => {
-            let (http_cfg, _) = build_http_dir_config_for_profile(prof, remote_root)?;
+            let (http_cfg, _) = build_http_dir_config_for_profile(prof, remote_root)
+                .map_err(ConnectFailure::plain)?;
             let backend = HttpDirBackend::connect(http_cfg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.http_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::from_backend("err.http_connect_failed", "HTTP", e)
             })?;
             let entries = backend.list_dir("/").map_err(|e| {
                 let err = e.to_string();
-                tf("err.http_list_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.http_list_failed", &[("error", err.as_str())]))
             })?;
+            let tls_fp = backend
+                .peer_tls_sha256()
+                .map(|fp| format!(", TLS: {fp}"))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             let count_str = entries.len().to_string();
             drop(backend);
             Ok(ConnectionTestReport {
                 status_bar_summary: tf(
                     "conn.http_summary",
-                    &[("count", count_str.as_str()), ("ms", ms.as_str())],
+                    &[
+                        ("count", count_str.as_str()),
+                        ("ms", ms.as_str()),
+                        ("tls", tls_fp.as_str()),
+                    ],
                 ),
                 dialog_body: tf(
                     "conn.http_dialog",
@@ -2576,14 +2900,20 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
         ProfileBackendKind::LocalFolder => {
             let path_str = clean_user_path(&prof.local_backing_path);
             if path_str.is_empty() {
-                return Err(String::from(t("err.local_path_required")));
+                return Err(ConnectFailure::plain(t("err.local_path_required")));
             }
             let p = std::path::Path::new(path_str);
             if !p.exists() {
-                return Err(tf("err.local_not_found", &[("path", path_str)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.local_not_found",
+                    &[("path", path_str)],
+                )));
             }
             if !p.is_dir() {
-                return Err(tf("err.local_not_dir", &[("path", path_str)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.local_not_dir",
+                    &[("path", path_str)],
+                )));
             }
             let strategy = if prof.local_staged_mode {
                 WriteStrategy::StageAndUpload
@@ -2592,14 +2922,17 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
             };
             let backend = LocalBackend::new(path_str, strategy).map_err(|e| {
                 let err = e.to_string();
-                tf("err.local_access_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.local_access_failed", &[("error", err.as_str())]))
             })?;
             let root_md = backend.stat("/").map_err(|e| {
                 let err = e.to_string();
-                tf("err.local_stat_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.local_stat_failed", &[("error", err.as_str())]))
             })?;
             if !root_md.is_dir() {
-                return Err(tf("err.local_not_dir", &[("path", path_str)]));
+                return Err(ConnectFailure::plain(tf(
+                    "err.local_not_dir",
+                    &[("path", path_str)],
+                )));
             }
             let _ = backend.space_info();
             let ms = started.elapsed().as_millis().to_string();
@@ -2811,20 +3144,19 @@ fn join_base_and_rel(base: &str, rel: &str) -> String {
 }
 
 /// Connects a lightweight directory-listing session for `prof` (rooted at `"/"` where supported
-/// so users can freely navigate up and down the remote folder hierarchy).
-pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSession, String> {
+/// so users can freely navigate up and down the remote folder hierarchy), preserving structured
+/// TLS rejection details for interactive confirmation.
+pub fn connect_remote_dir_session_detailed(
+    prof: &DriveProfile,
+) -> Result<RemoteDirSession, ConnectFailure> {
     let requested_path = normalize_unix_rel_path(&prof.remote_root);
 
     match prof.backend_kind {
         ProfileBackendKind::Sftp => {
-            let (cfg, _) = build_sftp_config_for_profile(prof, "/")?;
-            let backend = SftpBackend::connect(cfg.with_prewarm_data_session(false)).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "SFTP"), ("error", err.as_str())],
-                )
-            })?;
+            let (cfg, _) =
+                build_sftp_config_for_profile(prof, "/").map_err(ConnectFailure::plain)?;
+            let backend = SftpBackend::connect(cfg.with_prewarm_data_session(false))
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "SFTP", e))?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
                 base_prefix: String::from("/"),
@@ -2832,13 +3164,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
             })
         }
         ProfileBackendKind::Ftp => {
-            let (cfg, _) = build_ftp_config_for_profile(prof, "/")?;
+            let (cfg, _) =
+                build_ftp_config_for_profile(prof, "/").map_err(ConnectFailure::plain)?;
             let backend = FtpBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "FTP/FTPS"), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", "FTP/FTPS", e)
             })?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
@@ -2847,14 +3176,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
             })
         }
         ProfileBackendKind::OneDrive => {
-            let cfg = build_onedrive_config_for_profile(prof, "/", None)?;
-            let backend = OneDriveBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "OneDrive"), ("error", err.as_str())],
-                )
-            })?;
+            let cfg = build_onedrive_config_for_profile(prof, "/", None)
+                .map_err(ConnectFailure::plain)?;
+            let backend = OneDriveBackend::connect(cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "OneDrive", e))?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
                 base_prefix: String::from("/"),
@@ -2862,14 +3187,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
             })
         }
         ProfileBackendKind::Dropbox => {
-            let cfg = build_dropbox_config_for_profile(prof, "/", None)?;
-            let backend = DropboxBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "Dropbox"), ("error", err.as_str())],
-                )
-            })?;
+            let cfg = build_dropbox_config_for_profile(prof, "/", None)
+                .map_err(ConnectFailure::plain)?;
+            let backend = DropboxBackend::connect(cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "Dropbox", e))?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
                 base_prefix: String::from("/"),
@@ -2879,13 +3200,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
         ProfileBackendKind::WebDav
         | ProfileBackendKind::S3
         | ProfileBackendKind::GoogleDrive => {
-            let spec = build_cloud_config_for_profile(prof, "/")?;
+            let spec =
+                build_cloud_config_for_profile(prof, "/").map_err(ConnectFailure::plain)?;
             let backend = CloudBackend::connect(spec.config).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", spec.display_name), ("error", err.as_str())],
-                )
+                ConnectFailure::from_backend("err.connect_auth_failed", spec.display_name, e)
             })?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
@@ -2894,14 +3212,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
             })
         }
         ProfileBackendKind::Smb => {
-            let (cfg, _) = build_smb_config_for_profile(prof, "/")?;
-            let backend = SmbBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf(
-                    "err.connect_auth_failed",
-                    &[("proto", "SMB"), ("error", err.as_str())],
-                )
-            })?;
+            let (cfg, _) =
+                build_smb_config_for_profile(prof, "/").map_err(ConnectFailure::plain)?;
+            let backend = SmbBackend::connect(cfg)
+                .map_err(|e| ConnectFailure::from_backend("err.connect_auth_failed", "SMB", e))?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
                 base_prefix: String::from("/"),
@@ -2909,10 +3223,10 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
             })
         }
         ProfileBackendKind::HttpDir => {
-            let (cfg, _) = build_http_dir_config_for_profile(prof, "/")?;
+            let (cfg, _) =
+                build_http_dir_config_for_profile(prof, "/").map_err(ConnectFailure::plain)?;
             let backend = HttpDirBackend::connect(cfg).map_err(|e| {
-                let err = e.to_string();
-                tf("err.http_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::from_backend("err.http_connect_failed", "HTTP", e)
             })?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
@@ -2922,10 +3236,11 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
         }
         ProfileBackendKind::Nfs => {
             let export_root = normalize_unix_rel_path(&prof.remote_root);
-            let (cfg, _) = build_nfs_config_for_profile(prof, &export_root)?;
+            let (cfg, _) = build_nfs_config_for_profile(prof, &export_root)
+                .map_err(ConnectFailure::plain)?;
             let backend = NfsBackend::connect(cfg).map_err(|e| {
                 let err = e.to_string();
-                tf("err.nfs_connect_failed", &[("error", err.as_str())])
+                ConnectFailure::plain(tf("err.nfs_connect_failed", &[("error", err.as_str())]))
             })?;
             Ok(RemoteDirSession {
                 inner: Box::new(backend),
@@ -2933,9 +3248,9 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
                 initial_rel_path: String::from("/"),
             })
         }
-        ProfileBackendKind::LocalFolder => {
-            Err(String::from("LocalFolder uses native OS folder picker"))
-        }
+        ProfileBackendKind::LocalFolder => Err(ConnectFailure::plain(
+            "LocalFolder uses native OS folder picker",
+        )),
     }
 }
 
@@ -3039,5 +3354,39 @@ mod tests {
         assert_eq!(move_profile_in_vec(&mut list, "D", 1), None);
         assert_eq!(move_profile_in_vec(&mut list, "A", -1), Some(1));
         assert_eq!(ids(&list), vec!["B", "A", "C", "D"]);
+    }
+
+    #[test]
+    fn user_unc_server_and_dispatcher_budget_and_tls_prompt_policy_are_hardened() {
+        let u1 = user_unc_server_for_identity("S-1-5-21-111111-222222-333333-1001");
+        let u2 = user_unc_server_for_identity("S-1-5-21-111111-222222-333333-1002");
+        assert!(u1.starts_with("velo-"));
+        assert!(u1.len() <= 15, "UNC server must stay NetBIOS-safe <= 15 chars: {u1}");
+        assert_ne!(u1, u2, "distinct Windows users must get isolated MUP UNC servers");
+
+        assert!(dispatcher_threads_for_mount(8, false) >= 14);
+        assert!(dispatcher_threads_for_mount(2, true) >= 6);
+        assert!(dispatcher_threads_for_mount(2, true) <= 12);
+
+        let mk_rej = |kind| TlsCertRejection {
+            host: String::from("cloud.example.com"),
+            port: 443,
+            actual_sha256: String::from("SHA256:AAAA"),
+            is_private_network: false,
+            kind,
+        };
+        assert!(is_promptable_tls_rejection(&mk_rej(TlsRejectKind::UntrustedNew)));
+        assert!(is_promptable_tls_rejection(&mk_rej(
+            TlsRejectKind::FingerprintChanged {
+                expected_sha256: String::from("SHA256:BBBB"),
+            }
+        )));
+        assert!(
+            !is_promptable_tls_rejection(&mk_rej(TlsRejectKind::WebPkiDowngrade)),
+            "WebPKI downgrade MITM must NEVER offer an interactive YES/NO prompt"
+        );
+        assert!(!is_promptable_tls_rejection(&mk_rej(
+            TlsRejectKind::SystemRootsRejected
+        )));
     }
 }

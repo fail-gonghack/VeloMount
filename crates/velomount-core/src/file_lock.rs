@@ -99,6 +99,57 @@ impl Default for FileLockConfig {
     }
 }
 
+/// Sanitizes an untrusted remote lock `owner` label received from another peer's `.velolock.*`
+/// file or WebDAV `<D:owner>` XML before displaying it in notifications or UI dialogs.
+///
+/// Strips control characters (including CR/LF/TAB), Unicode BiDi override/isolate spoofing
+/// characters, collapses whitespace, and caps length at 48 Unicode scalar values.
+pub fn sanitize_remote_lock_owner(raw: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let mut cleaned = String::with_capacity(raw.len().min(64));
+    let mut prev_space = true;
+    let mut char_count = 0usize;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        let is_bidi_or_invisible = matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if ch.is_control() || is_bidi_or_invisible || ch.is_whitespace() {
+            if !prev_space {
+                if char_count >= MAX_CHARS {
+                    truncated = true;
+                    break;
+                }
+                cleaned.push(' ');
+                char_count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if char_count >= MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        cleaned.push(ch);
+        char_count += 1;
+        prev_space = false;
+    }
+
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        String::from("another user")
+    } else if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Returns `"USERNAME@COMPUTERNAME"` from OS environment variables for lock owner display.
 pub fn default_lock_owner_label() -> String {
     let user = std::env::var("USERNAME")
@@ -415,8 +466,9 @@ impl<B: StorageBackend> FileLockManager<B> {
             if let Ok(opt_info) = self.core.backend.native_query_lock(&norm) {
                 if let Some(info) = opt_info {
                     if info.client_id.as_deref() != Some(self.core.client_id.as_str()) {
-                        self.record_peer_lock(&norm, &info.owner, LockMechanism::WebDavNative);
-                        return Some(info.owner);
+                        let safe_owner = sanitize_remote_lock_owner(&info.owner);
+                        self.record_peer_lock(&norm, &safe_owner, LockMechanism::WebDavNative);
+                        return Some(safe_owner);
                     }
                 } else {
                     self.clear_peer_lock(&norm);
@@ -428,8 +480,9 @@ impl<B: StorageBackend> FileLockManager<B> {
         if let Some(lock_path) = lockfile_path_for(&norm) {
             match self.read_lockfile(&lock_path) {
                 Ok(Some(rec)) if rec.client_id != self.core.client_id && !rec.is_expired(now_unix_secs()) => {
-                    self.record_peer_lock(&norm, &rec.owner, LockMechanism::CooperativeLockfile);
-                    return Some(rec.owner);
+                    let safe_owner = sanitize_remote_lock_owner(&rec.owner);
+                    self.record_peer_lock(&norm, &safe_owner, LockMechanism::CooperativeLockfile);
+                    return Some(safe_owner);
                 }
                 Ok(_) => {
                     self.clear_peer_lock(&norm);
@@ -491,9 +544,10 @@ impl<B: StorageBackend> FileLockManager<B> {
                     return Ok(LockAcquireOutcome::Acquired);
                 }
                 NativeLockOutcome::AlreadyLockedByOther(info) => {
-                    self.record_peer_lock(&norm, &info.owner, LockMechanism::WebDavNative);
-                    self.notify_locked_by_other(&norm, &info.owner);
-                    return Ok(LockAcquireOutcome::LockedByOther { owner: info.owner });
+                    let safe_owner = sanitize_remote_lock_owner(&info.owner);
+                    self.record_peer_lock(&norm, &safe_owner, LockMechanism::WebDavNative);
+                    self.notify_locked_by_other(&norm, &safe_owner);
+                    return Ok(LockAcquireOutcome::LockedByOther { owner: safe_owner });
                 }
                 NativeLockOutcome::Unsupported => {
                     // Fall through seamlessly to cooperative `.velolock.*` fallback!
@@ -836,6 +890,7 @@ impl<B: StorageBackend> FileLockManager<B> {
         let norm = normalize_rel_path(canonical_path);
         let k = Self::key(&norm);
         let ttl = self.core.dir_scan_ttl.max(Duration::from_secs(5)) * 2;
+        let safe_owner = sanitize_remote_lock_owner(owner);
         let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.owned.contains_key(&k) {
             return;
@@ -844,7 +899,7 @@ impl<B: StorageBackend> FileLockManager<B> {
             k,
             PeerLockEntry {
                 canonical_path: norm,
-                owner: owner.to_string(),
+                owner: safe_owner,
                 mechanism,
                 observed_at: Instant::now(),
                 cache_ttl: ttl,
@@ -1123,7 +1178,7 @@ impl LockfileRecord {
 
     fn from_json(text: &str) -> Option<Self> {
         let target = json_extract_string(text, "target")?;
-        let owner = json_extract_string(text, "owner")?;
+        let owner = sanitize_remote_lock_owner(&json_extract_string(text, "owner")?);
         let client_id = json_extract_string(text, "client_id")?;
         let acquired_unix = json_extract_u64(text, "acquired_unix").unwrap_or(0);
         let heartbeat_unix = json_extract_u64(text, "heartbeat_unix")?;
@@ -1361,5 +1416,18 @@ mod tests {
         drop(mgr_a);
         drop(mgr_b);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_remote_lock_owner_strips_control_bidi_and_truncates() {
+        let spoof = "VeloMount\r\n보안 경고:\u{202E} 비밀번호를\t다시 입력하세요   https://evil.test/login/really-long-social-engineering-payload-1234567890";
+        let clean = sanitize_remote_lock_owner(spoof);
+        assert!(!clean.contains('\r') && !clean.contains('\n') && !clean.contains('\t'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.ends_with("..."));
+        assert!(clean.chars().count() <= 51);
+
+        assert_eq!(sanitize_remote_lock_owner("   \r\n\u{200B}  "), "another user");
+        assert_eq!(sanitize_remote_lock_owner("Alice@OFFICE-PC"), "Alice@OFFICE-PC");
     }
 }

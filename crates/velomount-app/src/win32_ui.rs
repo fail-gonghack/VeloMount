@@ -29,6 +29,7 @@ pub const WM_APP_OAUTH_DONE: u32 = WM_APP + 5;
 pub const WM_APP_TEST_CONN_DONE: u32 = WM_APP + 6;
 pub const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 7;
 pub const WM_APP_MDNS_DONE: u32 = WM_APP + 8;
+pub const WM_APP_TLS_PROMPT: u32 = WM_APP + 9;
 pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 // ─── Standard Win32 Window Constants ─────────────────────────────────────────
@@ -274,8 +275,10 @@ pub const SHCNF_FLUSHNOWAIT: u32 = 0x3000;
 pub const MB_OK: u32 = 0x0000_0000;
 pub const MB_YESNO: u32 = 0x0000_0004;
 pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
+pub const MB_ICONQUESTION: u32 = 0x0000_0020;
 pub const MB_ICONWARNING: u32 = 0x0000_0030;
 pub const MB_ICONERROR: u32 = 0x0000_0010;
+pub const MB_DEFBUTTON2: u32 = 0x0000_0100;
 pub const IDYES: i32 = 6;
 
 pub const ERROR_ALREADY_EXISTS: u32 = 183;

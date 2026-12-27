@@ -687,6 +687,48 @@ impl DropboxBackend {
         Ok(out)
     }
 
+    /// Checks whether `rel_path` has ANY child on Dropbox **including** non-downloadable cloud
+    /// stubs (`.paper`, `.gdoc`, `.gsheet`) and Windows-unsafe filenames (`:`, control chars).
+    /// Prevents `files/delete_v2` recursive deletion from silently wiping hidden items.
+    async fn has_any_raw_child_async(&self, rel_path: &str) -> BackendResult<bool> {
+        let full_path = self.resolve_full_path(rel_path)?;
+        let api_path = Self::to_dropbox_api_path(&full_path);
+        let mut cursor: Option<String> = None;
+
+        for _page in 0..500 {
+            let resp_bytes = match cursor.take() {
+                None => {
+                    let req = serde_json::json!({
+                        "path": api_path,
+                        "recursive": false,
+                        "include_deleted": false,
+                        "include_non_downloadable_files": true,
+                        "limit": 5
+                    });
+                    self.post_rpc_json("files/list_folder", &req).await?
+                }
+                Some(cur) => {
+                    let req = serde_json::json!({ "cursor": cur });
+                    self.post_rpc_json("files/list_folder/continue", &req).await?
+                }
+            };
+
+            let page: DropboxListFolderPage = serde_json::from_slice(&resp_bytes).map_err(|e| {
+                BackendError::Io(format!("Dropbox 폴더 목록 JSON 파싱 실패: {e}"))
+            })?;
+
+            if !page.entries.is_empty() {
+                return Ok(true);
+            }
+            if page.has_more && !page.cursor.is_empty() {
+                cursor = Some(page.cursor);
+            } else {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     async fn read_at_async(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -775,9 +817,9 @@ impl DropboxBackend {
         if full_path == "/" {
             return Err(BackendError::PermissionDenied);
         }
-        // Dropbox `delete_v2` deletes folders recursively; enforce Windows/POSIX empty-dir check first.
-        let children = self.list_dir_async(rel_path).await?;
-        if !children.is_empty() {
+        // Dropbox `delete_v2` deletes folders recursively; enforce RAW unfiltered empty-dir check
+        // (including non-downloadable `.paper`/`.gdoc` stubs and Windows-unsafe filenames) first!
+        if self.has_any_raw_child_async(rel_path).await? {
             return Err(BackendError::DirectoryNotEmpty);
         }
         let payload = serde_json::json!({ "path": full_path });
@@ -1113,6 +1155,12 @@ impl StorageBackend for DropboxBackend {
 
     fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
         self.rt.block_on(self.remove_dir_async(rel_path))
+    }
+
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        self.rt
+            .block_on(self.has_any_raw_child_async(rel_path))
+            .map(|has_child| !has_child)
     }
 
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
@@ -1875,8 +1923,18 @@ mod tests {
                                             }));
                                         }
                                     }
-                                    // Inject a non-downloadable Paper stub on page 0 to ensure filtering works
-                                    if page_num == 0 {
+                                    // Inject a non-downloadable Paper stub on page 0 ONLY inside `/paper_only`
+                                    // (or when requested via `include_non_downloadable_files` on `/paper_only`),
+                                    // plus on `/프로젝트 자료` while it still has files to test listing filter.
+                                    let include_non_dl = req
+                                        .get("include_non_downloadable_files")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(true);
+                                    if page_num == 0
+                                        && (dir_key == "/paper_only"
+                                            || (dir_key == "/프로젝트 자료" && !all.is_empty()))
+                                        && (include_non_dl || dir_key == "/프로젝트 자료")
+                                    {
                                         all.push(serde_json::json!({
                                             ".tag": "file",
                                             "name": "CloudDoc.paper",
@@ -2295,6 +2353,22 @@ mod tests {
         assert_eq!(
             backend.stat("/프로젝트 자료").unwrap_err(),
             BackendError::NotFound
+        );
+
+        // 7. Folder containing ONLY a hidden non-downloadable `.paper` stub must NOT be deleted!
+        backend.create_dir("/paper_only").unwrap();
+        assert!(
+            backend.list_dir("/paper_only").unwrap().is_empty(),
+            "non-downloadable .paper stub is hidden in Explorer listing"
+        );
+        assert!(
+            !backend.is_dir_empty_for_delete("/paper_only").unwrap(),
+            "raw empty-dir check must detect hidden .paper stub"
+        );
+        assert_eq!(
+            backend.remove_dir("/paper_only"),
+            Err(BackendError::DirectoryNotEmpty),
+            "remove_dir must block recursive deletion when hidden .paper stub exists"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

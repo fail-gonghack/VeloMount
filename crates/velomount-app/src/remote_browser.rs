@@ -16,7 +16,10 @@ use crate::fluent_ui::{
     ICON_FOLDER_OPEN, ICON_SYNC,
 };
 use crate::i18n::{t, tf};
-use crate::manager::{connect_remote_dir_session, RemoteDirSession};
+use crate::manager::{
+    connect_remote_dir_session_detailed, is_promptable_tls_rejection,
+    prompt_tls_certificate_trust, RemoteDirSession,
+};
 use crate::win32_ui::{
     catch_wndproc, scale_dpi, to_wide, AdjustWindowRectEx, BeginPaint, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnableWindow, EndPaint, GetClientRect,
@@ -35,6 +38,7 @@ use crate::win32_ui::{
 
 const VK_BACK: usize = 0x08;
 const WM_APP_RBROWSE_UPDATE: u32 = WM_APP + 24;
+const WM_APP_RBROWSE_TLS_PROMPT: u32 = WM_APP + 25;
 const TIMER_RBROWSE_SPINNER: usize = 41;
 const CS_DBLCLKS: u32 = 0x0008;
 
@@ -531,6 +535,8 @@ struct RemoteBrowseState {
     fonts: FluentFonts,
     cmd_tx: Sender<WorkerCmd>,
     latest_res: Arc<Mutex<Option<WorkerResult>>>,
+    #[allow(clippy::type_complexity)]
+    tls_prompt_slot: Arc<Mutex<Option<(velomount_core::TlsCertRejection, Sender<Result<bool, String>>)>>>,
     req_seq: AtomicU64,
     active_req_id: u64,
 
@@ -1109,6 +1115,10 @@ pub fn prompt_remote_folder_modal(
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let latest_res: Arc<Mutex<Option<WorkerResult>>> = Arc::new(Mutex::new(None));
     let res_slot = latest_res.clone();
+    #[allow(clippy::type_complexity)]
+    let tls_prompt_slot: Arc<Mutex<Option<(velomount_core::TlsCertRejection, Sender<Result<bool, String>>)>>> =
+        Arc::new(Mutex::new(None));
+    let tls_prompt_worker = tls_prompt_slot.clone();
 
     let init_display = if draft_profile.remote_root.trim().is_empty() {
         String::from("/")
@@ -1122,6 +1132,7 @@ pub fn prompt_remote_folder_modal(
         fonts,
         cmd_tx: cmd_tx.clone(),
         latest_res,
+        tls_prompt_slot,
         req_seq: AtomicU64::new(1),
         active_req_id: 1,
         connected_once: false,
@@ -1154,16 +1165,52 @@ pub fn prompt_remote_folder_modal(
                 }
             };
 
-            let session: RemoteDirSession = match connect_remote_dir_session(&draft_profile) {
-                Ok(s) => s,
-                Err(err) => {
-                    post_res(WorkerResult {
-                        req_id: 1,
-                        rel_path: String::from("/"),
-                        full_display_path: String::from("/"),
-                        outcome: Err(err),
-                    });
-                    return;
+            let session: RemoteDirSession = loop {
+                match connect_remote_dir_session_detailed(&draft_profile) {
+                    Ok(s) => break s,
+                    Err(fail) => {
+                        if let Some(rej) = fail.tls_rejection.filter(is_promptable_tls_rejection) {
+                            let (reply_tx, reply_rx) = mpsc::channel::<Result<bool, String>>();
+                            *tls_prompt_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some((rej, reply_tx));
+                            if unsafe { IsWindow(dlg) } == 0 {
+                                return;
+                            }
+                            unsafe {
+                                let _ = PostMessageW(dlg, WM_APP_RBROWSE_TLS_PROMPT, 0, 0);
+                            }
+                            match reply_rx.recv() {
+                                Ok(Ok(true)) => continue,
+                                Ok(Ok(false)) => {
+                                    post_res(WorkerResult {
+                                        req_id: 1,
+                                        rel_path: String::from("/"),
+                                        full_display_path: String::from("/"),
+                                        outcome: Err(String::from(t("tls.err.user_declined"))),
+                                    });
+                                    return;
+                                }
+                                Ok(Err(e)) => {
+                                    post_res(WorkerResult {
+                                        req_id: 1,
+                                        rel_path: String::from("/"),
+                                        full_display_path: String::from("/"),
+                                        outcome: Err(e),
+                                    });
+                                    return;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        post_res(WorkerResult {
+                            req_id: 1,
+                            rel_path: String::from("/"),
+                            full_display_path: String::from("/"),
+                            outcome: Err(fail.message),
+                        });
+                        return;
+                    }
                 }
             };
 
@@ -1274,6 +1321,18 @@ unsafe extern "system" fn remote_browse_wnd_proc(
                             KillTimer(hwnd, TIMER_RBROWSE_SPINNER);
                         }
                     }
+                }
+                0
+            }
+            WM_APP_RBROWSE_TLS_PROMPT => {
+                let req_opt = st
+                    .tls_prompt_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some((rej, reply_tx)) = req_opt {
+                    let res = prompt_tls_certificate_trust(hwnd, &rej);
+                    let _ = reply_tx.send(res);
                 }
                 0
             }
@@ -1669,6 +1728,7 @@ mod tests {
             fonts: FluentFonts::new(96),
             cmd_tx: tx,
             latest_res: Arc::new(Mutex::new(None)),
+            tls_prompt_slot: Arc::new(Mutex::new(None)),
             req_seq: AtomicU64::new(1),
             active_req_id: 1,
             connected_once: true,

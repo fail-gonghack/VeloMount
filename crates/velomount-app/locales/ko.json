@@ -56,7 +56,7 @@
   "hk.sftp.strict": "Strict (known_hosts 등록 서버만 허용)",
   "hk.sftp.pin": "SHA256 서버 지문 직접 고정",
 
-  "tls.tofu": "TOFU (공인 SSL + 사설 인증서 최초 자동 고정)",
+  "tls.tofu": "공인 SSL + 사설 인증서 확인 후 고정 (권장)",
   "tls.system": "공인 SSL 인증서만 허용 (OS WebPKI)",
   "tls.pin": "SHA256 인증서 지문 직접 고정",
 
@@ -449,7 +449,7 @@
 
   "conn.sftp_summary": "SFTP 협상 암호: {cipher}, 원격 경로 확인됨 ({ms} ms)",
   "conn.sftp_dialog": "연결 성공! (협상 암호: {cipher}, 원격 경로 확인됨)\n\n• 대상 서버: {host}:{port}\n• 원격 루트: {root}\n• 응답 시간: {ms} ms",
-  "conn.cloud_summary": "{proto} 인증 및 원격 경로 확인됨 ({ms} ms)",
+  "conn.cloud_summary": "{proto} 인증 및 원격 경로 확인됨 ({ms} ms){tls}",
   "conn.cloud_dialog": "연결 성공! ({proto} 인증 및 원격 경로 확인됨)\n\n• 대상: {target}\n• 원격 루트: {root}\n• 응답 시간: {ms} ms",
   "conn.gdrive_shared": "Google 공유 드라이브 ({id})",
   "conn.gdrive_my_drive": "Google 내 드라이브 (My Drive)",
@@ -460,7 +460,7 @@
   "conn.smb_dialog": "연결 성공! ({dialect} NTLMv2 인증 및 공유 확인됨)\n\n• 대상 공유: \\\\{host}:{port}\\{share}\n• 하위 경로: {root}\n• 응답 시간: {ms} ms",
   "conn.nfs_summary": "NFSv3 익스포트('{root}') 마운트 확인됨 ({ms} ms)",
   "conn.nfs_dialog": "연결 성공! (NFSv3 익스포트 접근 확인됨)\n\n• 대상 서버: {host}:{port}\n• 익스포트: {root} (UID {uid} / GID {gid})\n• 응답 시간: {ms} ms",
-  "conn.http_summary": "HTTP 웹 폴더 항목 {count}개 확인됨 (읽기 전용, {ms} ms)",
+  "conn.http_summary": "HTTP 웹 폴더 항목 {count}개 확인됨 (읽기 전용, {ms} ms){tls}",
   "conn.http_dialog": "연결 성공! (HTTP 웹 폴더 항목 {count}개 확인됨)\n\n• 대상 URL: {url}\n• 응답 시간: {ms} ms",
   "conn.local_summary": "로컬 원본 폴더 확인됨 ({ms} ms)",
   "conn.local_dialog": "연결 성공! (로컬 원본 폴더 접근 확인됨)\n\n• 원본 폴더: {path}\n• 응답 시간: {ms} ms",
@@ -475,7 +475,7 @@
   "notice.cache_refresh_title": "VeloMount — 캐시 새로고침 완료",
   "notice.cache_refresh_body": "'{name}' ({drive}\\)의 메타데이터 및 읽기 청크 캐시를 새로고침했습니다.",
   "notice.file_locked_title": "VeloMount — 읽기 전용으로 열림",
-  "notice.file_locked_body": "[{name}] '{file}' 파일은 현재 {owner}님이 편집 중이어서 읽기 전용으로 열렸습니다. (클릭하여 안내 보기)",
+  "notice.file_locked_body": "[{name}] '{file}' 파일은 현재 다른 사용자 '{owner}'님이 편집 중이어서 읽기 전용으로 열렸습니다. (클릭하여 안내 보기)",
   "notice.conflict_backup_title": "VeloMount — 충돌 사본 저장됨",
   "notice.conflict_backup_body": "[{name}] '{file}' 파일이 다른 곳에서 변경되어 원본을 보호하고 '{backup}'로 저장했습니다. (클릭하여 해결 방법 보기)",
   "notice.locks_unlocked_title": "VeloMount — 잠금 해제 완료",
@@ -569,5 +569,19 @@
   "alog.ev.disk_cache_recovered": "영구 SSD 캐시 드라이브가 다시 연결되어 정상 복구되었습니다",
   "alog.ev.disk_cache_degraded": "SSD 캐시 드라이브 접근 불가({reason}) — 메모리 전용 모드로 폴백됨",
   "alog.ev.disk_cache_error": "SSD 캐시 초기화 오류: {error}",
-  "alog.ev.disk_cache_cleared": "영구 SSD 블록 캐시 파일을 모두 비웠습니다"
+  "alog.ev.disk_cache_cleared": "영구 SSD 블록 캐시 파일을 모두 비웠습니다",
+
+  "tls.prompt.lan_title": "VeloMount — 내부망 서버 인증서 신뢰 확인",
+  "tls.prompt.lan_body": "서버 {host}:{port}에서 공인 인증 기관(CA)이 발급하지 않은 사설(자체 서명) 인증서가 감지되었습니다.\n\n집·회사 등 신뢰할 수 있는 환경의 본인 NAS/서버가 맞나요?\n[예]를 누르면 이 인증서의 지문을 신뢰하고 기록한 뒤 연결을 진행합니다.\n\n• SHA-256: {sha256}\n• 16진수: {hex}",
+  "tls.prompt.public_title": "VeloMount — 경고: 신뢰되지 않은 외부 서버 인증서",
+  "tls.prompt.public_body": "경고: {host}:{port}은(는) 외부 공인 주소이지만, 운영체제가 신뢰하는 공인 SSL 인증서가 아닙니다.\n\n카페·호텔·공용 Wi-Fi 환경이라면 중간자 공격(MITM) 위험이 있으므로 절대 수락하지 마세요!\n직접 운영하는 자체 서명 서버가 확실하고 아래 지문을 확인한 경우에만 [예]를 누르세요.\n\n• SHA-256: {sha256}\n• 16진수: {hex}",
+  "tls.prompt.changed_title": "VeloMount — 경고: 서버 TLS 인증서가 변경되었습니다!",
+  "tls.prompt.changed_body": "경고: {host}:{port}의 TLS 인증서가 이 PC에 기존에 기록된 지문과 다릅니다!\n\n중간자 공격(MITM)일 수 있으며, NAS 재설치나 사설 인증서 갱신 때문일 수도 있습니다.\n\n• 기존 기록 지문: {old_sha256}\n• 새 인증서 지문: {new_sha256}\n• 새 16진수:      {hex}\n\n서버 인증서를 직접 교체한 것이 확실하다면 [예]를 눌러 새 지문으로 업데이트하세요.",
+  "tls.err.webpki_downgrade": "{host}:{port} 연결 차단: 이 서버는 이전에 공인 SSL 인증서로 확인되었으나, 현재 신뢰할 수 없는 사설 인증서({sha256})가 감지되었습니다. 공용 Wi-Fi 중간자 공격(MITM) 가능성이 높습니다.",
+  "tls.err.untrusted_needs_confirm": "{host}:{port}의 자체 서명 인증서({sha256}) 확인이 필요합니다. 대시보드에서 [연결]을 눌러 지문을 확인 후 신뢰해 주세요.",
+  "tls.err.changed_needs_confirm": "{host}:{port}의 서버 TLS 인증서가 변경되었습니다({sha256}). 대시보드에서 [연결]을 눌러 지문을 확인해 주세요.",
+  "tls.err.system_roots": "{host}:{port}의 인증서({sha256})가 공인 CA에서 검증되지 않았습니다. 내부망 사설 인증서 NAS라면 고급 옵션의 TLS 인증서를 '확인 후 고정'으로 설정하세요.",
+  "tls.err.pin_mismatch": "{host}:{port}에 고정된 TLS 지문과 일치하지 않습니다 (기대값: {expected}, 수신값: {actual}).",
+  "tls.err.user_declined": "신뢰되지 않은 TLS 인증서를 수락하지 않아 연결이 취소되었습니다.",
+  "alog.ev.tls_pinned": "사용자가 {host}:{port}의 TLS 인증서 지문({sha256})을 확인하고 기록했습니다"
 }

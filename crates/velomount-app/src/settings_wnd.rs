@@ -49,8 +49,9 @@ use crate::fluent_ui::{
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
     clean_user_path, file_looks_like_private_key, format_human_bytes, format_human_rate,
-    prompt_manage_profile_locks_modal, test_profile_connection, ConnectionTestReport, MountManager,
-    MountState,
+    is_promptable_tls_rejection, prompt_manage_profile_locks_modal, prompt_tls_certificate_trust,
+    test_profile_connection_detailed, ActivityLevel, ConnectFailure, ConnectionTestReport,
+    MountManager, MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -486,7 +487,8 @@ struct SettingsState {
     oauth_result: Arc<Mutex<Option<(String, OAuthProvider, Result<OAuthTokenResult, String>)>>>,
 
     test_conn_busy: bool,
-    test_conn_result: Arc<Mutex<Option<Result<ConnectionTestReport, String>>>>,
+    #[allow(clippy::type_complexity)]
+    test_conn_result: Arc<Mutex<Option<(DriveProfile, Result<ConnectionTestReport, ConnectFailure>)>>>,
 
     mdns_busy: bool,
     mdns_result: Arc<Mutex<Option<Vec<DiscoveredLanService>>>>,
@@ -5963,6 +5965,10 @@ impl SettingsState {
             }
         };
 
+        self.launch_connection_test_worker(hwnd, draft);
+    }
+
+    fn launch_connection_test_worker(&mut self, hwnd: isize, draft: DriveProfile) {
         self.test_conn_busy = true;
         self.sync_spinner_timer();
         self.set_banner(BannerKind::Info, t("banner.testing_connection"), 30);
@@ -5971,8 +5977,8 @@ impl SettingsState {
         std::thread::Builder::new()
             .name(String::from("velomount-conn-test"))
             .spawn(move || {
-                let outcome = test_profile_connection(&draft);
-                *res_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                let outcome = test_profile_connection_detailed(&draft);
+                *res_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((draft, outcome));
                 if unsafe { IsWindow(hwnd) } != 0 {
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_APP_TEST_CONN_DONE, 0, 0);
@@ -5982,10 +5988,10 @@ impl SettingsState {
             .ok();
     }
 
-    fn handle_connection_test_finished(&mut self) {
+    fn handle_connection_test_finished(&mut self, hwnd: isize) {
         self.test_conn_busy = false;
         self.sync_spinner_timer();
-        let Some(outcome) = self
+        let Some((draft, outcome)) = self
             .test_conn_result
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6004,10 +6010,43 @@ impl SettingsState {
                     15,
                 );
             }
-            Err(err_msg) => {
+            Err(fail) => {
+                if let Some(rej) = fail.tls_rejection.filter(is_promptable_tls_rejection) {
+                    match prompt_tls_certificate_trust(hwnd, &rej) {
+                        Ok(true) => {
+                            let port_s = rej.port.to_string();
+                            self.manager.record_activity(
+                                ActivityLevel::Info,
+                                draft.name.clone(),
+                                tf(
+                                    "alog.ev.tls_pinned",
+                                    &[
+                                        ("host", rej.host.as_str()),
+                                        ("port", port_s.as_str()),
+                                        ("sha256", rej.actual_sha256.as_str()),
+                                    ],
+                                ),
+                            );
+                            self.launch_connection_test_worker(hwnd, draft);
+                            return;
+                        }
+                        Ok(false) => {
+                            self.set_banner(BannerKind::Warning, t("tls.err.user_declined"), 12);
+                            return;
+                        }
+                        Err(save_err) => {
+                            self.set_banner(
+                                BannerKind::Error,
+                                tf("banner.test_failed", &[("error", save_err.as_str())]),
+                                15,
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.set_banner(
                     BannerKind::Error,
-                    tf("banner.test_failed", &[("error", err_msg.as_str())]),
+                    tf("banner.test_failed", &[("error", fail.message.as_str())]),
                     15,
                 );
             }
@@ -6450,7 +6489,7 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_APP_TEST_CONN_DONE => {
                 if !ptr.is_null() {
-                    unsafe { &mut *ptr }.handle_connection_test_finished();
+                    unsafe { &mut *ptr }.handle_connection_test_finished(hwnd);
                 }
                 0
             }

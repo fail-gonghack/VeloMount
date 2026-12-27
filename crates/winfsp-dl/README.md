@@ -133,3 +133,5 @@ Licensed under the **Apache License, Version 2.0** (`Apache-2.0`). See [LICENSE]
 `winfsp-dl` dynamically links to the user-installed WinFsp runtime at run time in accordance with the WinFsp GPLv3 **FLOSS Special Exception**:
 
 > WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)
+
+**Important Notice for Closed-Source / Proprietary Software:** `winfsp-dl` itself is licensed under `Apache-2.0`, but the WinFsp GPLv3 FLOSS Special Exception applies **exclusively to software distributed under a qualifying FOSS license** and prohibits combining WinFsp with proprietary/closed-source components. Any closed-source or proprietary application using `winfsp-dl` together with WinFsp requires a separate **WinFsp Commercial License** from the WinFsp author.

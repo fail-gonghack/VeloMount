@@ -339,7 +339,15 @@ impl FtpBackend {
                 let tls = timeout(self.cfg.command_timeout, conn.connect(sni, tcp))
                     .await
                     .map_err(|_| BackendError::Timeout)?
-                    .map_err(|e| BackendError::PermissionDenied.or_tls_err(e))?;
+                    .map_err(|e| {
+                        if let Some(rej) =
+                            self.tls_peer_slot.as_ref().and_then(|s| s.take_rejection())
+                        {
+                            BackendError::TlsUntrusted(rej)
+                        } else {
+                            BackendError::PermissionDenied.or_tls_err(e)
+                        }
+                    })?;
                 MaybeTlsStream::Tls(Box::new(tls))
             }
         };
@@ -383,7 +391,13 @@ impl FtpBackend {
         let tls = timeout(self.cfg.command_timeout, conn.connect(sni, tcp))
             .await
             .map_err(|_| BackendError::Timeout)?
-            .map_err(|e| BackendError::PermissionDenied.or_tls_err(e))?;
+            .map_err(|e| {
+                if let Some(rej) = self.tls_peer_slot.as_ref().and_then(|s| s.take_rejection()) {
+                    BackendError::TlsUntrusted(rej)
+                } else {
+                    BackendError::PermissionDenied.or_tls_err(e)
+                }
+            })?;
         sess.stream = MaybeTlsStream::Tls(Box::new(tls));
         sess.read_buf.clear();
         self.authenticate_and_negotiate(&mut sess).await?;

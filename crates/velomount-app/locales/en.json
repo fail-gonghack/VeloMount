@@ -56,7 +56,7 @@
   "hk.sftp.strict": "Strict (Known Hosts File Only)",
   "hk.sftp.pin": "Pin Server SHA-256 Fingerprint",
 
-  "tls.tofu": "TOFU (Public CA + Pin Self-Signed on First Connect)",
+  "tls.tofu": "Public CA + Ask to Pin Self-Signed (Recommended)",
   "tls.system": "Public SSL Certificates Only (System Roots)",
   "tls.pin": "Pin Certificate SHA-256 Fingerprint",
 
@@ -449,7 +449,7 @@
 
   "conn.sftp_summary": "SFTP cipher: {cipher}, path verified ({ms} ms)",
   "conn.sftp_dialog": "Connected! (Cipher: {cipher}, remote path verified)\n\n• Server: {host}:{port}\n• Remote path: {root}\n• Latency: {ms} ms",
-  "conn.cloud_summary": "{proto} auth & path verified ({ms} ms)",
+  "conn.cloud_summary": "{proto} auth & path verified ({ms} ms){tls}",
   "conn.cloud_dialog": "Connected! ({proto} auth & path verified)\n\n• Target: {target}\n• Remote path: {root}\n• Latency: {ms} ms",
   "conn.gdrive_shared": "Google Shared Drive ({id})",
   "conn.gdrive_my_drive": "Google My Drive",
@@ -460,7 +460,7 @@
   "conn.smb_dialog": "Connected! ({dialect} NTLMv2 auth & share verified)\n\n• Share: \\\\{host}:{port}\\{share}\n• Subpath: {root}\n• Latency: {ms} ms",
   "conn.nfs_summary": "NFSv3 export ('{root}') verified ({ms} ms)",
   "conn.nfs_dialog": "Connected! (NFSv3 export verified)\n\n• Server: {host}:{port}\n• Export: {root} (UID {uid} / GID {gid})\n• Latency: {ms} ms",
-  "conn.http_summary": "HTTP web folder: {count} items found (Read-Only, {ms} ms)",
+  "conn.http_summary": "HTTP web folder: {count} items found (Read-Only, {ms} ms){tls}",
   "conn.http_dialog": "Connected! (HTTP web folder: {count} items found)\n\n• URL: {url}\n• Latency: {ms} ms",
   "conn.local_summary": "Local folder verified ({ms} ms)",
   "conn.local_dialog": "Connected! (Local folder verified)\n\n• Folder: {path}\n• Latency: {ms} ms",
@@ -475,7 +475,7 @@
   "notice.cache_refresh_title": "VeloMount — Cache Refreshed",
   "notice.cache_refresh_body": "Cleared metadata and read chunk caches for '{name}' ({drive}\\).",
   "notice.file_locked_title": "VeloMount — Opened Read-Only",
-  "notice.file_locked_body": "[{name}] '{file}' is currently being edited by {owner}, so it was opened as Read-Only. (Click for guide)",
+  "notice.file_locked_body": "[{name}] '{file}' is currently being edited by user '{owner}', so it was opened as Read-Only. (Click for guide)",
   "notice.conflict_backup_title": "VeloMount — Conflict Copy Saved",
   "notice.conflict_backup_body": "[{name}] '{file}' changed remotely. To protect the original, your edits were saved as '{backup}'. (Click for guide)",
   "notice.locks_unlocked_title": "VeloMount — Locks Released",
@@ -569,5 +569,19 @@
   "alog.ev.disk_cache_recovered": "Persistent SSD cache drive reconnected and active",
   "alog.ev.disk_cache_degraded": "SSD cache unavailable ({reason}); running in memory-only fallback",
   "alog.ev.disk_cache_error": "SSD cache setup error: {error}",
-  "alog.ev.disk_cache_cleared": "Cleared all persistent SSD block cache slabs"
+  "alog.ev.disk_cache_cleared": "Cleared all persistent SSD block cache slabs",
+
+  "tls.prompt.lan_title": "VeloMount — Trust Local Server Certificate?",
+  "tls.prompt.lan_body": "The server {host}:{port} presented a self-signed or private certificate not issued by a public CA.\n\nAre you in a trusted environment (home, office, or your own NAS)?\nIf you click Yes, VeloMount will trust and pin this certificate fingerprint for future connections.\n\n• SHA-256: {sha256}\n• Hex: {hex}",
+  "tls.prompt.public_title": "VeloMount — Warning: Untrusted Public Server Certificate",
+  "tls.prompt.public_body": "WARNING: {host}:{port} appears to be a public address, but its TLS certificate is NOT trusted by your operating system's root CAs.\n\nDo NOT accept this on public Wi-Fi, hotels, or cafes (possible MITM attack).\nOnly click Yes if you explicitly run a self-signed certificate on this server and have verified the fingerprint below:\n\n• SHA-256: {sha256}\n• Hex: {hex}",
+  "tls.prompt.changed_title": "VeloMount — WARNING: Server TLS Certificate Changed!",
+  "tls.prompt.changed_body": "WARNING: The TLS certificate for {host}:{port} does NOT match the fingerprint previously pinned on this PC!\n\nThis could be a Man-in-the-Middle (MITM) attack, OR you recently reinstalled/renewed your NAS certificate.\n\n• Previously pinned: {old_sha256}\n• New certificate:   {new_sha256}\n• New Hex:           {hex}\n\nReplace the pinned certificate with this new fingerprint?",
+  "tls.err.webpki_downgrade": "Blocked TLS downgrade for {host}:{port}: this server previously used a trusted public CA certificate, but now presented an untrusted certificate ({sha256}). Possible public Wi-Fi MITM attack.",
+  "tls.err.untrusted_needs_confirm": "Untrusted self-signed certificate on {host}:{port} ({sha256}). Open Dashboard and click Connect to verify and pin the fingerprint.",
+  "tls.err.changed_needs_confirm": "Server TLS certificate changed for {host}:{port} (got {sha256}). Open Dashboard and click Connect to inspect the fingerprint.",
+  "tls.err.system_roots": "Server certificate for {host}:{port} ({sha256}) is not trusted by OS root CAs. For a self-signed LAN NAS, switch TLS Certificate to 'Public CA + Ask to Pin Self-Signed'.",
+  "tls.err.pin_mismatch": "Pinned TLS certificate mismatch for {host}:{port} (expected {expected}, got {actual}).",
+  "tls.err.user_declined": "Connection cancelled because the untrusted TLS certificate was not approved.",
+  "alog.ev.tls_pinned": "User verified and pinned TLS certificate for {host}:{port} ({sha256})"
 }

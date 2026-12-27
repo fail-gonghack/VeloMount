@@ -126,6 +126,33 @@ impl Default for BackendSpace {
     }
 }
 
+/// Categorized reason why a server TLS certificate failed verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlsRejectKind {
+    /// Unpinned self-signed or unknown-CA certificate under `InteractiveTofu` — safe for GUI
+    /// to prompt the user with the SHA-256 fingerprint before trusting.
+    UntrustedNew,
+    /// Host previously succeeded via trusted OS public roots (`WEBPKI` marker), but now presented
+    /// an untrusted/self-signed certificate (strong MITM downgrade indicator).
+    WebPkiDowngrade,
+    /// Server leaf certificate SHA-256 fingerprint changed from a previously pinned value.
+    FingerprintChanged { expected_sha256: String },
+    /// Strict `SystemRoots` mode rejected the certificate.
+    SystemRootsRejected,
+    /// Explicit `PinSha256` configuration did not match the server certificate.
+    PinMismatch { expected_sha256: String },
+}
+
+/// Structured TLS certificate rejection details captured before any credentials are transmitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsCertRejection {
+    pub host: String,
+    pub port: u16,
+    pub actual_sha256: String,
+    pub is_private_network: bool,
+    pub kind: TlsRejectKind,
+}
+
 /// Categorized error returned by a `StorageBackend`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendError {
@@ -145,6 +172,8 @@ pub enum BackendError {
     Conflict(String),
     /// Remote resource is actively locked by another client (e.g. HTTP `423 Locked`).
     Locked { owner: Option<String> },
+    /// TLS server certificate failed policy verification prior to sending credentials.
+    TlsUntrusted(TlsCertRejection),
     Io(String),
 }
 
@@ -164,6 +193,7 @@ impl BackendError {
             Self::Timeout => NtStatus::IO_TIMEOUT,
             Self::Unsupported => NtStatus::NOT_SUPPORTED,
             Self::Conflict(_) | Self::Locked { .. } => NtStatus::SHARING_VIOLATION,
+            Self::TlsUntrusted(_) => NtStatus::ACCESS_DENIED,
             Self::Io(_) => NtStatus::UNSUCCESSFUL,
         }
     }
@@ -175,6 +205,33 @@ impl fmt::Display for BackendError {
             Self::Conflict(msg) => write!(f, "remote conflict: {msg}"),
             Self::Locked { owner: Some(o) } => write!(f, "locked by {o}"),
             Self::Locked { owner: None } => write!(f, "locked by another user"),
+            Self::TlsUntrusted(rej) => match &rej.kind {
+                TlsRejectKind::UntrustedNew => write!(
+                    f,
+                    "untrusted TLS certificate for {}:{} ({})",
+                    rej.host, rej.port, rej.actual_sha256
+                ),
+                TlsRejectKind::WebPkiDowngrade => write!(
+                    f,
+                    "TLS downgrade blocked for {}:{} — host previously used a trusted public CA certificate, got {}",
+                    rej.host, rej.port, rej.actual_sha256
+                ),
+                TlsRejectKind::FingerprintChanged { expected_sha256 } => write!(
+                    f,
+                    "TLS certificate changed for {}:{} (expected {}, got {})",
+                    rej.host, rej.port, expected_sha256, rej.actual_sha256
+                ),
+                TlsRejectKind::SystemRootsRejected => write!(
+                    f,
+                    "TLS certificate for {}:{} is not trusted by system roots ({})",
+                    rej.host, rej.port, rej.actual_sha256
+                ),
+                TlsRejectKind::PinMismatch { expected_sha256 } => write!(
+                    f,
+                    "TLS certificate pin mismatch for {}:{} (expected {}, got {})",
+                    rej.host, rej.port, expected_sha256, rej.actual_sha256
+                ),
+            },
             Self::Io(msg) => write!(f, "backend I/O error: {msg}"),
             other => write!(f, "{other:?}"),
         }
@@ -241,6 +298,14 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     /// Removes an empty directory at `rel_path`.
     fn remove_dir(&self, rel_path: &str) -> BackendResult<()>;
+
+    /// Returns `true` only if `rel_path` contains zero remote children **before** Windows
+    /// filename/type filtering (protecting recursive-delete backends like WebDAV, Google Drive,
+    /// OneDrive, and Dropbox from deleting hidden/unsupported items such as OneNote packages,
+    /// Dropbox Paper stubs, or macOS `:`/`Icon\r` files).
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        Ok(self.list_dir(rel_path)?.is_empty())
+    }
 
     /// Atomically renames or moves `src_path` to `dst_path`.
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()>;
@@ -798,6 +863,10 @@ impl<B: StorageBackend> StorageBackend for InstrumentedBackend<B> {
 
     fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
         self.inner.remove_dir(rel_path)
+    }
+
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        self.inner.is_dir_empty_for_delete(rel_path)
     }
 
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
