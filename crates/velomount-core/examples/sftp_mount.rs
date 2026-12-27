@@ -217,6 +217,8 @@ impl russh_sftp::server::Handler for EmbeddedSftpHandler {
         let mut ver = Version::new();
         ver.extensions
             .insert(extensions::LIMITS.to_string(), String::from("1"));
+        ver.extensions
+            .insert(extensions::STATVFS.to_string(), String::from("2"));
         Ok(ver)
     }
 
@@ -224,7 +226,7 @@ impl russh_sftp::server::Handler for EmbeddedSftpHandler {
         &mut self,
         id: u32,
         request: String,
-        _data: Vec<u8>,
+        req_data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
         if request == extensions::LIMITS {
             let mut data = Vec::with_capacity(32);
@@ -233,6 +235,50 @@ impl russh_sftp::server::Handler for EmbeddedSftpHandler {
             data.extend_from_slice(&261_120u64.to_be_bytes());
             data.extend_from_slice(&512u64.to_be_bytes());
             return Ok(ExtendedReply { id, data }.into());
+        }
+        if request == extensions::STATVFS {
+            if req_data.len() < 4 {
+                return Err(StatusCode::BadMessage);
+            }
+            let plen =
+                u32::from_be_bytes([req_data[0], req_data[1], req_data[2], req_data[3]]) as usize;
+            if req_data.len() < 4 + plen {
+                return Err(StatusCode::BadMessage);
+            }
+            let qpath = String::from_utf8_lossy(&req_data[4..4 + plen]);
+            const GIB: u64 = 1024 * 1024 * 1024;
+            const TIB: u64 = 1024 * GIB;
+            const BLK: u64 = 4096;
+            // Simulate Synology DS1815+ layout: 7.81 GiB OS root + 16 TiB Vol1 (/Media, /Backup) + 100 GiB Vol2 (/SmallVol)
+            let (total, free, fsid) = if qpath == "/Media"
+                || qpath.starts_with("/Media/")
+                || qpath == "/Backup"
+                || qpath.starts_with("/Backup/")
+            {
+                (16 * TIB, 8 * TIB, 200u64)
+            } else if qpath == "/SmallVol" || qpath.starts_with("/SmallVol/") {
+                (100 * GIB, 40 * GIB, 300u64)
+            } else {
+                (8_385_923_645u64, 6_335_076_762u64, 100u64)
+            };
+            let fields = [
+                BLK,
+                BLK,
+                total / BLK,
+                free / BLK,
+                free / BLK,
+                1_000_000,
+                900_000,
+                900_000,
+                fsid,
+                0,
+                255,
+            ];
+            let mut payload = Vec::with_capacity(88);
+            for f in fields {
+                payload.extend_from_slice(&f.to_be_bytes());
+            }
+            return Ok(ExtendedReply { id, data: payload }.into());
         }
         Err(StatusCode::OpUnsupported)
     }
@@ -547,6 +593,9 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
     let _ = fs::remove_dir_all(&tmp);
     let server_root = tmp.join("sftp_server_root");
     fs::create_dir_all(server_root.join("rogue_dir"))?;
+    fs::create_dir_all(server_root.join("Media"))?;
+    fs::create_dir_all(server_root.join("Backup"))?;
+    fs::create_dir_all(server_root.join("SmallVol"))?;
     fs::write(
         server_root.join("rogue_dir").join("Safe_한글.txt"),
         b"Legitimate SFTP payload",
@@ -585,7 +634,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = spawn_embedded_sftp_server(&server_rt, server_host_key, test_cfg.clone());
     println!(
-        "[1/6] Started encrypted SSH2/SFTP test server at {} (host key {})",
+        "[1/7] Started encrypted SSH2/SFTP test server at {} (host key {})",
         addr, server_fp
     );
 
@@ -603,7 +652,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
             Some(BackendError::PermissionDenied),
             "MITM host-key mismatch must be rejected"
         );
-        println!("[2/6] Verified MITM host-key mismatch hard-blocked before auth");
+        println!("[2/7] Verified MITM host-key mismatch hard-blocked before auth");
 
         // 2. Wrong password MUST be rejected
         let bad_pw_cfg = SftpConfig::new(
@@ -649,7 +698,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         let _verified_strict = SftpBackend::connect(strict_cfg)?;
-        println!("[3/6] Verified Ed25519 public-key auth & TOFU -> StrictKnownHosts pinning");
+        println!("[3/7] Verified Ed25519 public-key auth & TOFU -> StrictKnownHosts pinning");
 
         // 4. Mount `VeloVfs<SftpBackend>` on a REAL Windows `WinFsp.Net` drive letter!
         let vfs_cfg = VeloVfsConfig {
@@ -674,7 +723,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let mp = host.mount(None)?;
         let mnt = PathBuf::from(format!("{mp}\\"));
-        println!("[4/6] Mounted VeloVfs<SftpBackend> at {}", mnt.display());
+        println!("[4/7] Mounted VeloVfs<SftpBackend> at {}", mnt.display());
 
         // Verify malicious server filenames (`../escape.sh`, `CON.txt`, `evil.exe:Zone.Identifier`)
         // were stripped over the wire and ONLY `Safe_한글.txt` is exposed!
@@ -690,7 +739,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
             fs::read_to_string(mnt.join("rogue_dir").join("Safe_한글.txt"))?,
             "Legitimate SFTP payload"
         );
-        println!("[5/6] Verified malicious SFTP server filenames sanitized over the wire");
+        println!("[5/7] Verified malicious SFTP server filenames sanitized over the wire");
 
         // 5. Direct random-offset write, truncate, 1 MiB pooled read-ahead stream, rename, 2-phase delete!
         let proj_dir = mnt.join("SftpWork").join("한글폴더");
@@ -737,9 +786,42 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
         fs::remove_dir_all(mnt.join("SftpWork"))?;
         assert!(!server_root.join("SftpWork").exists());
 
+        // 6. Verify Synology-style multi-volume WinFsp capacity + real Win32 ERROR_DISK_FULL (112) at 0 bytes!
+        {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            const TIB: u64 = 1024 * GIB;
+            let report = host.fs().volume_space_report(false)?;
+            assert_eq!(report.volumes.len(), 2, "expected 2 deduplicated NAS volumes");
+            assert_eq!(report.summary.total_bytes, 16 * TIB + 100 * GIB);
+            assert_eq!(report.summary.free_bytes, 8 * TIB + 40 * GIB);
+
+            // Attempt 80 GiB set_len on `/SmallVol` (only 40 GiB free!) -> Win32 ERROR_DISK_FULL (112)
+            let too_big_path = mnt.join("SmallVol").join("oversized_80g.bin");
+            let f = File::create(&too_big_path)?;
+            let err = f
+                .set_len(80 * GIB)
+                .expect_err("80 GiB set_len on 40 GiB-free volume must fail with ERROR_DISK_FULL");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(112),
+                "expected Win32 ERROR_DISK_FULL (112), got {err:?}"
+            );
+            drop(f);
+            let _ = fs::remove_file(&too_big_path);
+
+            // Same drive allows writing into `/Media` (8 TiB free)
+            let ok_media = mnt.join("Media").join("ok_vol1.txt");
+            fs::write(&ok_media, b"vol1-write-ok")?;
+            assert_eq!(fs::read_to_string(&ok_media)?, "vol1-write-ok");
+            fs::remove_file(&ok_media)?;
+        }
+        println!(
+            "[6/7] Verified multi-volume NAS capacity aggregation & real Win32 ERROR_DISK_FULL (112) 0-byte blocking!"
+        );
+
         host.unmount();
         println!(
-            "[6/6] Verified direct SFTP random I/O, set_len, 1 MiB chunk stream, rename, 2-phase delete, and unmount!"
+            "[7/7] Verified direct SFTP random I/O, set_len, 1 MiB chunk stream, rename, 2-phase delete, and unmount!"
         );
         Ok(())
     })();

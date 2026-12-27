@@ -29,6 +29,7 @@
 
 mod pipeline;
 pub mod security;
+mod space;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -58,9 +59,15 @@ use self::security::{
     check_remote_entry_name, normalize_base_root, normalize_sha256_pin, resolve_jailed_sftp_path,
     verify_host_key_material, EntryNameCheck, HostKeyPolicy, HostKeyVerdict, SecretString,
 };
+use self::space::{
+    aggregate_statvfs_samples, is_mount_container_name, is_skippable_discovery_dir,
+    same_filesystem, vfs_parent_dir, SpaceState, StatvfsSample, MAX_DEPTH1_DIRS,
+    MAX_DEPTH2_PER_CONTAINER, MAX_DISCOVERY_PROBES, PRECHECK_HEADROOM_BYTES,
+    PRECHECK_UNMATCHED_MIN_BYTES, SPACE_CACHE_TTL,
+};
 use crate::backend::{
     system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind, RemoteEntry,
-    RemoteMetadata, StorageBackend, WriteStrategy,
+    RemoteMetadata, StorageBackend, VolumeSpaceEntry, VolumeSpaceReport, WriteStrategy,
 };
 
 /// Strict security ceiling on received SFTP packet length (256 KiB).
@@ -112,8 +119,6 @@ const WRITE_IDLE_FLUSH_AGE: Duration = Duration::from_secs(3);
 const WRITE_IDLE_CLOSE_AGE: Duration = Duration::from_secs(30);
 /// How long an idle cached read handle stays open before being closed.
 const READ_IDLE_CLOSE_AGE: Duration = Duration::from_secs(45);
-/// Cache TTL for `statvfs@openssh.com` volume space queries.
-const SPACE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// SSH authentication credentials (passwords and passphrases use memory-zeroizing `SecretString`).
 #[derive(Clone, Debug)]
@@ -978,8 +983,8 @@ struct DualPlaneTransport {
     /// Fast-path atomic count of entries in `write_handles` so reads/stats skip map locking when 0.
     write_handle_count: AtomicUsize,
 
-    /// Cached `statvfs@openssh.com` volume space info.
-    space_cache: std::sync::Mutex<Option<(Instant, BackendSpace)>>,
+    /// Cached `statvfs@openssh.com` multi-volume discovery & per-directory space state.
+    space_state: std::sync::Mutex<SpaceState>,
 }
 
 impl DualPlaneTransport {
@@ -1684,7 +1689,7 @@ impl SftpBackend {
             prewarm_unclaimed: AtomicBool::new(false),
             write_handles: AsyncMutex::new(HashMap::new()),
             write_handle_count: AtomicUsize::new(0),
-            space_cache: std::sync::Mutex::new(None),
+            space_state: std::sync::Mutex::new(SpaceState::default()),
         });
 
         let reaper_stop = Arc::new(AtomicBool::new(false));
@@ -1846,7 +1851,13 @@ pub(crate) fn map_sftp_err(err: russh_sftp::client::error::Error) -> BackendErro
             StatusCode::Eof => BackendError::Io("unexpected SFTP EOF".into()),
             StatusCode::Failure => {
                 let lower = error_message.to_ascii_lowercase();
-                if lower.contains("exist") {
+                if lower.contains("no space")
+                    || lower.contains("disk full")
+                    || lower.contains("not enough space")
+                    || lower.contains("quota")
+                {
+                    BackendError::DiskFull
+                } else if lower.contains("exist") {
                     BackendError::AlreadyExists
                 } else if lower.contains("not empty") {
                     BackendError::DirectoryNotEmpty
@@ -1901,64 +1912,508 @@ fn attrs_to_metadata(attrs: &FileAttributes) -> RemoteMetadata {
     }
 }
 
+fn statvfs_to_sample(
+    vfs_path: String,
+    remote_path: String,
+    vfs: russh_sftp::extensions::Statvfs,
+) -> Option<StatvfsSample> {
+    StatvfsSample::from_statvfs(vfs_path, remote_path, &vfs)
+}
+
+async fn probe_statvfs_single(
+    lane: &Arc<SftpLaneSession>,
+    vfs_path: String,
+    remote_path: String,
+    timeout: Duration,
+) -> Result<Option<StatvfsSample>, MetaOpError> {
+    match tokio::time::timeout(timeout, lane.raw.statvfs(remote_path.clone())).await {
+        Ok(Ok(vfs)) => Ok(statvfs_to_sample(vfs_path, remote_path, vfs)),
+        Ok(Err(e)) if is_reusable_error(&e) => Ok(None),
+        Ok(Err(e)) => Err(MetaOpError::Transport(map_sftp_err(e))),
+        Err(_) => Err(MetaOpError::Transport(BackendError::Timeout)),
+    }
+}
+
+/// Issues concurrent pipelined `statvfs@openssh.com` probes over `lane` (completing in ~1 RTT).
+async fn probe_statvfs_batch(
+    lane: &Arc<SftpLaneSession>,
+    targets: Vec<(String, String)>,
+    timeout: Duration,
+) -> Result<Vec<StatvfsSample>, MetaOpError> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (vfs_path, remote_path) in targets {
+        let raw = lane.raw.clone();
+        set.spawn(async move {
+            match tokio::time::timeout(timeout, raw.statvfs(remote_path.clone())).await {
+                Ok(Ok(vfs)) => Ok(statvfs_to_sample(vfs_path, remote_path, vfs)),
+                Ok(Err(e)) if is_reusable_error(&e) => Ok(None),
+                Ok(Err(e)) => Err(MetaOpError::Transport(map_sftp_err(e))),
+                Err(_) => Err(MetaOpError::Transport(BackendError::Timeout)),
+            }
+        });
+    }
+
+    let mut samples = Vec::new();
+    let mut transport_err: Option<MetaOpError> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(Some(sample))) => samples.push(sample),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                if transport_err.is_none() {
+                    transport_err = Some(err);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if samples.is_empty() {
+        if let Some(err) = transport_err {
+            return Err(err);
+        }
+    }
+    Ok(samples)
+}
+
+/// Lists immediate directory/symlink names under `remote_dir` for one-time volume mount discovery,
+/// skipping hidden/Synology-internal (`@*`, `#*`, `.*`) and OS system directories.
+async fn list_discovery_dir_names(
+    lane: &Arc<SftpLaneSession>,
+    remote_dir: &str,
+    base_root_is_slash: bool,
+    max_entries: usize,
+    timeout: Duration,
+) -> Vec<String> {
+    let dir_handle = match tokio::time::timeout(timeout, lane.raw.opendir(remote_dir.to_string()))
+        .await
+    {
+        Ok(Ok(h)) => h.handle,
+        _ => return Vec::new(),
+    };
+
+    let mut names = Vec::new();
+    loop {
+        match tokio::time::timeout(timeout, lane.raw.readdir(dir_handle.clone())).await {
+            Ok(Ok(name_pkt)) => {
+                for entry in name_pkt.files {
+                    let is_dir_or_link = entry.attrs.is_dir()
+                        || entry
+                            .attrs
+                            .permissions
+                            .is_some_and(|p| (p & 0o170_000) == 0o120_000);
+                    if !is_dir_or_link {
+                        continue;
+                    }
+                    let name = entry.filename;
+                    if check_remote_entry_name(&name) != EntryNameCheck::Valid {
+                        continue;
+                    }
+                    if is_skippable_discovery_dir(&name, base_root_is_slash) {
+                        continue;
+                    }
+                    names.push(name);
+                }
+            }
+            Ok(Err(russh_sftp::client::error::Error::Status(ref st)))
+                if st.status_code == StatusCode::Eof =>
+            {
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), lane.raw.close(dir_handle)).await;
+    names.sort();
+    names.dedup();
+    names.truncate(max_entries);
+    names
+}
+
+impl SftpBackend {
+    /// Performs initial sub-mount volume discovery (1-time per mount) or fast representative-path
+    /// refresh (1 probe per unique physical volume) and returns the deduplicated `VolumeSpaceReport`.
+    fn query_volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        let now = Instant::now();
+        let (is_discovered, fast_targets, observed_deep) = {
+            let guard = self
+                .transport
+                .space_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref report)) = guard.cached_report {
+                if now.duration_since(cached_at) < SPACE_CACHE_TTL {
+                    return Ok(report.clone());
+                }
+            }
+            let targets = if guard.discovered && !guard.volumes.is_empty() {
+                guard.fast_refresh_targets()
+            } else {
+                Vec::new()
+            };
+            let deep: Vec<String> = guard.observed_deep_dirs.iter().cloned().collect();
+            (guard.discovered, targets, deep)
+        };
+
+        let base_root = self.base_root.clone();
+        let base_root_is_slash = base_root == "/";
+
+        // Fast steady-state refresh path: probe ONLY the cached unique volume representative paths
+        // (+ any newly observed deep directories) in 1 single pipelined RTT (0 `readdir` calls!).
+        if is_discovered && !fast_targets.is_empty() {
+            let mut probe_list = fast_targets.clone();
+            let expected_count = probe_list.len();
+            if !probe_list.iter().any(|(vp, _)| vp == "/") {
+                probe_list.push((String::from("/"), base_root.clone()));
+            }
+            let mut extra_deep_targets = Vec::new();
+            for vfs_dir in &observed_deep {
+                if let Ok(remote_dir) = resolve_jailed_sftp_path(&base_root, vfs_dir) {
+                    if !probe_list.iter().any(|(_, r)| r == &remote_dir) {
+                        extra_deep_targets.push((vfs_dir.clone(), remote_dir.clone()));
+                        probe_list.push((vfs_dir.clone(), remote_dir));
+                    }
+                }
+            }
+
+            let fast_res = self.run_meta(true, move |lane, timeout| {
+                let targets = probe_list.clone();
+                async move {
+                    if !lane.caps.statvfs {
+                        return Ok(None);
+                    }
+                    let samples = probe_statvfs_batch(&lane, targets, timeout).await?;
+                    Ok(Some(samples))
+                }
+            });
+
+            if let Ok(Some(samples)) = fast_res {
+                let by_remote: HashMap<String, StatvfsSample> = samples
+                    .into_iter()
+                    .map(|s| (s.remote_path.clone(), s))
+                    .collect();
+
+                let all_known_alive = fast_targets
+                    .iter()
+                    .all(|(_, rp)| by_remote.contains_key(rp));
+
+                // Check if any newly browsed deep directory sits on a brand-new filesystem;
+                // if so, fall through to full re-discovery so it merges cleanly.
+                let new_deep_fs_found = extra_deep_targets.iter().any(|(_, rp)| {
+                    by_remote.get(rp).is_some_and(|sample| {
+                        let guard = self
+                            .transport
+                            .space_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let known_vol = guard.volumes.iter().any(|slot| {
+                            (slot.fsid != 0 && sample.fsid != 0 && slot.fsid == sample.fsid)
+                                || (slot.total_bytes == sample.total_bytes
+                                    && slot.files == sample.files
+                                    && slot.fragment_size == sample.fragment_size)
+                        });
+                        let same_as_root = by_remote
+                            .get(&base_root)
+                            .is_some_and(|r| same_filesystem(sample, r));
+                        !known_vol && !same_as_root
+                    })
+                });
+
+                if all_known_alive && !new_deep_fs_found {
+                    let refresh_ts = Instant::now();
+                    let mut guard = self
+                        .transport
+                        .space_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // Already confirmed these browsed deep dirs do not introduce a new filesystem.
+                    for (checked_vfs, _) in &extra_deep_targets {
+                        guard.observed_deep_dirs.retain(|d| d != checked_vfs);
+                    }
+                    if let Some(root_s) = by_remote.get(&base_root) {
+                        guard.root_space = Some((refresh_ts, root_s.space()));
+                    }
+                    let mut total_sum = 0u64;
+                    let mut free_sum = 0u64;
+                    let mut report_entries = Vec::with_capacity(guard.volumes.len());
+                    for slot in &mut guard.volumes {
+                        if !slot.zfs_member_paths.is_empty() {
+                            let mut used_sum = 0u64;
+                            let mut min_free = u64::MAX;
+                            for (_, rp) in &slot.zfs_member_paths {
+                                if let Some(s) = by_remote.get(rp) {
+                                    used_sum = used_sum
+                                        .saturating_add(s.total_bytes.saturating_sub(s.free_bytes));
+                                    min_free = min_free.min(s.free_bytes);
+                                }
+                            }
+                            if min_free != u64::MAX {
+                                slot.total_bytes = used_sum.saturating_add(min_free);
+                                slot.free_bytes = min_free;
+                                slot.updated_at = refresh_ts;
+                            }
+                        } else if let Some(s) = by_remote.get(&slot.probe_remote_path) {
+                            slot.total_bytes = s.total_bytes;
+                            slot.free_bytes = s.free_bytes;
+                            slot.updated_at = refresh_ts;
+                        }
+                        total_sum = total_sum.saturating_add(slot.total_bytes);
+                        free_sum = free_sum.saturating_add(slot.free_bytes);
+                        report_entries.push(VolumeSpaceEntry {
+                            paths: slot.vfs_paths.clone(),
+                            total_bytes: slot.total_bytes,
+                            free_bytes: slot.free_bytes.min(slot.total_bytes),
+                        });
+                    }
+                    let report = VolumeSpaceReport {
+                        summary: BackendSpace {
+                            total_bytes: total_sum,
+                            free_bytes: free_sum.min(total_sum),
+                        },
+                        volumes: report_entries,
+                    };
+                    guard.cached_report = Some((refresh_ts, report.clone()));
+                    return Ok(report);
+                }
+                let _ = expected_count;
+            }
+        }
+
+        // Full one-time mount-point discovery pass:
+        // 1) `statvfs(base_root)`
+        // 2) Depth-1 immediate child directories/symlinks of `base_root` (pipelined 1 RTT)
+        // 3) Depth-2 children ONLY inside OS-hosted mount containers (`/mnt`, `/share`, `/srv`, ...)
+        //    when `base_root == "/"` (never `readdir` inside mounted HDD data volumes!)
+        // 4) Any user-browsed deep directories (`observed_deep_dirs`).
+        let discovery_res = self.run_meta(true, move |lane, timeout| {
+            let base = base_root.clone();
+            let deep_dirs = observed_deep.clone();
+            async move {
+                if !lane.caps.statvfs {
+                    return Ok(None);
+                }
+                let Some(root_sample) =
+                    probe_statvfs_single(&lane, String::from("/"), base.clone(), timeout).await?
+                else {
+                    return Ok(None);
+                };
+
+                let d1_names = list_discovery_dir_names(
+                    &lane,
+                    &base,
+                    base_root_is_slash,
+                    MAX_DEPTH1_DIRS,
+                    timeout,
+                )
+                .await;
+
+                let mut d1_targets = Vec::with_capacity(d1_names.len());
+                for name in d1_names {
+                    let vfs_p = format!("/{name}");
+                    let remote_p = if base == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{base}/{name}")
+                    };
+                    d1_targets.push((vfs_p, remote_p));
+                }
+
+                let mut used_probes = 1 + d1_targets.len();
+                let mut child_samples = probe_statvfs_batch(&lane, d1_targets, timeout).await?;
+
+                // Depth-2 discovery ONLY for well-known mount containers sitting on the OS root FS
+                if base_root_is_slash && used_probes < MAX_DISCOVERY_PROBES {
+                    let containers: Vec<(String, String)> = child_samples
+                        .iter()
+                        .filter(|s| {
+                            let leaf = s.vfs_path.trim_start_matches('/');
+                            is_mount_container_name(leaf) && same_filesystem(s, &root_sample)
+                        })
+                        .map(|s| (s.vfs_path.clone(), s.remote_path.clone()))
+                        .collect();
+
+                    let mut d2_targets = Vec::new();
+                    for (c_vfs, c_remote) in containers {
+                        let budget = MAX_DISCOVERY_PROBES.saturating_sub(used_probes);
+                        if budget == 0 {
+                            break;
+                        }
+                        let sub_names = list_discovery_dir_names(
+                            &lane,
+                            &c_remote,
+                            false,
+                            budget.min(MAX_DEPTH2_PER_CONTAINER),
+                            timeout,
+                        )
+                        .await;
+                        for sub in sub_names {
+                            let sub_vfs = format!("{c_vfs}/{sub}");
+                            let sub_remote = format!("{c_remote}/{sub}");
+                            d2_targets.push((sub_vfs, sub_remote));
+                            used_probes += 1;
+                            if used_probes >= MAX_DISCOVERY_PROBES {
+                                break;
+                            }
+                        }
+                    }
+
+                    if !d2_targets.is_empty() {
+                        if let Ok(d2_samples) =
+                            probe_statvfs_batch(&lane, d2_targets, timeout).await
+                        {
+                            child_samples.extend(d2_samples);
+                        }
+                    }
+                }
+
+                // Probe any deeper user-visited directories (Depth 3+)
+                if !deep_dirs.is_empty() {
+                    let mut deep_targets = Vec::new();
+                    for vfs_dir in &deep_dirs {
+                        if let Ok(remote_dir) = resolve_jailed_sftp_path(&base, vfs_dir) {
+                            if !child_samples.iter().any(|s| s.remote_path == remote_dir) {
+                                deep_targets.push((vfs_dir.clone(), remote_dir));
+                            }
+                        }
+                    }
+                    if !deep_targets.is_empty() {
+                        if let Ok(deep_samples) =
+                            probe_statvfs_batch(&lane, deep_targets, timeout).await
+                        {
+                            child_samples.extend(deep_samples);
+                        }
+                    }
+                }
+
+                Ok(Some((root_sample, child_samples)))
+            }
+        });
+
+        let ts = Instant::now();
+        match discovery_res {
+            Ok(Some((root_sample, child_samples))) => {
+                let root_sp = root_sample.space();
+                let (report, slots) =
+                    aggregate_statvfs_samples(base_root_is_slash, root_sample, child_samples, ts);
+                let mut guard = self
+                    .transport
+                    .space_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.discovered = true;
+                guard.root_space = Some((ts, root_sp));
+                guard.volumes = slots;
+                guard.cached_report = Some((ts, report.clone()));
+                Ok(report)
+            }
+            _ => {
+                let fallback = VolumeSpaceReport {
+                    summary: BackendSpace::default(),
+                    volumes: Vec::new(),
+                };
+                let mut guard = self
+                    .transport
+                    .space_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.discovered = true;
+                guard.cached_report = Some((ts, fallback.clone()));
+                Ok(fallback)
+            }
+        }
+    }
+}
+
 impl StorageBackend for SftpBackend {
     fn write_strategy(&self) -> WriteStrategy {
         WriteStrategy::DirectRandomWrite
     }
 
     fn space_info(&self) -> BackendResult<BackendSpace> {
-        {
+        Ok(self.query_volume_space_report()?.summary)
+    }
+
+    fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        self.query_volume_space_report()
+    }
+
+    fn invalidate_space_cache(&self) {
+        self.transport
+            .space_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_all();
+    }
+
+    fn check_write_space_for_path(
+        &self,
+        rel_path: &str,
+        additional_bytes: u64,
+    ) -> BackendResult<()> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let parent_vfs = vfs_parent_dir(rel_path);
+        let now = Instant::now();
+
+        // Fast O(1) RAM check against cached volume / directory space (0 RPCs on normal writes).
+        let need_live_probe = {
             let guard = self
                 .transport
-                .space_cache
+                .space_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_at, space)) = *guard {
-                if cached_at.elapsed() < SPACE_CACHE_TTL {
-                    return Ok(space);
-                }
+            if let Some(cached) = guard.lookup_cached_space_for_dir(parent_vfs, now) {
+                !(additional_bytes <= cached.free_bytes
+                    && (cached.free_bytes - additional_bytes >= PRECHECK_HEADROOM_BYTES
+                        || additional_bytes < PRECHECK_UNMATCHED_MIN_BYTES))
+            } else {
+                additional_bytes >= PRECHECK_UNMATCHED_MIN_BYTES
             }
+        };
+
+        if !need_live_probe {
+            return Ok(());
         }
 
-        let base = self.base_root.clone();
-        let queried = self.run_meta(true, move |lane, timeout| {
-            let p = base.clone();
+        let parent_remote = resolve_jailed_sftp_path(&self.base_root, parent_vfs)?;
+        let vfs_owned = parent_vfs.to_string();
+        let live = self.run_meta(true, move |lane, timeout| {
+            let vp = vfs_owned.clone();
+            let rp = parent_remote.clone();
             async move {
                 if !lane.caps.statvfs {
                     return Ok(None);
                 }
-                match tokio::time::timeout(timeout, lane.raw.statvfs(p)).await {
-                    Ok(Ok(vfs)) => {
-                        let unit = if vfs.fragment_size > 0 {
-                            vfs.fragment_size
-                        } else {
-                            vfs.block_size.max(512)
-                        };
-                        let total_bytes = vfs.blocks.saturating_mul(unit);
-                        let free_bytes = vfs.blocks_avail.saturating_mul(unit);
-                        if total_bytes > 0 {
-                            Ok(Some(BackendSpace {
-                                total_bytes,
-                                free_bytes: free_bytes.min(total_bytes),
-                            }))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    Ok(Err(e)) if is_reusable_error(&e) => Ok(None),
-                    Ok(Err(e)) => Err(MetaOpError::Transport(map_sftp_err(e))),
-                    Err(_) => Err(MetaOpError::Transport(BackendError::Timeout)),
-                }
+                probe_statvfs_single(&lane, vp, rp, timeout).await
             }
         });
 
-        let space = queried.ok().flatten().unwrap_or_default();
-        *self
-            .transport
-            .space_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), space));
-        Ok(space)
+        // Never fail a legitimate write on transient `statvfs` errors; only reject when the
+        // server explicitly reports valid volume geometry with insufficient free space.
+        if let Ok(Some(sample)) = live {
+            let ts = Instant::now();
+            {
+                let mut guard = self
+                    .transport
+                    .space_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .dir_space_cache
+                    .insert(parent_vfs.to_string(), (ts, sample.space()));
+                if parent_vfs == "/" {
+                    guard.root_space = Some((ts, sample.space()));
+                }
+            }
+            if sample.total_bytes > 0 && additional_bytes > sample.free_bytes {
+                return Err(BackendError::DiskFull);
+            }
+        }
+        Ok(())
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
@@ -1986,6 +2441,11 @@ impl StorageBackend for SftpBackend {
 
     fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
         let remote = resolve_jailed_sftp_path(&self.base_root, rel_path)?;
+        self.transport
+            .space_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_browsed_dir(rel_path);
         let mut entries = self.run_meta(true, move |lane, timeout| {
             let p = remote.clone();
             async move {
@@ -2610,6 +3070,8 @@ mod tests {
         write_calls: Arc<AtomicUsize>,
         stat_calls: Arc<AtomicUsize>,
         fsync_calls: Arc<AtomicUsize>,
+        statvfs_calls: Arc<AtomicUsize>,
+        readdir_calls: Arc<AtomicUsize>,
         max_concurrent_reads: Arc<AtomicUsize>,
         active_reads: Arc<AtomicUsize>,
         blackhole_reads_remaining: Arc<AtomicUsize>,
@@ -2621,6 +3083,8 @@ mod tests {
 
     struct TestSftpState {
         files: StdMutex<HashMap<String, Vec<u8>>>,
+        dirs: StdMutex<Vec<String>>,
+        statvfs_map: StdMutex<HashMap<String, [u64; 11]>>,
         telemetry: ServerTelemetry,
     }
 
@@ -2653,7 +3117,12 @@ mod tests {
             _version: u32,
             _extensions: HashMap<String, String>,
         ) -> Result<Version, Self::Error> {
-            Ok(Version::new())
+            let mut ver = Version::new();
+            if !self.state.statvfs_map.lock().unwrap().is_empty() {
+                ver.extensions
+                    .insert(extensions::STATVFS.to_string(), String::from("2"));
+            }
+            Ok(ver)
         }
 
         async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
@@ -2679,7 +3148,7 @@ mod tests {
             }
             let p = path;
             let mut attrs = FileAttributes::empty();
-            if p == "/" || p.is_empty() {
+            if p == "/" || p.is_empty() || self.state.dirs.lock().unwrap().iter().any(|d| d == &p) {
                 attrs.permissions = Some(0o040_755);
                 attrs.size = Some(0);
                 return Ok(Attrs { id, attrs });
@@ -2895,19 +3364,46 @@ mod tests {
 
         async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
             match self.handles.get_mut(handle.as_bytes()) {
-                Some((_, sent)) if !*sent => {
+                Some((dir_path, sent)) if !*sent => {
                     *sent = true;
+                    self.state
+                        .telemetry
+                        .readdir_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                    let dir_norm = if dir_path.is_empty() {
+                        "/"
+                    } else {
+                        dir_path.as_str()
+                    };
+                    let prefix = if dir_norm == "/" {
+                        String::from("/")
+                    } else {
+                        format!("{dir_norm}/")
+                    };
+                    let mut list = Vec::new();
+                    let dirs = self.state.dirs.lock().unwrap();
+                    for d in dirs.iter() {
+                        if let Some(rest) = d.strip_prefix(&prefix) {
+                            if !rest.is_empty() && !rest.contains('/') {
+                                let mut attrs = FileAttributes::empty();
+                                attrs.permissions = Some(0o040_755);
+                                attrs.size = Some(0);
+                                list.push(SftpFileEntry::new(rest.to_string(), attrs));
+                            }
+                        }
+                    }
+                    drop(dirs);
                     let files = self.state.files.lock().unwrap();
-                    let list: Vec<SftpFileEntry> = files
-                        .iter()
-                        .map(|(k, v)| {
-                            let name = k.trim_start_matches('/').to_string();
-                            let mut attrs = FileAttributes::empty();
-                            attrs.permissions = Some(0o100_644);
-                            attrs.size = Some(v.len() as u64);
-                            SftpFileEntry::new(name, attrs)
-                        })
-                        .collect();
+                    for (k, v) in files.iter() {
+                        if let Some(rest) = k.strip_prefix(&prefix) {
+                            if !rest.is_empty() && !rest.contains('/') {
+                                let mut attrs = FileAttributes::empty();
+                                attrs.permissions = Some(0o100_644);
+                                attrs.size = Some(v.len() as u64);
+                                list.push(SftpFileEntry::new(rest.to_string(), attrs));
+                            }
+                        }
+                    }
                     Ok(Name { id, files: list })
                 }
                 _ => Err(StatusCode::Eof),
@@ -2918,11 +3414,47 @@ mod tests {
             &mut self,
             id: u32,
             request: String,
-            _data: Vec<u8>,
+            data: Vec<u8>,
         ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
             if request == extensions::FSYNC {
                 self.state.telemetry.fsync_calls.fetch_add(1, Ordering::SeqCst);
                 return Ok(Self::ok_status(id).into());
+            }
+            if request == extensions::STATVFS {
+                self.state
+                    .telemetry
+                    .statvfs_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                if data.len() < 4 {
+                    return Err(StatusCode::BadMessage);
+                }
+                let plen = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                if data.len() < 4 + plen {
+                    return Err(StatusCode::BadMessage);
+                }
+                let qpath = String::from_utf8_lossy(&data[4..4 + plen]).to_string();
+                let map = self.state.statvfs_map.lock().unwrap();
+                let mut best: Option<(usize, [u64; 11])> = None;
+                for (prefix, vals) in map.iter() {
+                    let matches = if prefix == "/" {
+                        qpath.starts_with('/')
+                    } else {
+                        qpath == *prefix
+                            || (qpath.starts_with(prefix.as_str())
+                                && qpath.as_bytes().get(prefix.len()) == Some(&b'/'))
+                    };
+                    if matches && best.is_none_or(|(l, _)| prefix.len() >= l) {
+                        best = Some((prefix.len(), *vals));
+                    }
+                }
+                let Some((_, fields)) = best else {
+                    return Err(StatusCode::NoSuchFile);
+                };
+                let mut payload = Vec::with_capacity(88);
+                for f in fields {
+                    payload.extend_from_slice(&f.to_be_bytes());
+                }
+                return Ok(russh_sftp::protocol::ExtendedReply { id, data: payload }.into());
             }
             Err(StatusCode::OpUnsupported)
         }
@@ -3028,6 +3560,8 @@ mod tests {
             }
             let state = Arc::new(TestSftpState {
                 files: StdMutex::new(files_map),
+                dirs: StdMutex::new(Vec::new()),
+                statvfs_map: StdMutex::new(HashMap::new()),
                 telemetry: ServerTelemetry::default(),
             });
 
@@ -3464,6 +3998,183 @@ mod tests {
             srv.conn_count.load(Ordering::SeqCst) - conns_before,
             2,
             "low-spec mode must open at most 1 Data TCP session (+ 1 Metadata TCP)"
+        );
+    }
+
+    #[test]
+    fn sftp_multivolume_discovery_and_zero_byte_vfs_disk_full_blocking() {
+        use crate::vfs::{VeloVfs, VeloVfsConfig};
+        use winfsp_dl::{
+            CreateRequest, FileSystem, FspPath, NtStatus, FILE_ATTRIBUTE_NORMAL,
+            FILE_NON_DIRECTORY_FILE,
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const TIB: u64 = 1024 * GIB;
+        let mk_statvfs = |total: u64, free: u64, fsid: u64| -> [u64; 11] {
+            let blk = 4096u64;
+            [blk, blk, total / blk, free / blk, free / blk, 1_000_000, 900_000, 900_000, fsid, 0, 255]
+        };
+
+        let srv = TestServerHarness::start(vec![], false);
+        {
+            let mut dirs = srv.state.dirs.lock().unwrap();
+            dirs.extend(
+                [
+                    "/Media",
+                    "/Backup",
+                    "/SmallVol",
+                    "/mnt",
+                    "/mnt/ext_drive",
+                    "/@eaDir",
+                    "/#recycle",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            let mut svm = srv.state.statvfs_map.lock().unwrap();
+            // Synology DSM `/dev/md0` root: 7.81 GiB total, 5.90 GiB free
+            svm.insert(String::from("/"), mk_statvfs(8_385_923_645, 6_335_076_762, 1));
+            // Volume 1 (shared by `/Media` & `/Backup`): 16 TiB total, 8 TiB free
+            svm.insert(String::from("/Media"), mk_statvfs(16 * TIB, 8 * TIB, 2));
+            svm.insert(String::from("/Backup"), mk_statvfs(16 * TIB, 8 * TIB, 2));
+            // Volume 2 (`/SmallVol`): 100 GiB total, 40 GiB free
+            svm.insert(String::from("/SmallVol"), mk_statvfs(100 * GIB, 40 * GIB, 3));
+            // Depth-2 external drive under OS-hosted `/mnt`: 4 TiB total, 2 TiB free
+            svm.insert(String::from("/mnt/ext_drive"), mk_statvfs(4 * TIB, 2 * TIB, 4));
+        }
+
+        let backend = Arc::new(SftpBackend::connect(srv.make_config()).unwrap());
+        let vfs = VeloVfs::new(backend.clone(), VeloVfsConfig::default()).unwrap();
+
+        // 1. VFS GetVolumeInfo reports deduplicated multi-volume total (NOT 7.81 GiB / 5.90 GiB!)
+        let vol = vfs.get_volume_info().unwrap();
+        assert_eq!(vol.total_size, 20 * TIB + 100 * GIB);
+        assert_eq!(vol.free_size, 10 * TIB + 40 * GIB);
+
+        let report = vfs.volume_space_report(false).unwrap();
+        assert_eq!(report.volumes.len(), 3);
+        assert_eq!(report.volumes[0].paths, vec!["/Backup", "/Media"]);
+        assert_eq!(report.volumes[1].paths, vec!["/SmallVol"]);
+        assert_eq!(report.volumes[2].paths, vec!["/mnt/ext_drive"]);
+
+        // 2. Zero-byte pre-allocation DiskFull blocking on `/SmallVol` (40 GiB free < 80 GiB file!)
+        let opens_before = srv.state.telemetry.open_calls.load(Ordering::SeqCst);
+        let w_small_huge: Vec<u16> = r"\SmallVol\huge_80gb.mkv".encode_utf16().collect();
+        let p_small_huge = FspPath::from_u16_slice(&w_small_huge);
+        let create_err = vfs
+            .create(
+                &p_small_huge,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    granted_access: 0,
+                    file_attributes: FILE_ATTRIBUTE_NORMAL,
+                    allocation_size: 80 * GIB,
+                    security_descriptor: None,
+                },
+            )
+            .err();
+        assert_eq!(
+            create_err,
+            Some(NtStatus::DISK_FULL),
+            "80 GiB pre-allocation into 40 GiB-free volume must fail immediately with DISK_FULL"
+        );
+        assert_eq!(
+            srv.state.telemetry.open_calls.load(Ordering::SeqCst),
+            opens_before,
+            "rejected create must NOT open or create a remote file"
+        );
+
+        // 3. Windows Explorer pattern: `Create(alloc=0)` -> `SetFileSize(80 GiB, alloc=true)`
+        let w_small_setlen: Vec<u16> = r"\SmallVol\huge_alloc.mkv".encode_utf16().collect();
+        let p_small_setlen = FspPath::from_u16_slice(&w_small_setlen);
+        let (ctx, _) = vfs
+            .create(
+                &p_small_setlen,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    granted_access: 0,
+                    file_attributes: FILE_ATTRIBUTE_NORMAL,
+                    allocation_size: 0,
+                    security_descriptor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            vfs.set_file_size(&ctx, 80 * GIB, true).err(),
+            Some(NtStatus::DISK_FULL),
+            "SetAllocationSize exceeding target volume free space must fail with DISK_FULL at 0 bytes"
+        );
+        vfs.close(ctx);
+
+        // 4. Accidentally dropping 80 GiB straight into OS root `/` (5.90 GiB free) is ALSO blocked!
+        let w_root_huge: Vec<u16> = r"\accidental_root_80gb.iso".encode_utf16().collect();
+        let p_root_huge = FspPath::from_u16_slice(&w_root_huge);
+        assert_eq!(
+            vfs.create(
+                &p_root_huge,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    granted_access: 0,
+                    file_attributes: FILE_ATTRIBUTE_NORMAL,
+                    allocation_size: 80 * GIB,
+                    security_descriptor: None,
+                },
+            )
+            .err(),
+            Some(NtStatus::DISK_FULL),
+            "oversized copy directly into small OS root partition must be blocked"
+        );
+
+        // 5. Same 80 GiB file into `/Media` (8 TiB free!) succeeds with 0 extra statvfs!
+        let w_media_ok: Vec<u16> = r"\Media\movie_80gb.mkv".encode_utf16().collect();
+        let p_media_ok = FspPath::from_u16_slice(&w_media_ok);
+        let (ok_ctx, _) = vfs
+            .create(
+                &p_media_ok,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    granted_access: 0,
+                    file_attributes: FILE_ATTRIBUTE_NORMAL,
+                    allocation_size: 80 * GIB,
+                    security_descriptor: None,
+                },
+            )
+            .unwrap();
+        vfs.close(ok_ctx);
+
+        // 6. Verify `map_sftp_err` maps server-side no-space/quota failures to `BackendError::DiskFull`
+        for msg in [
+            "No space left on device",
+            "Disk full while writing",
+            "Disk quota exceeded",
+        ] {
+            let mapped = map_sftp_err(russh_sftp::client::error::Error::Status(Status {
+                id: 1,
+                status_code: StatusCode::Failure,
+                error_message: msg.to_string(),
+                language_tag: String::from("en"),
+            }));
+            assert_eq!(mapped, BackendError::DiskFull);
+        }
+
+        // 7. Verify fast steady-state refresh issues 0 `readdir` calls and only 1 probe per unique volume
+        {
+            let mut guard = backend.transport.space_state.lock().unwrap();
+            guard.cached_report = None; // simulate 30s TTL expiry while keeping `discovered = true`
+        }
+        let readdir_before = srv.state.telemetry.readdir_calls.load(Ordering::SeqCst);
+        let statvfs_before = srv.state.telemetry.statvfs_calls.load(Ordering::SeqCst);
+        let refreshed = backend.volume_space_report().unwrap();
+        assert_eq!(refreshed.volumes.len(), 3);
+        assert_eq!(
+            srv.state.telemetry.readdir_calls.load(Ordering::SeqCst),
+            readdir_before,
+            "steady-state 30s refresh must perform ZERO readdir calls (protects sleeping HDDs)"
+        );
+        assert!(
+            srv.state.telemetry.statvfs_calls.load(Ordering::SeqCst) - statvfs_before <= 4,
+            "steady-state refresh must only probe unique volume representatives"
         );
     }
 }

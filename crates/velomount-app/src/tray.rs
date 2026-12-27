@@ -16,8 +16,8 @@ use crate::fluent_ui::{
 };
 use crate::i18n::{t, tf};
 use crate::manager::{
-    prompt_manage_profile_locks_modal, prompt_tls_certificate_trust, ActivityLevel, MountManager,
-    MountState, NoticeLevel,
+    prompt_manage_profile_locks_modal, prompt_show_profile_volumes_modal,
+    prompt_tls_certificate_trust, ActivityLevel, MountManager, MountState, NoticeLevel,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::settings_wnd::{
@@ -56,6 +56,7 @@ const IDM_PROFILE_TOGGLE_BASE: usize = 4100;
 const IDM_PROFILE_EXPLORE_BASE: usize = 4500;
 const IDM_PROFILE_REFRESH_CACHE_BASE: usize = 4900;
 const IDM_PROFILE_LOCKS_BASE: usize = 5300;
+const IDM_PROFILE_VOLUMES_BASE: usize = 5700;
 
 pub struct TrayHost {
     pub hwnd: isize,
@@ -351,6 +352,13 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                     )
                     .with_icon(ICON_SYNC),
                 );
+                entries.push(
+                    PopupMenuEntry::item(
+                        IDM_PROFILE_VOLUMES_BASE + idx,
+                        t("tray.menu.volume_info"),
+                    )
+                    .with_icon(ICON_HARD_DRIVE),
+                );
                 if prof.file_lock_enabled {
                     let lock_cnt = st.manager.profile_active_locks(&prof.id).len();
                     entries.push(
@@ -547,7 +555,7 @@ fn handle_tray_command(
                 }
             }
         }
-        id if id >= IDM_PROFILE_LOCKS_BASE => {
+        id if (IDM_PROFILE_LOCKS_BASE..IDM_PROFILE_VOLUMES_BASE).contains(&id) => {
             let idx = id - IDM_PROFILE_LOCKS_BASE;
             if let Some((prof, MountState::Mounted { .. })) = snap.get(idx) {
                 let _ = prompt_manage_profile_locks_modal(
@@ -555,6 +563,18 @@ fn handle_tray_command(
                     &st.manager,
                     &prof.id,
                     &prof.name,
+                );
+            }
+        }
+        id if id >= IDM_PROFILE_VOLUMES_BASE => {
+            let idx = id - IDM_PROFILE_VOLUMES_BASE;
+            if let Some((prof, MountState::Mounted { drive })) = snap.get(idx) {
+                prompt_show_profile_volumes_modal(
+                    settings_window_hwnd(),
+                    &st.manager,
+                    &prof.id,
+                    &prof.name,
+                    drive,
                 );
             }
         }

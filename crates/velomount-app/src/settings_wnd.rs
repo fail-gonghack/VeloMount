@@ -50,9 +50,10 @@ use crate::i18n::{current_preference, current_selector_label, language_menu_opti
 use crate::manager::{
     clean_user_path, extract_tls_host_port, file_looks_like_private_key, format_human_bytes,
     format_human_rate, has_saved_tls_trust, is_promptable_tls_rejection,
-    prompt_manage_profile_locks_modal, prompt_tls_certificate_trust, reset_saved_tls_trust,
-    show_tls_downgrade_blocked_alert, show_tls_expired_alert, test_profile_connection_detailed,
-    ActivityLevel, ConnectFailure, ConnectionTestReport, MountManager, MountState,
+    prompt_manage_profile_locks_modal, prompt_show_profile_volumes_modal,
+    prompt_tls_certificate_trust, reset_saved_tls_trust, show_tls_downgrade_blocked_alert,
+    show_tls_expired_alert, test_profile_connection_detailed, ActivityLevel, ConnectFailure,
+    ConnectionTestReport, MountManager, MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -4489,8 +4490,8 @@ impl SettingsState {
 
         // Menu IDs:
         // 1: Open in Explorer, 2: Connect/Disconnect, 3: Refresh Cache, 4: Manage Locks,
-        // 5: Settings, 6: Duplicate, 7: Move Up, 8: Move Down, 9: Delete
-        let mut entries = Vec::with_capacity(12);
+        // 5: Settings, 6: Duplicate, 7: Move Up, 8: Move Down, 9: Delete, 10: Volume Capacity
+        let mut entries = Vec::with_capacity(13);
         if let MountState::Mounted { ref drive } = st {
             entries.push(
                 PopupMenuEntry::item(
@@ -4505,6 +4506,9 @@ impl SettingsState {
             entries.push(PopupMenuEntry::Separator);
             entries.push(
                 PopupMenuEntry::item(3, t("dash.ctx.refresh_cache")).with_icon(ICON_SYNC),
+            );
+            entries.push(
+                PopupMenuEntry::item(10, t("dash.ctx.volume_info")).with_icon(ICON_HARD_DRIVE),
             );
             if prof.file_lock_enabled {
                 let lock_cnt = self.manager.profile_active_locks(&prof.id).len();
@@ -4582,6 +4586,17 @@ impl SettingsState {
                             ],
                         ),
                         6,
+                    );
+                }
+            }
+            10 => {
+                if let Some(drv) = st.mounted_drive() {
+                    prompt_show_profile_volumes_modal(
+                        hwnd,
+                        &self.manager,
+                        &prof.id,
+                        &prof.name,
+                        drv,
                     );
                 }
             }

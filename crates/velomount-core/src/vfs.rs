@@ -17,7 +17,8 @@ use winfsp_dl::{
 };
 
 use crate::backend::{
-    BackendError, BackendResult, EntryKind, RemoteMetadata, StorageBackend, WriteStrategy,
+    BackendError, BackendResult, EntryKind, RemoteMetadata, StorageBackend, VolumeSpaceReport,
+    WriteStrategy,
 };
 use crate::chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 use crate::concurrency::IoSemaphore;
@@ -370,11 +371,21 @@ impl<B: StorageBackend> VeloVfs<B> {
     }
 
     /// Clears all cached metadata, directory listings, negative lookups, read chunks,
-    /// and cached peer lock observations without disturbing in-progress staged uploads or owned locks.
+    /// volume space discovery cache, and cached peer lock observations without disturbing
+    /// in-progress staged uploads or owned locks.
     pub fn clear_caches(&self) {
         self.meta_cache.clear_all();
         self.chunk_cache.clear_all();
         self.file_lock.clear_peer_cache();
+        self.backend.invalidate_space_cache();
+    }
+
+    /// Queries volume capacity and per-volume breakdown (optionally forcing a fresh discovery/probe).
+    pub fn volume_space_report(&self, force_refresh: bool) -> BackendResult<VolumeSpaceReport> {
+        if force_refresh {
+            self.backend.invalidate_space_cache();
+        }
+        self.backend.volume_space_report()
     }
 
     pub fn backend(&self) -> &Arc<B> {
@@ -784,7 +795,12 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             ));
         }
 
-        // Creating a regular file
+        // Creating a regular file: verify per-volume free space upfront if caller pre-declares size
+        if req.allocation_size > 0 {
+            self.backend
+                .check_write_space_for_path(&target_canonical, req.allocation_size)
+                .map_err(|e| e.to_ntstatus())?;
+        }
         let (node, staged_counted) = match &self.staging {
             None => {
                 let md = self
@@ -947,7 +963,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         context: &Self::FileContext,
         file_attributes: u32,
         replace_file_attributes: bool,
-        _allocation_size: u64,
+        allocation_size: u64,
     ) -> FspResult<FileInfo> {
         if self.read_only {
             return Err(NtStatus::MEDIA_WRITE_PROTECTED);
@@ -963,6 +979,12 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         let cur_attrs = self.effective_attributes(context.file_id, &canonical, &current_node.metadata);
         if (cur_attrs & FILE_ATTRIBUTE_READONLY) != 0 {
             return Err(NtStatus::ACCESS_DENIED);
+        }
+        let extra_alloc = allocation_size.saturating_sub(current_node.metadata.size);
+        if extra_alloc > 0 {
+            self.backend
+                .check_write_space_for_path(&canonical, extra_alloc)
+                .map_err(|e| e.to_ntstatus())?;
         }
         self.ensure_write_lock_for_handle(context, &canonical)?;
 
@@ -1392,6 +1414,16 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
         let current_info = self.effective_file_info(&current_node);
+
+        // Pre-validate per-volume free space on size growth BEFORE skipping allocation-only
+        // no-ops so Windows Explorer's `SetAllocationSize` / `SetEndOfFile` blocks oversized
+        // single-file copies at 0 bytes on multi-volume NAS mounts.
+        if new_size > current_info.file_size {
+            let extra = new_size - current_info.file_size;
+            self.backend
+                .check_write_space_for_path(&canonical, extra)
+                .map_err(|e| e.to_ntstatus())?;
+        }
 
         // Allocation-only growth does not change logical EOF (`file_size`), and setting
         // `file_size` to its already-current value is a pure no-op (avoids redundant remote

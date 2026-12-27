@@ -69,7 +69,8 @@ pub use update::{
 pub use backend::{
     system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind,
     InstrumentedBackend, LocalBackend, NativeLockOutcome, RemoteEntry, RemoteLockInfo,
-    RemoteMetadata, StorageBackend, TlsCertRejection, TlsRejectKind, WriteStrategy,
+    RemoteMetadata, StorageBackend, TlsCertRejection, TlsRejectKind, VolumeSpaceEntry,
+    VolumeSpaceReport, WriteStrategy,
 };
 pub use chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 pub use concurrency::{IoSemaphore, SemaphorePermit};

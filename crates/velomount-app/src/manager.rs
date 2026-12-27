@@ -23,7 +23,7 @@ use velomount_core::{
     RefreshTokenRotatedHook, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig,
     StagingConfig, StorageBackend, TlsCertPolicy, TlsCertRejection, TlsRejectKind,
     UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs, VeloVfsConfig,
-    VfsTransferSnapshot, WriteStrategy,
+    VfsTransferSnapshot, VolumeSpaceReport, WriteStrategy,
 };
 
 use crate::about_wnd::{
@@ -67,11 +67,13 @@ pub struct ActivityLogEntry {
     pub message: String,
 }
 
-/// Formats a byte count into a concise human-readable label (`"420 B"`, `"32.0 KB"`, `"4.2 MB"`, `"1.85 GB"`).
+/// Formats a byte count into a concise human-readable label (`"420 B"`, `"32.0 KB"`, `"4.2 MB"`, `"1.85 GB"`, `"7.50 TB"`).
 pub fn format_human_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    const PB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")
@@ -79,9 +81,132 @@ pub fn format_human_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else if b < GB {
         format!("{:.1} MB", b / MB)
-    } else {
+    } else if b < TB {
         format!("{:.2} GB", b / GB)
+    } else if b < PB {
+        format!("{:.2} TB", b / TB)
+    } else {
+        format!("{:.2} PB", b / PB)
     }
+}
+
+fn used_percent(total_bytes: u64, free_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let used = total_bytes.saturating_sub(free_bytes.min(total_bytes));
+    ((used as f64 / total_bytes as f64) * 100.0).round() as u64
+}
+
+fn format_volume_paths_label(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::from("/");
+    }
+    if paths.len() <= 3 {
+        paths.join(", ")
+    } else {
+        let head = paths[..2].join(", ");
+        let more = (paths.len() - 2).to_string();
+        tf("vol.paths_more", &[("head", head.as_str()), ("more", more.as_str())])
+    }
+}
+
+/// Formats a `VolumeSpaceReport` as an appendable suffix for the Connection Test result dialog.
+pub fn format_volume_space_for_conn_dialog(report: &VolumeSpaceReport) -> String {
+    if report.volumes.is_empty() {
+        return String::new();
+    }
+    let total_s = format_human_bytes(report.summary.total_bytes);
+    let free_s = format_human_bytes(report.summary.free_bytes);
+    let pct_s = used_percent(report.summary.total_bytes, report.summary.free_bytes).to_string();
+    if report.volumes.len() == 1 {
+        return tf(
+            "vol.conn_single_line",
+            &[
+                ("free", free_s.as_str()),
+                ("total", total_s.as_str()),
+                ("pct", pct_s.as_str()),
+            ],
+        );
+    }
+
+    let count_s = report.volumes.len().to_string();
+    let mut out = tf(
+        "vol.conn_multi_header",
+        &[
+            ("count", count_s.as_str()),
+            ("free", free_s.as_str()),
+            ("total", total_s.as_str()),
+        ],
+    );
+    for vol in &report.volumes {
+        let paths_s = format_volume_paths_label(&vol.paths);
+        let vf = format_human_bytes(vol.free_bytes);
+        let vt = format_human_bytes(vol.total_bytes);
+        let vp = used_percent(vol.total_bytes, vol.free_bytes).to_string();
+        out.push_str("\n   ");
+        out.push_str(&tf(
+            "vol.entry_line",
+            &[
+                ("paths", paths_s.as_str()),
+                ("free", vf.as_str()),
+                ("total", vt.as_str()),
+                ("pct", vp.as_str()),
+            ],
+        ));
+    }
+    out
+}
+
+/// Formats a `VolumeSpaceReport` for the on-demand "Volume Capacity" modal dialog.
+pub fn format_volume_space_modal_body(report: &VolumeSpaceReport) -> String {
+    if report.volumes.is_empty() {
+        return String::from(t("vol.virtual_quota"));
+    }
+    let total_s = format_human_bytes(report.summary.total_bytes);
+    let free_s = format_human_bytes(report.summary.free_bytes);
+    let pct_s = used_percent(report.summary.total_bytes, report.summary.free_bytes).to_string();
+    if report.volumes.len() == 1 {
+        return tf(
+            "vol.single_summary",
+            &[
+                ("free", free_s.as_str()),
+                ("total", total_s.as_str()),
+                ("pct", pct_s.as_str()),
+            ],
+        );
+    }
+
+    let count_s = report.volumes.len().to_string();
+    let mut lines = Vec::with_capacity(report.volumes.len() + 3);
+    lines.push(tf(
+        "vol.multi_header",
+        &[
+            ("count", count_s.as_str()),
+            ("free", free_s.as_str()),
+            ("total", total_s.as_str()),
+            ("pct", pct_s.as_str()),
+        ],
+    ));
+    lines.push(String::new());
+    for vol in &report.volumes {
+        let paths_s = format_volume_paths_label(&vol.paths);
+        let vf = format_human_bytes(vol.free_bytes);
+        let vt = format_human_bytes(vol.total_bytes);
+        let vp = used_percent(vol.total_bytes, vol.free_bytes).to_string();
+        lines.push(tf(
+            "vol.entry_line",
+            &[
+                ("paths", paths_s.as_str()),
+                ("free", vf.as_str()),
+                ("total", vt.as_str()),
+                ("pct", vp.as_str()),
+            ],
+        ));
+    }
+    lines.push(String::new());
+    lines.push(String::from(t("vol.multi_hint")));
+    lines.join("\n")
 }
 
 /// Formats a byte-per-second throughput rate (`"64 KB/s"`, `"18.4 MB/s"`, `"1.12 GB/s"`).
@@ -532,6 +657,7 @@ trait ActiveMountHandle: Send {
     fn active_locks(&self) -> Vec<LockSnapshotEntry>;
     fn pending_uploads(&self) -> usize;
     fn transfer_snapshot(&self) -> VfsTransferSnapshot;
+    fn volume_space_report(&self, force_refresh: bool) -> Result<VolumeSpaceReport, String>;
     fn force_unlock_all(&self) -> usize;
     fn flush_and_unmount(&mut self);
 }
@@ -558,6 +684,13 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
 
     fn transfer_snapshot(&self) -> VfsTransferSnapshot {
         self.host.fs().transfer_snapshot()
+    }
+
+    fn volume_space_report(&self, force_refresh: bool) -> Result<VolumeSpaceReport, String> {
+        self.host
+            .fs()
+            .volume_space_report(force_refresh)
+            .map_err(|e| e.to_string())
     }
 
     fn force_unlock_all(&self) -> usize {
@@ -1874,6 +2007,19 @@ impl MountManager {
             .map(|h| h.transfer_snapshot())
     }
 
+    /// Queries the live volume capacity breakdown for an actively mounted profile.
+    pub fn profile_volume_space_report(
+        &self,
+        profile_id: &str,
+        force_refresh: bool,
+    ) -> Result<VolumeSpaceReport, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.active_hosts.get(profile_id) {
+            Some(h) => h.volume_space_report(force_refresh),
+            None => Err(String::from("drive is not mounted")),
+        }
+    }
+
     /// Returns total background staged uploads queued/in-flight across all mounted drives.
     pub fn total_pending_uploads(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1945,6 +2091,37 @@ impl MountManager {
             cache.shutdown();
         }
         self.post_ui_update();
+    }
+}
+
+/// Displays the localized per-volume storage capacity breakdown modal for an actively mounted
+/// drive (shared between the System Tray menu and the Dashboard card context menu).
+pub fn prompt_show_profile_volumes_modal(
+    owner_hwnd: isize,
+    manager: &MountManager,
+    profile_id: &str,
+    profile_name: &str,
+    drive: &str,
+) {
+    let title_w = to_wide(&tf(
+        "vol.modal_title",
+        &[("name", profile_name), ("drive", drive)],
+    ));
+    let (body, icon_flag) = match manager.profile_volume_space_report(profile_id, false) {
+        Ok(report) => (format_volume_space_modal_body(&report), MB_ICONINFORMATION),
+        Err(err) => (
+            tf("vol.query_failed", &[("error", err.as_str())]),
+            MB_ICONWARNING,
+        ),
+    };
+    let body_w = to_wide(&body);
+    unsafe {
+        MessageBoxW(
+            owner_hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | icon_flag,
+        );
     }
 }
 
@@ -2766,7 +2943,11 @@ pub fn test_profile_connection_detailed(
                     &[("root", remote_root)],
                 )));
             }
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let cipher = backend
                 .negotiated_cipher()
                 .unwrap_or_else(|| String::from(t("common.unknown")));
@@ -2779,15 +2960,19 @@ pub fn test_profile_connection_detailed(
                     "conn.sftp_summary",
                     &[("cipher", cipher.as_str()), ("ms", ms.as_str())],
                 ),
-                dialog_body: tf(
-                    "conn.sftp_dialog",
-                    &[
-                        ("cipher", cipher.as_str()),
-                        ("host", prof.sftp_host.trim()),
-                        ("port", port_str.as_str()),
-                        ("root", remote_root),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.sftp_dialog",
+                        &[
+                            ("cipher", cipher.as_str()),
+                            ("host", prof.sftp_host.trim()),
+                            ("port", port_str.as_str()),
+                            ("root", remote_root),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }
@@ -2809,7 +2994,11 @@ pub fn test_profile_connection_detailed(
                     &[("root", remote_root)],
                 )));
             }
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             drop(backend);
 
@@ -2818,14 +3007,18 @@ pub fn test_profile_connection_detailed(
                     "conn.cloud_summary",
                     &[("proto", "OneDrive"), ("ms", ms.as_str()), ("tls", "")],
                 ),
-                dialog_body: tf(
-                    "conn.cloud_dialog",
-                    &[
-                        ("proto", "OneDrive"),
-                        ("target", "Microsoft OneDrive (Graph API)"),
-                        ("root", remote_root),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.cloud_dialog",
+                        &[
+                            ("proto", "OneDrive"),
+                            ("target", "Microsoft OneDrive (Graph API)"),
+                            ("root", remote_root),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }
@@ -2847,7 +3040,11 @@ pub fn test_profile_connection_detailed(
                     &[("root", remote_root)],
                 )));
             }
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             drop(backend);
 
@@ -2856,14 +3053,18 @@ pub fn test_profile_connection_detailed(
                     "conn.cloud_summary",
                     &[("proto", "Dropbox"), ("ms", ms.as_str()), ("tls", "")],
                 ),
-                dialog_body: tf(
-                    "conn.cloud_dialog",
-                    &[
-                        ("proto", "Dropbox"),
-                        ("target", "Dropbox (API v2)"),
-                        ("root", remote_root),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.cloud_dialog",
+                        &[
+                            ("proto", "Dropbox"),
+                            ("target", "Dropbox (API v2)"),
+                            ("root", remote_root),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }
@@ -2984,7 +3185,11 @@ pub fn test_profile_connection_detailed(
                     "SMB2/3"
                 }
             };
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             let port_str = prof.smb_port.max(1).to_string();
             drop(backend);
@@ -2993,16 +3198,20 @@ pub fn test_profile_connection_detailed(
                     "conn.smb_summary",
                     &[("dialect", dialect), ("ms", ms.as_str())],
                 ),
-                dialog_body: tf(
-                    "conn.smb_dialog",
-                    &[
-                        ("dialect", dialect),
-                        ("host", prof.smb_host.trim()),
-                        ("port", port_str.as_str()),
-                        ("share", prof.smb_share.trim()),
-                        ("root", remote_root),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.smb_dialog",
+                        &[
+                            ("dialect", dialect),
+                            ("host", prof.smb_host.trim()),
+                            ("port", port_str.as_str()),
+                            ("share", prof.smb_share.trim()),
+                            ("root", remote_root),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }
@@ -3013,7 +3222,11 @@ pub fn test_profile_connection_detailed(
                 let err = e.to_string();
                 ConnectFailure::plain(tf("err.nfs_connect_failed", &[("error", err.as_str())]))
             })?;
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let ms = started.elapsed().as_millis().to_string();
             let port_str = prof.nfs_port.max(1).to_string();
             let uid_str = prof.nfs_uid.to_string();
@@ -3024,16 +3237,20 @@ pub fn test_profile_connection_detailed(
                     "conn.nfs_summary",
                     &[("root", remote_root), ("ms", ms.as_str())],
                 ),
-                dialog_body: tf(
-                    "conn.nfs_dialog",
-                    &[
-                        ("host", prof.nfs_host.trim()),
-                        ("port", port_str.as_str()),
-                        ("root", remote_root),
-                        ("uid", uid_str.as_str()),
-                        ("gid", gid_str.as_str()),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.nfs_dialog",
+                        &[
+                            ("host", prof.nfs_host.trim()),
+                            ("port", port_str.as_str()),
+                            ("root", remote_root),
+                            ("uid", uid_str.as_str()),
+                            ("gid", gid_str.as_str()),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }
@@ -3600,5 +3817,58 @@ mod tests {
         // Verify persistent per-profile staging dir sanitizes path traversal
         let sd = profile_staging_dir("../evil/prof_1");
         assert!(sd.ends_with("evilprof_1"));
+    }
+
+    #[test]
+    fn format_human_bytes_and_volume_space_report_formatting_handle_tb_and_multivolume() {
+        use velomount_core::{BackendSpace, VolumeSpaceEntry};
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev = crate::i18n::current_preference();
+        const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+        const PIB: u64 = 1024 * TIB;
+
+        assert_eq!(format_human_bytes(7 * TIB + 512 * 1024 * 1024 * 1024), "7.50 TB");
+        assert_eq!(format_human_bytes(PIB), "1.00 PB");
+
+        let report = VolumeSpaceReport {
+            summary: BackendSpace {
+                total_bytes: 30 * TIB,
+                free_bytes: 12 * TIB,
+            },
+            volumes: vec![
+                VolumeSpaceEntry {
+                    paths: vec![
+                        String::from("/Backup"),
+                        String::from("/Media"),
+                        String::from("/Photo"),
+                        String::from("/homes"),
+                    ],
+                    total_bytes: 16 * TIB,
+                    free_bytes: 8 * TIB,
+                },
+                VolumeSpaceEntry {
+                    paths: vec![String::from("/Archive")],
+                    total_bytes: 14 * TIB,
+                    free_bytes: 4 * TIB,
+                },
+            ],
+        };
+
+        crate::i18n::set_language_preference("ko");
+        let ko_modal = format_volume_space_modal_body(&report);
+        assert!(ko_modal.contains("탐지된 볼륨 2개"));
+        assert!(ko_modal.contains("12.00 TB"));
+        assert!(ko_modal.contains("30.00 TB"));
+        assert!(ko_modal.contains("/Backup, /Media 외 2개 폴더"));
+        let ko_conn = format_volume_space_for_conn_dialog(&report);
+        assert!(ko_conn.contains("인식된 볼륨 2개"));
+
+        crate::i18n::set_language_preference("en");
+        let en_modal = format_volume_space_modal_body(&report);
+        assert!(en_modal.contains("Detected 2 volumes"));
+        assert!(en_modal.contains("/Backup, /Media (+2 more)"));
+
+        crate::i18n::set_language_preference(&prev);
     }
 }

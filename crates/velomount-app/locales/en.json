@@ -599,5 +599,18 @@
   "tray.shutdown_block_reason": "Uploading {count} file(s) to remote storage — waiting to prevent data loss.",
   "notice.crash_recovery_title": "VeloMount — Interrupted Uploads Rescued",
   "notice.crash_recovery_body": "[{name}] {count} file(s) from a previous unexpected shutdown were safely moved to a recovery folder. Click to open it.",
-  "alog.ev.crash_recovery": "Rescued {count} interrupted upload file(s) into '{dir}'"
+  "alog.ev.crash_recovery": "Rescued {count} interrupted upload file(s) into '{dir}'",
+
+  "tray.menu.volume_info": "   └ Volume Capacity...",
+  "dash.ctx.volume_info": "Volume Capacity...",
+  "vol.modal_title": "Volume Capacity — {name} ({drive})",
+  "vol.virtual_quota": "This remote server does not report disk capacity (using virtual quota).",
+  "vol.single_summary": "• Available: {free} / {total} total ({pct}% used)",
+  "vol.multi_header": "Detected {count} volumes — Total {free} free / {total} ({pct}% used)",
+  "vol.entry_line": "• {paths}  —  {free} free / {total} ({pct}% used)",
+  "vol.paths_more": "{head} (+{more} more)",
+  "vol.multi_hint": "After plugging in a new drive/volume on the NAS, click 'Refresh Cache' to re-scan.",
+  "vol.conn_single_line": "\n• Detected capacity: {free} free / {total} total ({pct}% used)",
+  "vol.conn_multi_header": "\n• Detected {count} volumes (Total {free} free / {total}):",
+  "vol.query_failed": "Failed to query volume capacity: {error}"
 }

@@ -118,12 +118,32 @@ pub struct BackendSpace {
 
 impl Default for BackendSpace {
     fn default() -> Self {
-        // Default virtual quota (1 TiB total, 512 GiB free) for remotes that do not report space.
+        // Default virtual quota (1 PiB total, 1 PiB free) for remotes that do not report space
+        // so Windows Explorer does not falsely block large transfers before starting.
+        const ONE_PIB: u64 = 1u64 << 50;
         Self {
-            total_bytes: 1024 * 1024 * 1024 * 1024,
-            free_bytes: 512 * 1024 * 1024 * 1024,
+            total_bytes: ONE_PIB,
+            free_bytes: ONE_PIB,
         }
     }
+}
+
+/// Capacity snapshot for an individual mounted storage volume or share group discovered
+/// under a backend root (for example, distinct RAID volumes on a multi-bay SFTP NAS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSpaceEntry {
+    /// Representative VFS-relative path(s) mapped to this physical volume (e.g. `["/Media", "/Backup"]`).
+    pub paths: Vec<String>,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Aggregated volume capacity alongside per-volume breakdown (when supported by the backend).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSpaceReport {
+    pub summary: BackendSpace,
+    /// Distinct physical volumes contributing to `summary`. Empty when only a virtual fallback quota is used.
+    pub volumes: Vec<VolumeSpaceEntry>,
 }
 
 /// Categorized reason why a server TLS certificate failed verification.
@@ -288,6 +308,38 @@ pub trait StorageBackend: Send + Sync + 'static {
     fn space_info(&self) -> BackendResult<BackendSpace> {
         Ok(BackendSpace::default())
     }
+
+    /// Queries volume capacity along with per-volume breakdown for multi-volume roots
+    /// (such as SFTP NAS roots containing multiple mounted RAID volumes).
+    fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        let summary = self.space_info()?;
+        let default_space = BackendSpace::default();
+        let volumes = if summary == default_space {
+            Vec::new()
+        } else {
+            vec![VolumeSpaceEntry {
+                paths: vec![String::from("/")],
+                total_bytes: summary.total_bytes,
+                free_bytes: summary.free_bytes,
+            }]
+        };
+        Ok(VolumeSpaceReport { summary, volumes })
+    }
+
+    /// Optional pre-allocation check verifying whether the specific underlying volume hosting
+    /// `rel_path` has enough free space for `additional_bytes` before any file payload is sent.
+    ///
+    /// Returns `Err(BackendError::DiskFull)` if the target volume definitely lacks space.
+    fn check_write_space_for_path(
+        &self,
+        _rel_path: &str,
+        _additional_bytes: u64,
+    ) -> BackendResult<()> {
+        Ok(())
+    }
+
+    /// Clears any cached volume space / sub-mount discovery state (e.g. on user cache refresh).
+    fn invalidate_space_cache(&self) {}
 
     /// Queries metadata for a single path (`"/"` for root).
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata>;
@@ -836,6 +888,23 @@ impl<B: StorageBackend> StorageBackend for InstrumentedBackend<B> {
 
     fn space_info(&self) -> BackendResult<BackendSpace> {
         self.inner.space_info()
+    }
+
+    fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        self.inner.volume_space_report()
+    }
+
+    fn check_write_space_for_path(
+        &self,
+        rel_path: &str,
+        additional_bytes: u64,
+    ) -> BackendResult<()> {
+        self.inner
+            .check_write_space_for_path(rel_path, additional_bytes)
+    }
+
+    fn invalidate_space_cache(&self) {
+        self.inner.invalidate_space_cache();
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
