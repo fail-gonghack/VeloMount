@@ -133,8 +133,12 @@ pub enum TlsRejectKind {
     /// to prompt the user with the SHA-256 fingerprint before trusting.
     UntrustedNew,
     /// Host previously succeeded via trusted OS public roots (`WEBPKI` marker), but now presented
-    /// an untrusted/self-signed certificate (strong MITM downgrade indicator).
+    /// a different untrusted/self-signed certificate (strong MITM downgrade indicator).
     WebPkiDowngrade,
+    /// Host previously succeeded via trusted OS public roots (`WEBPKI` marker with recorded leaf
+    /// digest), and just presented the **exact same leaf certificate** which has now expired
+    /// (e.g. failed Let's Encrypt auto-renewal on a NAS) — distinct from a MITM downgrade.
+    WebPkiCertExpired,
     /// Server leaf certificate SHA-256 fingerprint changed from a previously pinned value.
     FingerprintChanged { expected_sha256: String },
     /// Strict `SystemRoots` mode rejected the certificate.
@@ -214,6 +218,11 @@ impl fmt::Display for BackendError {
                 TlsRejectKind::WebPkiDowngrade => write!(
                     f,
                     "TLS downgrade blocked for {}:{} — host previously used a trusted public CA certificate, got {}",
+                    rej.host, rej.port, rej.actual_sha256
+                ),
+                TlsRejectKind::WebPkiCertExpired => write!(
+                    f,
+                    "TLS certificate expired for {}:{} — previously verified public CA certificate ({}) has expired",
                     rej.host, rej.port, rej.actual_sha256
                 ),
                 TlsRejectKind::FingerprintChanged { expected_sha256 } => write!(

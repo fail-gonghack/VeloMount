@@ -327,7 +327,7 @@ impl LanTlsServerVerifier {
         }
     }
 
-    fn verify_against_policy(&self, leaf_der: &[u8]) -> Result<(), String> {
+    fn verify_against_policy(&self, leaf_der: &[u8], webpki_expired: bool) -> Result<(), String> {
         let actual = cert_sha256_digest(leaf_der);
         match &self.policy {
             TlsCertPolicy::SystemRoots => {
@@ -365,7 +365,14 @@ impl LanTlsServerVerifier {
                 }
             }
             TlsCertPolicy::InteractiveTofu { path } => {
-                match check_known_tls_cert_store(path, &self.host, self.port, &actual, false) {
+                match check_known_tls_cert_store(
+                    path,
+                    &self.host,
+                    self.port,
+                    &actual,
+                    false,
+                    webpki_expired,
+                ) {
                     Ok(()) => {
                         self.peer_slot.clear_rejection();
                         self.peer_slot.enforce_and_record(actual)
@@ -378,7 +385,14 @@ impl LanTlsServerVerifier {
                 }
             }
             TlsCertPolicy::TrustOnFirstUse { path } => {
-                match check_known_tls_cert_store(path, &self.host, self.port, &actual, true) {
+                match check_known_tls_cert_store(
+                    path,
+                    &self.host,
+                    self.port,
+                    &actual,
+                    true,
+                    webpki_expired,
+                ) {
                     Ok(()) => {
                         self.peer_slot.clear_rejection();
                         self.peer_slot.enforce_and_record(actual)
@@ -404,23 +418,32 @@ impl ServerCertVerifier for LanTlsServerVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         // For SystemRoots, InteractiveTofu, and TrustOnFirstUse, try standard WebPKI validation first
+        let mut webpki_expired = false;
         if !matches!(self.policy, TlsCertPolicy::PinSha256(_)) {
             if let Some(ref wp) = self.webpki {
-                if wp
-                    .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-                    .is_ok()
-                {
-                    let digest = cert_sha256_digest(end_entity.as_ref());
-                    self.peer_slot.clear_rejection();
-                    self.peer_slot
-                        .enforce_and_record(digest)
-                        .map_err(|_| TlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure))?;
-                    if let TlsCertPolicy::InteractiveTofu { path }
-                    | TlsCertPolicy::TrustOnFirstUse { path } = &self.policy
-                    {
-                        let _ = record_webpki_marker_if_absent(path, &self.host, self.port);
+                match wp.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+                    Ok(_) => {
+                        let digest = cert_sha256_digest(end_entity.as_ref());
+                        self.peer_slot.clear_rejection();
+                        self.peer_slot
+                            .enforce_and_record(digest)
+                            .map_err(|_| TlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure))?;
+                        if let TlsCertPolicy::InteractiveTofu { path }
+                        | TlsCertPolicy::TrustOnFirstUse { path } = &self.policy
+                        {
+                            let _ = record_webpki_marker_with_digest(
+                                path,
+                                &self.host,
+                                self.port,
+                                &digest,
+                            );
+                        }
+                        return Ok(ServerCertVerified::assertion());
                     }
-                    return Ok(ServerCertVerified::assertion());
+                    Err(TlsError::InvalidCertificate(CertificateError::Expired)) => {
+                        webpki_expired = true;
+                    }
+                    Err(_) => {}
                 }
             }
             if matches!(self.policy, TlsCertPolicy::SystemRoots) {
@@ -433,7 +456,7 @@ impl ServerCertVerifier for LanTlsServerVerifier {
             }
         }
 
-        self.verify_against_policy(end_entity.as_ref())
+        self.verify_against_policy(end_entity.as_ref(), webpki_expired)
             .map(|()| ServerCertVerified::assertion())
             .map_err(|reason| {
                 eprintln!("[velomount-tls] rejected server certificate: {reason}");
@@ -483,7 +506,7 @@ fn tls_store_file_lock() -> &'static Mutex<()> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum StoredTlsEntry {
-    WebPkiOnly,
+    WebPkiOnly { last_digest: Option<[u8; 32]> },
     Pinned([u8; 32]),
     Corrupt,
 }
@@ -508,7 +531,8 @@ fn lookup_tls_store_entry_locked(path: &Path, token: &str) -> Result<Option<Stor
         };
         if host_tok.eq_ignore_ascii_case(token) {
             if fp_tok.eq_ignore_ascii_case(WEBPKI_MARKER_TOKEN) {
-                return Ok(Some(StoredTlsEntry::WebPkiOnly));
+                let last_digest = parts.next().and_then(parse_sha256_pin_bytes);
+                return Ok(Some(StoredTlsEntry::WebPkiOnly { last_digest }));
             }
             return match parse_sha256_pin_bytes(fp_tok) {
                 Some(stored) => Ok(Some(StoredTlsEntry::Pinned(stored))),
@@ -525,6 +549,7 @@ fn check_known_tls_cert_store(
     port: u16,
     actual: &[u8; 32],
     auto_record_new: bool,
+    webpki_expired: bool,
 ) -> Result<(), (TlsRejectKind, String)> {
     let _guard = tls_store_file_lock()
         .lock()
@@ -534,7 +559,16 @@ fn check_known_tls_cert_store(
     match lookup_tls_store_entry_locked(path, &token)
         .map_err(|e| (TlsRejectKind::SystemRootsRejected, e))?
     {
-        Some(StoredTlsEntry::WebPkiOnly) => {
+        Some(StoredTlsEntry::WebPkiOnly { last_digest }) => {
+            if webpki_expired && last_digest.is_some_and(|d| ct_eq_32(&d, actual)) {
+                return Err((
+                    TlsRejectKind::WebPkiCertExpired,
+                    format!(
+                        "TLS certificate EXPIRED for {token}: same certificate previously verified by public CA ({}) has expired",
+                        format_sha256_fingerprint(actual)
+                    ),
+                ));
+            }
             return Err((
                 TlsRejectKind::WebPkiDowngrade,
                 format!(
@@ -602,6 +636,64 @@ fn append_tls_store_line_locked(path: &Path, token: &str, value: &str) -> Result
     Ok(())
 }
 
+fn rewrite_tls_store_entry_locked(
+    path: &Path,
+    token: &str,
+    replacement_value: Option<&str>,
+) -> Result<bool, String> {
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut removed_any = false;
+    if path.exists() {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading TLS TOFU store '{}': {e}", path.display()))?;
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            let same_host = !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && trimmed
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(token));
+            if same_host {
+                removed_any = true;
+            } else {
+                kept_lines.push(raw_line.to_string());
+            }
+        }
+    }
+    if let Some(val) = replacement_value {
+        kept_lines.push(format!("{token} {val}"));
+    } else if !removed_any {
+        return Ok(false);
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed creating TLS TOFU directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let mut body = kept_lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp_path, body.as_bytes())
+        .map_err(|e| format!("failed writing temp TLS TOFU store '{}': {e}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, body.as_bytes())
+            .map_err(|e| format!("failed updating TLS TOFU store '{}': {e}", path.display()))?;
+    }
+    Ok(removed_any)
+}
+
 /// Records `[host]:port WEBPKI` in `path` if no entry exists yet for `(host, port)`,
 /// preventing future silent or interactive downgrades from a public CA certificate to a
 /// self-signed MITM certificate on untrusted networks.
@@ -614,6 +706,54 @@ pub fn record_webpki_marker_if_absent(path: &Path, host: &str, port: u16) -> Res
         return Ok(());
     }
     append_tls_store_line_locked(path, &token, WEBPKI_MARKER_TOKEN)
+}
+
+/// Records `[host]:port WEBPKI SHA256:<digest>` when no entry exists yet, or refreshes the last
+/// verified public leaf digest on an existing `WEBPKI` marker (e.g. after normal Let's Encrypt
+/// renewal) so expired-cert errors can be cleanly distinguished from MITM certificate swaps.
+pub fn record_webpki_marker_with_digest(
+    path: &Path,
+    host: &str,
+    port: u16,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    let _guard = tls_store_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let token = format_tls_endpoint_token(host, port);
+    let val = format!("{WEBPKI_MARKER_TOKEN} {}", format_sha256_fingerprint(digest));
+    match lookup_tls_store_entry_locked(path, &token)? {
+        None => append_tls_store_line_locked(path, &token, &val),
+        Some(StoredTlsEntry::WebPkiOnly { last_digest }) => {
+            if last_digest.is_some_and(|d| ct_eq_32(&d, digest)) {
+                return Ok(());
+            }
+            let _ = rewrite_tls_store_entry_locked(path, &token, Some(&val))?;
+            Ok(())
+        }
+        Some(StoredTlsEntry::Pinned(_)) | Some(StoredTlsEntry::Corrupt) => Ok(()),
+    }
+}
+
+/// Returns `true` if `path` currently holds a saved TLS trust entry (`WEBPKI` or pinned SHA-256)
+/// for `(host, port)`.
+pub fn has_known_tls_entry(path: &Path, host: &str, port: u16) -> bool {
+    let _guard = tls_store_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let token = format_tls_endpoint_token(host, port);
+    matches!(lookup_tls_store_entry_locked(path, &token), Ok(Some(_)))
+}
+
+/// Atomically removes any saved TLS trust record (`WEBPKI` marker or pinned SHA-256) for
+/// `(host, port)` from `path`. Returns `Ok(true)` if an entry was removed, `Ok(false)` if none
+/// existed.
+pub fn remove_known_tls_entry(path: &Path, host: &str, port: u16) -> Result<bool, String> {
+    let _guard = tls_store_file_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let token = format_tls_endpoint_token(host, port);
+    rewrite_tls_store_entry_locked(path, &token, None)
 }
 
 /// Atomically upserts an explicitly user-approved leaf certificate SHA-256 fingerprint for
@@ -632,48 +772,7 @@ pub fn record_trusted_tls_fingerprint(
     let _guard = tls_store_file_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-
-    let mut kept_lines: Vec<String> = Vec::new();
-    if path.exists() {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading TLS TOFU store '{}': {e}", path.display()))?;
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            let same_host = !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && trimmed
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&token));
-            if !same_host {
-                kept_lines.push(raw_line.to_string());
-            }
-        }
-    }
-    kept_lines.push(format!("{token} {canonical_fp}"));
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed creating TLS TOFU directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-
-    let mut body = kept_lines.join("\n");
-    body.push('\n');
-
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp_path, body.as_bytes())
-        .map_err(|e| format!("failed writing temp TLS TOFU store '{}': {e}", tmp_path.display()))?;
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(path, body.as_bytes())
-            .map_err(|e| format!("failed updating TLS TOFU store '{}': {e}", path.display()))?;
-    }
+    let _ = rewrite_tls_store_entry_locked(path, &token, Some(&canonical_fp))?;
     Ok(())
 }
 
@@ -754,11 +853,11 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         let dig_b = cert_sha256_digest(cert_b);
-        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true)
+        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true, false)
             .expect("first auto-TOFU connection must record pin");
-        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true)
+        check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_a, true, false)
             .expect("second TOFU connection with same cert must pass");
-        let mitm = check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_b, true);
+        let mitm = check_known_tls_cert_store(&tmp, "192.168.0.11", 8443, &dig_b, true, false);
         assert!(
             matches!(mitm, Err((TlsRejectKind::FingerprintChanged { .. }, _))),
             "changed TLS cert must be blocked as FingerprintChanged"
@@ -783,7 +882,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         // 1. InteractiveTofu must NOT auto-accept a brand-new self-signed cert
-        let res_new = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false);
+        let res_new = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false, false);
         assert!(
             matches!(res_new, Err((TlsRejectKind::UntrustedNew, _))),
             "expected UntrustedNew before user confirmation, got {res_new:?}"
@@ -791,11 +890,11 @@ mod tests {
 
         // 2. After user clicks Yes -> pin is persisted -> subsequent connects pass silently
         record_trusted_tls_fingerprint(&tmp, "192.168.0.50", 5006, &fp_a).unwrap();
-        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false)
+        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_a, false, false)
             .expect("pinned NAS cert must pass silently");
 
         // 3. If NAS cert rotates -> blocked with FingerprintChanged -> user approves replacement
-        let res_rot = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false);
+        let res_rot = check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false, false);
         assert!(
             matches!(
                 res_rot,
@@ -804,19 +903,19 @@ mod tests {
             "expected FingerprintChanged with old fp, got {res_rot:?}"
         );
         record_trusted_tls_fingerprint(&tmp, "192.168.0.50", 5006, &fp_b).unwrap();
-        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false)
+        check_known_tls_cert_store(&tmp, "192.168.0.50", 5006, &dig_b, false, false)
             .expect("replaced NAS cert must pass after user re-trust");
 
         // 4. WebPKI downgrade attack on a public HTTPS host must be blocked in BOTH modes!
         record_webpki_marker_if_absent(&tmp, "cloud.example.com", 443).unwrap();
         let downgrade_interactive =
-            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, false);
+            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, false, false);
         assert!(
             matches!(downgrade_interactive, Err((TlsRejectKind::WebPkiDowngrade, _))),
             "InteractiveTofu must hard-block WebPKI -> self-signed downgrade"
         );
         let downgrade_auto =
-            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, true);
+            check_known_tls_cert_store(&tmp, "cloud.example.com", 443, &dig_a, true, false);
         assert!(
             matches!(downgrade_auto, Err((TlsRejectKind::WebPkiDowngrade, _))),
             "even auto TrustOnFirstUse must hard-block WebPKI -> self-signed downgrade"
@@ -839,6 +938,63 @@ mod tests {
         let hex_str = format_sha256_colon_hex(&fp_a).expect("valid colon hex");
         assert_eq!(hex_str.len(), 32 * 3 - 1);
         assert_eq!(parse_sha256_pin_bytes(&hex_str), Some(dig_a));
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn webpki_marker_distinguishes_expired_cert_from_mitm_downgrade_and_resets_cleanly() {
+        let cert_le_v1 = b"nas-letsencrypt-valid-2026-q1";
+        let cert_le_v2 = b"nas-letsencrypt-renewed-2026-q2";
+        let cert_attacker = b"rogue-wifi-self-signed-mitm";
+        let dig_v1 = cert_sha256_digest(cert_le_v1);
+        let dig_v2 = cert_sha256_digest(cert_le_v2);
+        let dig_atk = cert_sha256_digest(cert_attacker);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_tls_r1_expired_reset_{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        assert!(!has_known_tls_entry(&tmp, "nas.example.com", 5006));
+
+        // 1. First public WebPKI validation stores WEBPKI + last valid cert digest v1
+        record_webpki_marker_with_digest(&tmp, "nas.example.com", 5006, &dig_v1).unwrap();
+        assert!(has_known_tls_entry(&tmp, "nas.example.com", 5006));
+
+        // 2. If the exact same cert v1 later expires -> classified as WebPkiCertExpired (NOT MITM!)
+        let expired_same =
+            check_known_tls_cert_store(&tmp, "nas.example.com", 5006, &dig_v1, false, true);
+        assert!(
+            matches!(expired_same, Err((TlsRejectKind::WebPkiCertExpired, _))),
+            "expired same cert must report WebPkiCertExpired, got {expired_same:?}"
+        );
+
+        // 3. If an attacker replays a DIFFERENT expired cert -> still blocked as WebPkiDowngrade!
+        let expired_other =
+            check_known_tls_cert_store(&tmp, "nas.example.com", 5006, &dig_atk, false, true);
+        assert!(
+            matches!(expired_other, Err((TlsRejectKind::WebPkiDowngrade, _))),
+            "foreign expired cert must remain WebPkiDowngrade, got {expired_other:?}"
+        );
+
+        // 4. Normal Let's Encrypt renewal updates the recorded last digest to v2
+        record_webpki_marker_with_digest(&tmp, "nas.example.com", 5006, &dig_v2).unwrap();
+        let expired_v2 =
+            check_known_tls_cert_store(&tmp, "nas.example.com", 5006, &dig_v2, false, true);
+        assert!(matches!(expired_v2, Err((TlsRejectKind::WebPkiCertExpired, _))));
+        let downgrade_v1 =
+            check_known_tls_cert_store(&tmp, "nas.example.com", 5006, &dig_v1, false, true);
+        assert!(matches!(downgrade_v1, Err((TlsRejectKind::WebPkiDowngrade, _))));
+
+        // 5. User explicitly resets host trust record -> entry removed, next connect prompts cleanly
+        assert!(remove_known_tls_entry(&tmp, "nas.example.com", 5006).unwrap());
+        assert!(!has_known_tls_entry(&tmp, "nas.example.com", 5006));
+        assert!(!remove_known_tls_entry(&tmp, "nas.example.com", 5006).unwrap());
+        let after_reset =
+            check_known_tls_cert_store(&tmp, "nas.example.com", 5006, &dig_atk, false, false);
+        assert!(matches!(after_reset, Err((TlsRejectKind::UntrustedNew, _))));
 
         let _ = fs::remove_file(&tmp);
     }

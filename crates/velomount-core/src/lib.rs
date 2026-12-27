@@ -57,8 +57,9 @@ pub use sftp::{security::HostKeyPolicy, SftpAuth, SftpBackend, SftpConfig};
 pub use smb::{SmbBackend, SmbConfig};
 #[cfg(any(feature = "cloud", feature = "lan"))]
 pub use tls::{
-    format_sha256_colon_hex, is_private_or_local_host, record_trusted_tls_fingerprint,
-    record_webpki_marker_if_absent, TlsCertPolicy,
+    format_sha256_colon_hex, has_known_tls_entry, is_private_or_local_host,
+    record_trusted_tls_fingerprint, record_webpki_marker_if_absent,
+    record_webpki_marker_with_digest, remove_known_tls_entry, TlsCertPolicy,
 };
 #[cfg(feature = "cloud")]
 pub use update::{
@@ -89,7 +90,7 @@ pub use metadata_cache::{
     RemoteChangeHook, ResolvedNode,
 };
 pub use staging::{
-    build_conflict_copy_path, default_conflict_host_tag, ActiveUploadProgress,
+    build_conflict_copy_path, default_conflict_host_tag, ActiveUploadProgress, CrashRecoveryHook,
     LockTokenLookupHook, StagingConfig, StagingManager, UploadConflictHook, UploadErrorHook,
     UploadFinishedHook, UploadSuccessHook,
 };

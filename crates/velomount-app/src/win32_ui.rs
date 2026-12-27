@@ -773,6 +773,8 @@ extern "system" {
         lp_timer_func: *const c_void,
     ) -> usize;
     pub fn KillTimer(h_wnd: isize, u_id_event: usize) -> i32;
+    pub fn ShutdownBlockReasonCreate(h_wnd: isize, pwsz_reason: *const u16) -> i32;
+    pub fn ShutdownBlockReasonDestroy(h_wnd: isize) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -1762,6 +1764,26 @@ pub fn copy_text_to_clipboard(owner_hwnd: isize, text: &str) -> bool {
         }
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Registers or clears a Windows shutdown block reason on `hwnd` (`ShutdownBlockReasonCreate` /
+/// `ShutdownBlockReasonDestroy`) so Windows displays a clear upload-in-progress warning rather
+/// than terminating VeloMount while staged uploads are still flushing.
+pub fn set_shutdown_block_reason(hwnd: isize, reason: Option<&str>) {
+    if hwnd == 0 {
+        return;
+    }
+    match reason {
+        Some(text) => {
+            let w = to_wide(text);
+            unsafe {
+                let _ = ShutdownBlockReasonCreate(hwnd, w.as_ptr());
+            }
+        }
+        None => unsafe {
+            let _ = ShutdownBlockReasonDestroy(hwnd);
+        },
     }
 }
 

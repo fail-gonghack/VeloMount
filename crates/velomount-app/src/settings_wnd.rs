@@ -48,10 +48,11 @@ use crate::fluent_ui::{
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
-    clean_user_path, file_looks_like_private_key, format_human_bytes, format_human_rate,
-    is_promptable_tls_rejection, prompt_manage_profile_locks_modal, prompt_tls_certificate_trust,
-    show_tls_downgrade_blocked_alert, test_profile_connection_detailed, ActivityLevel,
-    ConnectFailure, ConnectionTestReport, MountManager, MountState,
+    clean_user_path, extract_tls_host_port, file_looks_like_private_key, format_human_bytes,
+    format_human_rate, has_saved_tls_trust, is_promptable_tls_rejection,
+    prompt_manage_profile_locks_modal, prompt_tls_certificate_trust, reset_saved_tls_trust,
+    show_tls_downgrade_blocked_alert, show_tls_expired_alert, test_profile_connection_detailed,
+    ActivityLevel, ConnectFailure, ConnectionTestReport, MountManager, MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -72,7 +73,8 @@ use crate::win32_ui::{
     DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTSYSMENU, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_YESNO,
     MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_F5, VK_HOME, VK_MENU, VK_N,
@@ -278,6 +280,7 @@ enum HotSpot {
     DropDrive,
     DropAuth,
     DropHostKey,
+    BtnResetTlsTrust,
     BtnBrowseKey,
     BtnBrowseKh,
     BtnBrowseRoot,
@@ -2630,7 +2633,7 @@ impl SettingsState {
                     if needs_tls_row {
                         let tls_list = tls_trust_items();
                         let cy = add_row(t("edit.adv.row.tls_check"), false, &mut cur_y);
-                        let dd_w = if is_pin { 256 } else { 540 };
+                        let dd_w = if is_pin { 256 } else { 392 };
                         dropdowns.push(DropdownSpec {
                             spot: HotSpot::DropHostKey,
                             value_text: String::from(tls_list[self.sel_hostkey_idx.min(2)]),
@@ -2638,6 +2641,16 @@ impl SettingsState {
                         });
                         if is_pin {
                             set_edit(self.ed_hostkey_val, 464, cy, 276, 28, false);
+                        } else {
+                            buttons.push(ActionBtnSpec {
+                                spot: HotSpot::BtnResetTlsTrust,
+                                icon: "",
+                                label: String::from(t("edit.adv.btn.reset_tls_trust")),
+                                style: ButtonStyle::Secondary,
+                                rc: rect_dpi(600, cy, 140, 28, d),
+                                enabled: true,
+                                bold: false,
+                            });
                         }
                     }
                 }
@@ -5487,6 +5500,76 @@ impl SettingsState {
                     self.sync_edit_controls();
                 }
             }
+            HotSpot::BtnResetTlsTrust => {
+                let mut draft = self.editing_profile.clone();
+                draft.backend_kind = self.current_backend();
+                self.capture_current_backend_fields_into(&mut draft);
+                let Some((host, port)) = extract_tls_host_port(&draft) else {
+                    self.set_banner(BannerKind::Warning, t("banner.tls_reset_no_host"), 10);
+                    return;
+                };
+                if !has_saved_tls_trust(&host, port) {
+                    let port_s = port.to_string();
+                    self.set_banner(
+                        BannerKind::Info,
+                        tf(
+                            "banner.tls_reset_none",
+                            &[("host", host.as_str()), ("port", port_s.as_str())],
+                        ),
+                        10,
+                    );
+                    return;
+                }
+                let port_s = port.to_string();
+                let title_w = to_wide(t("tls.reset.confirm_title"));
+                let body_w = to_wide(&tf(
+                    "tls.reset.confirm_body",
+                    &[("host", host.as_str()), ("port", port_s.as_str())],
+                ));
+                let ans = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        body_w.as_ptr(),
+                        title_w.as_ptr(),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                if ans == IDYES {
+                    match reset_saved_tls_trust(&host, port) {
+                        Ok(true) => {
+                            self.manager.record_activity(
+                                ActivityLevel::Warning,
+                                draft.name.clone(),
+                                tf(
+                                    "alog.ev.tls_trust_reset",
+                                    &[("host", host.as_str()), ("port", port_s.as_str())],
+                                ),
+                            );
+                            self.set_banner(
+                                BannerKind::Success,
+                                tf(
+                                    "banner.tls_reset_done",
+                                    &[("host", host.as_str()), ("port", port_s.as_str())],
+                                ),
+                                12,
+                            );
+                        }
+                        Ok(false) => {
+                            self.set_banner(
+                                BannerKind::Info,
+                                tf(
+                                    "banner.tls_reset_none",
+                                    &[("host", host.as_str()), ("port", port_s.as_str())],
+                                ),
+                                10,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_banner(BannerKind::Error, e, 12);
+                        }
+                    }
+                }
+            }
             HotSpot::BtnBrowseKey => match self.current_backend() {
                 ProfileBackendKind::Sftp => {
                     if self.sel_auth_idx == 2 {
@@ -6019,6 +6102,15 @@ impl SettingsState {
                             20,
                         );
                         show_tls_downgrade_blocked_alert(hwnd, rej);
+                        return;
+                    }
+                    if rej.kind == velomount_core::TlsRejectKind::WebPkiCertExpired {
+                        self.set_banner(
+                            BannerKind::Warning,
+                            tf("banner.test_failed", &[("error", fail.message.as_str())]),
+                            20,
+                        );
+                        show_tls_expired_alert(hwnd, rej);
                         return;
                     }
                     if is_promptable_tls_rejection(rej) {

@@ -668,6 +668,30 @@ pub fn default_known_tls_certs_path() -> PathBuf {
     app_data_dir().join("known_tls_certs")
 }
 
+pub fn local_app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(app_data_dir)
+        .join("VeloMount")
+}
+
+/// Returns a deterministic, persistent per-profile staging root under
+/// `%LOCALAPPDATA%\VeloMount\staging\<safe_profile_id>` so interrupted uploads from a
+/// crash or power loss can be detected and safely quarantined on the next mount.
+pub fn profile_staging_dir(profile_id: &str) -> PathBuf {
+    let safe_id: String = profile_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let folder = if safe_id.is_empty() {
+        String::from("default")
+    } else {
+        safe_id
+    };
+    local_app_data_dir().join("staging").join(folder)
+}
+
 fn default_ssh_key_path() -> String {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let ssh_dir = PathBuf::from(&home).join(".ssh");

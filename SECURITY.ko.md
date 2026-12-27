@@ -39,7 +39,7 @@ VeloMount는 Windows 원격 스토리지 마운트 환경에 맞춘 다층 방�
 ### 4. 대화형 TLS 인증서 검증, WebPKI 다운그레이드 차단 및 SSH 호스트 키 보안 (`accept-all` 금지)
 - **SSH / SFTP:** `russh >= 0.67.1` + `ring` 기반으로 `CVE-2023-48795`(Terrapin), `RUSTSEC-2026-0494`, `RUSTSEC-2026-0495`, `RUSTSEC-2026-0153`, `RUSTSEC-2024-0450`, `RUSTSEC-2023-0071` 취약점을 모두 차단합니다. 구형 취약 암호(`SHA-1`, `AES-CBC`, `3DES`, `DSA`)와 서버 발신 역방향 채널을 비활성화하며, `PinSha256` · `StrictKnownHosts` · `TrustOnFirstUse`만 허용하고 검증된 SHA-256 호스트 키 지문을 모든 보조 Data TCP 세션에 고정(**Anti-Split-MITM**)합니다.
 - **TLS (WebDAVS / 사설 S3 / FTPS / HTTPS 웹 폴더):** `rustls 0.23` + `ring` 기반으로 인증서 서명 검증을 수행하며 무검증 `accept-all` 모드를 제공하지 않습니다.
-  - **공인 WebPKI 검증 및 다운그레이드 영구 차단:** 공인 CA(`SystemRoots`) 검증에 성공한 서버는 `%APPDATA%\VeloMount\known_tls_certs`에 `WEBPKI` 마커를 자동 기록합니다. 이후 공용 Wi-Fi 공격자 등이 같은 호스트에 자체 서명·비신뢰 인증서를 제시하면 VeloMount는 **우회 버튼(`예/아니요`)이 없는 치명 오류 창으로 즉시 차단**합니다.
+  - **공인 WebPKI 검증, 만료 구분 및 다운그레이드 영구 차단:** 공인 CA(`SystemRoots`) 검증에 성공한 서버는 `%APPDATA%\VeloMount\known_tls_certs`에 `WEBPKI` 마커와 마지막 검증 인증서 지문을 함께 기록합니다. 이후 공용 Wi-Fi 공격자 등이 같은 호스트에 다른 자체 서명·비신뢰 인증서를 제시하면 VeloMount는 **우회 버튼(`예/아니요`)이 없는 치명 오류 창으로 즉시 차단**합니다. 반면 이전에 검증된 **동일한 공인 인증서**가 단순히 만료된 경우(예: NAS Let's Encrypt 자동 갱신 실패)에는 중간자 공격 오탐 대신 명확한 인증서 만료 경고로 구분 안내하며, 본인이 NAS를 초기화한 경우 **프로필 편집 → 고급 옵션 → `신뢰 기록 초기화`**에서 강한 경고 확인 후 복구할 수 있습니다.
   - **자체 서명 인증서 조용한 자동 신뢰 금지:** 자격증명이 전송되기 직전 TLS 핸드셰이크 단계에서 연결을 중단하고 SHA-256 지문을 표시한 뒤 사용자 확인을 요청합니다(기본 선택 = **`아니요`**):
     - **공인 인터넷 호스트:** 중간자 공격(MITM)·공용 Wi-Fi 가로채기 위험을 알리는 강한 경고 창을 표시합니다.
     - **사설 LAN / 홈랩 호스트**(`RFC 1918`, 루프백, 링크-로컬, `.local`, 단일 호스트명): 집·회사 등 신뢰할 수 있는 네트워크인지 확인한 뒤 지문을 핀 고정합니다.
@@ -73,5 +73,6 @@ VeloMount는 Windows 원격 스토리지 마운트 환경에 맞춘 다층 방�
 
 ### 7. 현재 범위 및 후속 강화 예정 항목 (투명 공개)
 현재 아키텍처의 한계와 차기 보안·내구성 마일스톤 범위를 투명하게 공개합니다.
-- **로컬 스테이징 디렉터리:** `StageAndUpload` 백엔드(WebDAV, S3, FTP, OneDrive, Dropbox, Google Drive)의 업로드 대기 파일은 현재 프로세스별 `%TEMP%` 디렉터리에 저장되며, 강제 종료 후 재시작 자동 복구나 스테이징 파일 암호화(선택적 L2 SSD 읽기 캐시 `AES-256-GCM` 암호화와 별개)는 아직 적용되지 않았습니다. 영구 경로 기반 크래시 복구 매니페스트, Windows 종료 지연 안내, 선택적 암호화는 차기 마일스톤에서 구현할 예정입니다.
+- **로컬 스테이징 디렉터리 및 내구성:** `StageAndUpload` 백엔드(WebDAV, S3, FTP, OneDrive, Dropbox, Google Drive)의 업로드 대기 파일은 `%LOCALAPPDATA%\VeloMount\staging\<profile-id>\active\`에 저장됩니다. 업로드 진행 중 Windows 종료·로그오프를 시도하면 `ShutdownBlockReasonCreate` / `WM_QUERYENDSESSION`으로 종료를 지연시켜 데이터 손실을 막으며, 비정상 종료·정전·오프라인 해제 등으로 업로드되지 못한 잔여 파일은 다음 실행 또는 해제 시 원래 파일명과 `RECOVERY_INFO.txt` 안내 파일이 포함된 `%LOCALAPPDATA%\VeloMount\staging\<profile-id>\recovered-<timestamp>\` 폴더로 안전 격리되고 트레이 알림 클릭으로 바로 열 수 있습니다. 재시작 시 자동 재업로드 저널, 스테이징 파일 암호화(선택적 L2 SSD 읽기 캐시 `AES-256-GCM` 암호화와 별개), 현재 기본 `2 GiB` 스테이징 상한 구조 개편은 차기 마일스톤에서 적용 예정입니다.
+- **대소문자 구분 원격 서버 동명 파일:** 대소문자를 구분하는 서버(Linux SFTP/NFS/WebDAV, S3)의 같은 폴더에 대소문자만 다른 파일(`Report.docx`와 `report.docx`)이 공존할 경우, 대소문자를 구분하지 않는 Windows 탐색기에서는 현재 한 항목만 표시됩니다. 충돌 감지 경고 및 읽기 전용 보호 기능을 차기 마일스톤에 추가할 예정입니다.
 - **SMB 프로토콜 범위:** 내장 유저스페이스 SMB 클라이언트는 SMB `2.0.2 / 2.1 / 3.0 / 3.0.2` 및 NTLMv2 + HMAC-SHA256 / AES-128-CMAC 서명을 지원하며, SMB `3.1.1` 전송 암호화와 Kerberos 인증은 아직 미구현 상태입니다.

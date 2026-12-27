@@ -48,6 +48,11 @@ pub type LockTokenLookupHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>
 /// so deferred file locks can be released promptly after upload completion.
 pub type UploadFinishedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Callback invoked when interrupted / un-uploaded staging files from a prior crash or
+/// failed unmount are safely quarantined into a `recovered-<timestamp>` directory:
+/// `(recovery_dir, rescued_file_count)`.
+pub type CrashRecoveryHook = Arc<dyn Fn(&Path, usize) + Send + Sync>;
+
 /// Returns a filesystem-safe host label used when naming conflict backup copies.
 pub fn default_conflict_host_tag() -> String {
     let raw = std::env::var("COMPUTERNAME")
@@ -146,6 +151,9 @@ pub struct StagingConfig {
     pub on_upload_conflict: Option<UploadConflictHook>,
     /// Optional callback supplying owned protocol lock tokens for `put_staged_file_conditional`.
     pub lock_token_lookup: Option<LockTokenLookupHook>,
+    /// Optional hook invoked when orphaned/un-uploaded files from a prior crash or failed unmount
+    /// are safely quarantined into a `recovered-<timestamp>` directory instead of being deleted.
+    pub on_crash_recovery: Option<CrashRecoveryHook>,
 }
 
 impl fmt::Debug for StagingConfig {
@@ -160,6 +168,7 @@ impl fmt::Debug for StagingConfig {
             .field("has_upload_error_hook", &self.on_upload_error.is_some())
             .field("has_upload_conflict_hook", &self.on_upload_conflict.is_some())
             .field("has_lock_token_lookup", &self.lock_token_lookup.is_some())
+            .field("has_crash_recovery_hook", &self.on_crash_recovery.is_some())
             .finish()
     }
 }
@@ -176,6 +185,7 @@ impl Default for StagingConfig {
             on_upload_error: None,
             on_upload_conflict: None,
             lock_token_lookup: None,
+            on_crash_recovery: None,
         }
     }
 }
@@ -274,10 +284,213 @@ enum UploadOutcome {
     Failed(BackendError),
 }
 
+fn meta_path_for(bin_path: &Path) -> PathBuf {
+    bin_path.with_extension("meta")
+}
+
+fn write_stage_meta(bin_path: &Path, canonical_path: &str) {
+    let _ = fs::write(meta_path_for(bin_path), canonical_path.as_bytes());
+}
+
+fn remove_stage_files(bin_path: &Path) {
+    let _ = fs::remove_file(bin_path);
+    let _ = fs::remove_file(meta_path_for(bin_path));
+}
+
+fn sanitize_recovery_leaf_name(raw_leaf: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw_leaf.len().min(120));
+    for ch in raw_leaf.chars() {
+        if out.len() >= 120 {
+            break;
+        }
+        let illegal = ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if illegal {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return fallback.to_string();
+    }
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_recovery_dir(staging_root: &Path) -> PathBuf {
+    let stamp = current_utc_stamp();
+    let base = staging_root.join(format!("recovered-{stamp}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..=9999u32 {
+        let cand = staging_root.join(format!("recovered-{stamp}_{n}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    staging_root.join(format!("recovered-{stamp}_{}", now_filetime()))
+}
+
+fn unique_recovery_dest_path(recovery_dir: &Path, safe_leaf: &str) -> PathBuf {
+    let first = recovery_dir.join(safe_leaf);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match safe_leaf.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (safe_leaf, None),
+    };
+    for n in 2..=9999u32 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let cand = recovery_dir.join(name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    recovery_dir.join(format!("{safe_leaf}_{}", now_filetime()))
+}
+
+/// Scans `active_dir` for leftover non-empty `stage_*.bin` files from an unexpected crash or
+/// failed unmount, moves them into a sibling `recovered-<timestamp>` folder under `staging_root`
+/// with their original filenames (from `.meta` sidecars) and a `RECOVERY_INFO.txt` manifest,
+/// and removes stale `.tmp`/`.meta`/0-byte files from `active_dir`.
+fn quarantine_active_leftovers(staging_root: &Path, active_dir: &Path) -> Option<(PathBuf, usize)> {
+    let Ok(rd) = fs::read_dir(active_dir) else {
+        return None;
+    };
+
+    let mut stage_bins: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut cleanup_paths: Vec<PathBuf> = Vec::new();
+
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with("stage_") && fname.ends_with(".bin") {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if len > 0 {
+                stage_bins.push((path, fname, len));
+            } else {
+                cleanup_paths.push(path);
+            }
+        } else if fname.ends_with(".meta") || fname.ends_with(".tmp") {
+            cleanup_paths.push(path);
+        }
+    }
+
+    if stage_bins.is_empty() {
+        for p in cleanup_paths {
+            let _ = fs::remove_file(p);
+        }
+        return None;
+    }
+
+    stage_bins.sort_by(|a, b| a.1.cmp(&b.1));
+    let recovery_dir = unique_recovery_dir(staging_root);
+    if fs::create_dir_all(&recovery_dir).is_err() {
+        return None;
+    }
+
+    let mut manifest = String::from(
+        "VeloMount Interrupted Upload Recovery\r\n\
+         =====================================\r\n\
+         These files had pending local edits when VeloMount exited unexpectedly or\r\n\
+         could not finish uploading before disconnect. Copy them back to your remote\r\n\
+         drive if needed, then delete this folder.\r\n\r\n",
+    );
+    let mut rescued = 0usize;
+
+    for (bin_path, fallback_name, size) in stage_bins {
+        let meta_path = meta_path_for(&bin_path);
+        let orig_remote = fs::read_to_string(&meta_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let raw_leaf = orig_remote
+            .as_deref()
+            .and_then(|p| split_parent_and_leaf(p).map(|(_, leaf)| leaf))
+            .unwrap_or(&fallback_name);
+        let safe_leaf = sanitize_recovery_leaf_name(raw_leaf, &fallback_name);
+        let dest = unique_recovery_dest_path(&recovery_dir, &safe_leaf);
+
+        let moved = fs::rename(&bin_path, &dest).is_ok()
+            || (fs::copy(&bin_path, &dest).is_ok() && fs::remove_file(&bin_path).is_ok());
+        if moved {
+            rescued += 1;
+            let saved_name = dest
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or(safe_leaf);
+            let remote_desc = orig_remote.as_deref().unwrap_or("(unknown path)");
+            manifest.push_str(&format!(
+                "- {saved_name}  |  remote: {remote_desc}  |  {size} bytes\r\n"
+            ));
+        }
+        let _ = fs::remove_file(&meta_path);
+    }
+
+    for p in cleanup_paths {
+        let _ = fs::remove_file(p);
+    }
+
+    if rescued > 0 {
+        let _ = fs::write(recovery_dir.join("RECOVERY_INFO.txt"), manifest.as_bytes());
+        Some((recovery_dir, rescued))
+    } else {
+        let _ = fs::remove_dir(&recovery_dir);
+        None
+    }
+}
+
 struct StagingCore<B: StorageBackend> {
     backend: Arc<B>,
     meta_cache: Arc<MetadataCache>,
     chunk_cache: Arc<ChunkCache<B>>,
+    staging_root: PathBuf,
     staging_dir: PathBuf,
     max_staging_bytes: u64,
     total_staged_bytes: AtomicU64,
@@ -290,6 +503,7 @@ struct StagingCore<B: StorageBackend> {
     on_upload_success: Option<UploadSuccessHook>,
     on_upload_error: Option<UploadErrorHook>,
     on_upload_conflict: Option<UploadConflictHook>,
+    on_crash_recovery: Option<CrashRecoveryHook>,
     lock_token_lookup: Mutex<Option<LockTokenLookupHook>>,
     on_upload_finished: Mutex<Option<UploadFinishedHook>>,
     in_flight_uploads: Mutex<Vec<Arc<InFlightUploadSlot>>>,
@@ -312,7 +526,7 @@ impl<B: StorageBackend> StagingManager<B> {
         chunk_cache: Arc<ChunkCache<B>>,
         config: StagingConfig,
     ) -> std::io::Result<Self> {
-        let staging_dir = match config.staging_dir {
+        let staging_root = match config.staging_dir {
             Some(dir) => dir,
             None => {
                 let id = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -322,7 +536,15 @@ impl<B: StorageBackend> StagingManager<B> {
                 ))
             }
         };
-        fs::create_dir_all(&staging_dir)?;
+        let active_dir = staging_root.join("active");
+        if active_dir.is_dir() {
+            if let Some((rec_dir, cnt)) = quarantine_active_leftovers(&staging_root, &active_dir) {
+                if let Some(ref hook) = config.on_crash_recovery {
+                    hook(&rec_dir, cnt);
+                }
+            }
+        }
+        fs::create_dir_all(&active_dir)?;
 
         let worker_count = config.upload_workers.max(1);
         let (tx, rx) = mpsc::channel::<UploadTask>();
@@ -332,7 +554,8 @@ impl<B: StorageBackend> StagingManager<B> {
             backend,
             meta_cache,
             chunk_cache,
-            staging_dir,
+            staging_root,
+            staging_dir: active_dir,
             max_staging_bytes: config.max_staging_bytes.max(1024 * 1024),
             total_staged_bytes: AtomicU64::new(0),
             entries: Mutex::new(HashMap::new()),
@@ -348,6 +571,7 @@ impl<B: StorageBackend> StagingManager<B> {
             on_upload_success: config.on_upload_success,
             on_upload_error: config.on_upload_error,
             on_upload_conflict: config.on_upload_conflict,
+            on_crash_recovery: config.on_crash_recovery,
             lock_token_lookup: Mutex::new(config.lock_token_lookup),
             on_upload_finished: Mutex::new(None),
             in_flight_uploads: Mutex::new(Vec::with_capacity(worker_count)),
@@ -643,6 +867,7 @@ impl<B: StorageBackend> StagingManager<B> {
             .truncate(true)
             .open(&local_path)
             .map_err(|e| BackendError::Io(e.to_string()))?;
+        write_stage_meta(&local_path, canonical_path);
 
         let now = now_filetime();
         let entry = Arc::new(StagedEntry {
@@ -993,7 +1218,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 self.core
                     .total_staged_bytes
                     .fetch_sub(st.size, Ordering::SeqCst);
-                let _ = fs::remove_file(&st.local_path);
+                remove_stage_files(&st.local_path);
                 drop(st);
                 map.remove(&file_id);
             }
@@ -1215,6 +1440,7 @@ impl<B: StorageBackend> StagingManager<B> {
         if let Some(entry) = opt {
             let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             st.canonical_path = new_canonical_path.to_string();
+            write_stage_meta(&st.local_path, new_canonical_path);
             if let Some(md) = fresh_meta {
                 st.base_etag = md.etag.clone();
                 st.base_mtime = Some(md.last_write_time);
@@ -1248,7 +1474,7 @@ impl<B: StorageBackend> StagingManager<B> {
         let existed_remote = st.exists_on_remote;
         let _ = self.adjust_staged_bytes(st.size, 0);
         st.size = 0;
-        let _ = fs::remove_file(&st.local_path);
+        remove_stage_files(&st.local_path);
         entry.upload_cvar.notify_all();
         existed_remote
     }
@@ -1449,6 +1675,7 @@ impl<B: StorageBackend> StagingManager<B> {
             let _ = self.adjust_staged_bytes(actual_len, 0);
             BackendError::Io(e.to_string())
         })?;
+        write_stage_meta(&final_path, canonical_path);
 
         let entry = Arc::new(StagedEntry {
             state: Mutex::new(StagedState {
@@ -1951,7 +2178,7 @@ impl<B: StorageBackend> StagingManager<B> {
                     {
                         st.close_active_file();
                         core.total_staged_bytes.fetch_sub(st.size, Ordering::SeqCst);
-                        let _ = fs::remove_file(&st.local_path);
+                        remove_stage_files(&st.local_path);
                         drop(st);
                         map.remove(&task.file_id);
                     }
@@ -1983,8 +2210,10 @@ impl<B: StorageBackend> Drop for StagingManager<B> {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
-        // Release every cached OS file handle before removing `staging_dir` so Windows never
-        // fails `remove_dir_all` with `ERROR_SHARING_VIOLATION` on abrupt unmount.
+        // Release every cached OS file handle before cleaning up `active/`.
+        // Delete cleanly-uploaded, deleted, or write-failed files; preserve any genuinely
+        // un-uploaded dirty files (e.g. network down during shutdown) by quarantining them
+        // into `staging_root/recovered-<timestamp>/` so user edits are never silently lost.
         {
             let mut map = self
                 .core
@@ -1994,10 +2223,26 @@ impl<B: StorageBackend> Drop for StagingManager<B> {
             for entry in map.values() {
                 let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.close_active_file();
+                let still_dirty_unuploaded = !st.deleted
+                    && st.write_failed.is_none()
+                    && st.dirty_generation > st.uploaded_generation
+                    && st.size > 0;
+                if !still_dirty_unuploaded {
+                    remove_stage_files(&st.local_path);
+                }
             }
             map.clear();
         }
+        if let Some((rec_dir, cnt)) =
+            quarantine_active_leftovers(&self.core.staging_root, &self.core.staging_dir)
+        {
+            if let Some(ref hook) = self.core.on_crash_recovery {
+                hook(&rec_dir, cnt);
+            }
+        }
         let _ = fs::remove_dir_all(&self.core.staging_dir);
+        // Remove outer `staging_root` ONLY if empty so `recovered-*` folders remain intact!
+        let _ = fs::remove_dir(&self.core.staging_root);
     }
 }
 
@@ -2625,6 +2870,180 @@ mod tests {
 
         drop(logged);
         drop(mgr);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_quarantines_crashed_leftovers_and_preserves_recovery_across_clean_drop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_crash_quarantine_{}",
+            now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let remote_root = tmp.join("remote");
+        let stage_root = tmp.join("stage");
+        let active_dir = stage_root.join("active");
+        fs::create_dir_all(&remote_root).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+
+        // Simulate a prior process crash leaving a dirty staged file + sidecar + stale snapshot
+        fs::write(active_dir.join("stage_7.bin"), b"unsaved-important-report").unwrap();
+        fs::write(active_dir.join("stage_7.meta"), "/Finance/Q4_Report.xlsx").unwrap();
+        fs::write(active_dir.join("stage_8.bin"), b"").unwrap(); // 0-byte placeholder -> ignored
+        fs::write(active_dir.join("upload_7_gen1.tmp"), b"stale-snapshot").unwrap();
+
+        let rescued_events: Arc<Mutex<Vec<(PathBuf, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rescued_clone = rescued_events.clone();
+
+        let backend = Arc::new(
+            LocalBackend::new(&remote_root, WriteStrategy::StageAndUpload).unwrap(),
+        );
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(4));
+        let chunks = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+
+        let mgr = StagingManager::new(
+            backend,
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root.clone()),
+                upload_workers: 1,
+                on_crash_recovery: Some(Arc::new(move |dir, cnt| {
+                    rescued_clone
+                        .lock()
+                        .unwrap()
+                        .push((dir.to_path_buf(), cnt));
+                })),
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let events = rescued_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 1, "crash recovery hook must fire once");
+        let (rec_dir, cnt) = &events[0];
+        assert_eq!(*cnt, 1, "only non-empty leftover stage file must be rescued");
+        assert_eq!(
+            fs::read(rec_dir.join("Q4_Report.xlsx")).unwrap(),
+            b"unsaved-important-report"
+        );
+        let manifest = fs::read_to_string(rec_dir.join("RECOVERY_INFO.txt")).unwrap();
+        assert!(manifest.contains("/Finance/Q4_Report.xlsx"));
+        assert!(!active_dir.join("stage_7.bin").exists());
+        assert!(!active_dir.join("upload_7_gen1.tmp").exists());
+
+        // Normal clean unmount/Drop must remove `active/` while preserving `recovered-*`!
+        drop(mgr);
+        assert!(!active_dir.exists(), "active/ must be removed on clean Drop");
+        assert!(
+            rec_dir.join("Q4_Report.xlsx").exists(),
+            "rescued crash file must survive clean Drop untouched"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_drop_quarantines_failed_unuploaded_files_instead_of_deleting() {
+        struct AlwaysFailUploadBackend;
+        impl StorageBackend for AlwaysFailUploadBackend {
+            fn write_strategy(&self) -> WriteStrategy {
+                WriteStrategy::StageAndUpload
+            }
+            fn stat(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::NotFound)
+            }
+            fn list_dir(&self, _rel_path: &str) -> BackendResult<Vec<crate::backend::RemoteEntry>> {
+                Ok(Vec::new())
+            }
+            fn read_at(&self, _rel_path: &str, _offset: u64, _buf: &mut [u8]) -> BackendResult<usize> {
+                Ok(0)
+            }
+            fn create_dir(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::Unsupported)
+            }
+            fn remove_file(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn rename(&self, _s: &str, _d: &str, _o: bool) -> BackendResult<()> {
+                Ok(())
+            }
+            fn put_staged_file(
+                &self,
+                _rel_path: &str,
+                _local_path: &Path,
+                _size: u64,
+            ) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::Timeout)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_drop_rescue_{}",
+            now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_root = tmp.join("stage");
+        let rescued: Arc<Mutex<Vec<(PathBuf, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rescued_c = rescued.clone();
+
+        let backend = Arc::new(AlwaysFailUploadBackend);
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(2));
+        let chunks = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+
+        let mgr = StagingManager::new(
+            backend,
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root.clone()),
+                upload_workers: 1,
+                on_crash_recovery: Some(Arc::new(move |dir, cnt| {
+                    rescued_c.lock().unwrap().push((dir.to_path_buf(), cnt));
+                })),
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let empty_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+        mgr.create_new_staged(42, "/Docs/offline_draft.txt").unwrap();
+        mgr.write_at(42, "/Docs/offline_draft.txt", &empty_md, 0, false, false, b"offline-work", true)
+            .unwrap();
+        mgr.on_handle_closed(42);
+        let _ = mgr.flush_all(Duration::from_secs(2));
+        drop(mgr);
+
+        let events = rescued.lock().unwrap();
+        assert_eq!(events.len(), 1, "Drop must rescue un-uploaded dirty file when upload failed");
+        let (rec_dir, cnt) = &events[0];
+        assert_eq!(*cnt, 1);
+        assert_eq!(
+            fs::read(rec_dir.join("offline_draft.txt")).unwrap(),
+            b"offline-work"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

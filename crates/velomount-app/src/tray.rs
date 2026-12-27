@@ -4,7 +4,7 @@
 //! Lightweight resident Win32 System Tray host (`Shell_NotifyIconW`).
 
 use core::mem::{size_of, zeroed};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
@@ -26,8 +26,8 @@ use crate::settings_wnd::{
 };
 use crate::win32_ui::{
     catch_wndproc, copy_wide_fixed, create_brand_icon, is_windows_startup_enabled,
-    is_winfsp_missing, prompt_winfsp_install_guide, scale_dpi, set_windows_startup_enabled,
-    shell_open, show_tray_balloon, to_wide, trim_working_set, CreateWindowExW, DefWindowProcW,
+    is_winfsp_missing, prompt_winfsp_install_guide, scale_dpi, set_shutdown_block_reason,
+    set_windows_startup_enabled, shell_open, show_tray_balloon, to_wide, trim_working_set, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyWindow, DispatchMessageW, GetCursorPos, GetDpiForSystem, GetMessageW,
     GetModuleHandleW, GetWindowLongPtrW, IsDialogMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
@@ -71,9 +71,23 @@ struct TrayProcState {
     taskbar_created_msg: u32,
     register_shell_icon: bool,
     last_uploading_count: AtomicUsize,
+    shutdown_blocked: AtomicBool,
 }
 
 const TIMER_TRAY_UPLOAD_SYNC: usize = 91;
+
+fn sync_shutdown_block_state(hwnd: isize, st: &TrayProcState, pending_uploads: usize) {
+    if pending_uploads > 0 {
+        let reason = tf(
+            "tray.shutdown_block_reason",
+            &[("count", &pending_uploads.to_string())],
+        );
+        set_shutdown_block_reason(hwnd, Some(&reason));
+        st.shutdown_blocked.store(true, Ordering::Release);
+    } else if st.shutdown_blocked.swap(false, Ordering::AcqRel) {
+        set_shutdown_block_reason(hwnd, None);
+    }
+}
 
 fn compute_tray_icon_and_tip(st: &TrayProcState) -> (isize, String) {
     let active = st.manager.active_mount_count();
@@ -156,6 +170,7 @@ impl TrayHost {
             taskbar_created_msg,
             register_shell_icon,
             last_uploading_count: AtomicUsize::new(0),
+            shutdown_blocked: AtomicBool::new(false),
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, proc_state as isize);
@@ -237,6 +252,7 @@ impl TrayHost {
         }
 
         if self.hwnd != 0 {
+            set_shutdown_block_reason(self.hwnd, None);
             unsafe {
                 KillTimer(self.hwnd, TIMER_TRAY_UPLOAD_SYNC);
             }
@@ -571,8 +587,9 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_APP_MOUNT_UPDATED => {
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
-                    st.last_uploading_count
-                        .store(st.manager.total_pending_uploads(), Ordering::Relaxed);
+                    let cur_up = st.manager.total_pending_uploads();
+                    st.last_uploading_count.store(cur_up, Ordering::Relaxed);
+                    sync_shutdown_block_state(hwnd, st, cur_up);
                     if st.register_shell_icon {
                         let (icon, tip) = compute_tray_icon_and_tip(st);
                         update_tray_icon(hwnd, icon, &tip, false);
@@ -585,11 +602,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 if !ptr.is_null() && w_param == TIMER_TRAY_UPLOAD_SYNC {
                     let st = unsafe { &*ptr };
                     let cur_up = st.manager.total_pending_uploads();
-                    if st.last_uploading_count.swap(cur_up, Ordering::Relaxed) != cur_up
-                        && st.register_shell_icon
-                    {
-                        let (icon, tip) = compute_tray_icon_and_tip(st);
-                        update_tray_icon(hwnd, icon, &tip, false);
+                    let prev_up = st.last_uploading_count.swap(cur_up, Ordering::Relaxed);
+                    if prev_up != cur_up {
+                        sync_shutdown_block_state(hwnd, st, cur_up);
+                        if st.register_shell_icon {
+                            let (icon, tip) = compute_tray_icon_and_tip(st);
+                            update_tray_icon(hwnd, icon, &tip, false);
+                        }
                     }
                 }
                 0
@@ -680,11 +699,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 0
             }
             WM_COMMAND => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
-            WM_QUERYENDSESSION => 1,
+            WM_QUERYENDSESSION => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let pending = st.manager.total_pending_uploads();
+                    if pending > 0 {
+                        sync_shutdown_block_state(hwnd, st, pending);
+                        return 0;
+                    }
+                }
+                1
+            }
             WM_ENDSESSION => {
                 if w_param != 0 && !ptr.is_null() {
                     let st = unsafe { &*ptr };
                     st.manager.unmount_all_blocking();
+                    set_shutdown_block_reason(hwnd, None);
                 }
                 0
             }

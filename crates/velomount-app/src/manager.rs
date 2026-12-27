@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use velomount_core::{
-    format_sha256_colon_hex, is_app_lock_rel_path, is_velolock_filename,
-    record_trusted_tls_fingerprint, sanitize_remote_lock_owner,
+    format_sha256_colon_hex, has_known_tls_entry, is_app_lock_rel_path, is_velolock_filename,
+    record_trusted_tls_fingerprint, remove_known_tls_entry, sanitize_remote_lock_owner,
     winfsp_dl::{current_user_sid_string, FileSystemHost, MountOptions},
-    BackendError, ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, DiskBlockCache,
-    DiskCacheCipherMode, DiskCacheConfig, DiskCacheHealthHook, DiskCacheStats, DropboxBackend,
-    DropboxConfig, FileLockConfig, FileLockMode, FileLockNoticeHook, FtpBackend, FtpConfig,
+    BackendError, ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, CrashRecoveryHook,
+    DiskBlockCache, DiskCacheCipherMode, DiskCacheConfig, DiskCacheHealthHook, DiskCacheStats,
+    DropboxBackend, DropboxConfig, FileLockConfig, FileLockMode, FileLockNoticeHook, FtpBackend, FtpConfig,
     FtpEncoding, FtpSecurityMode, HostKeyPolicy, HttpDirAuth, HttpDirBackend, HttpDirConfig,
     LocalBackend, LockSnapshotEntry, NfsBackend, NfsConfig, OneDriveBackend, OneDriveConfig,
     RefreshTokenRotatedHook, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig,
@@ -32,8 +32,9 @@ use crate::about_wnd::{
 use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
     default_disk_cache_dir, default_known_hosts_path, default_known_tls_certs_path,
-    export_profiles_to_json_file, import_profiles_from_json_file, AppConfig, DiskCacheAppConfig,
-    DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    export_profiles_to_json_file, import_profiles_from_json_file, profile_staging_dir, AppConfig,
+    DiskCacheAppConfig, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
+    SftpAuthKind, TlsTrustKind,
 };
 use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
 use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
@@ -217,6 +218,14 @@ pub fn format_tls_rejection_error(rej: &TlsCertRejection) -> String {
                 ("sha256", rej.actual_sha256.as_str()),
             ],
         ),
+        TlsRejectKind::WebPkiCertExpired => tf(
+            "tls.err.webpki_expired",
+            &[
+                ("host", rej.host.as_str()),
+                ("port", port_s.as_str()),
+                ("sha256", rej.actual_sha256.as_str()),
+            ],
+        ),
         TlsRejectKind::UntrustedNew => tf(
             "tls.err.untrusted_needs_confirm",
             &[
@@ -286,6 +295,104 @@ pub fn show_tls_downgrade_blocked_alert(owner_hwnd: isize, rej: &TlsCertRejectio
     unsafe {
         MessageBoxW(owner_hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
     }
+}
+
+/// Shows a clear warning (`MB_OK | MB_ICONWARNING`) when a previously WebPKI-verified host
+/// presents the **exact same leaf certificate** after expiration (e.g. failed Let's Encrypt
+/// renewal on a NAS), avoiding a false MITM alarm while still blocking insecure fallback.
+pub fn show_tls_expired_alert(owner_hwnd: isize, rej: &TlsCertRejection) {
+    if rej.kind != TlsRejectKind::WebPkiCertExpired {
+        return;
+    }
+    let port_s = rej.port.to_string();
+    let hex_s = format_two_line_hex(&rej.actual_sha256);
+    let title_w = to_wide(t("tls.err.webpki_expired_title"));
+    let body_w = to_wide(&tf(
+        "tls.err.webpki_expired_dialog",
+        &[
+            ("host", rej.host.as_str()),
+            ("port", port_s.as_str()),
+            ("sha256", rej.actual_sha256.as_str()),
+            ("hex", hex_s.as_str()),
+        ],
+    ));
+    unsafe {
+        MessageBoxW(
+            owner_hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+/// Extracts the TLS target `(host, port)` for profiles that use `known_tls_certs`
+/// (`WebDav` over `https://`, custom `S3` over `https://`, `HttpDir` over `https://`,
+/// and `Ftp` with Explicit/Implicit TLS). Returns `None` for plain HTTP/FTP or non-TLS backends.
+pub fn extract_tls_host_port(prof: &DriveProfile) -> Option<(String, u16)> {
+    fn parse_https_url(raw: &str) -> Option<(String, u16)> {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        if host_port.is_empty() {
+            return None;
+        }
+        if let Some(after_bracket) = host_port.strip_prefix('[') {
+            let (ipv6, tail) = after_bracket.split_once(']')?;
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(443);
+            return (!ipv6.is_empty()).then(|| (ipv6.to_ascii_lowercase(), port));
+        }
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p_str)) => match p_str.parse::<u16>() {
+                Ok(p) if p > 0 => (h, p),
+                _ => (host_port, 443),
+            },
+            None => (host_port, 443),
+        };
+        let host = host.trim();
+        (!host.is_empty()).then(|| (host.to_ascii_lowercase(), port))
+    }
+
+    match prof.backend_kind {
+        ProfileBackendKind::WebDav => parse_https_url(&prof.webdav_endpoint),
+        ProfileBackendKind::S3 => parse_https_url(&prof.s3_endpoint),
+        ProfileBackendKind::HttpDir => parse_https_url(&prof.http_endpoint),
+        ProfileBackendKind::Ftp if prof.ftp_security != FtpSecurityKind::Plain => {
+            let host = prof.ftp_host.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let port = if prof.ftp_port > 0 {
+                prof.ftp_port
+            } else if prof.ftp_security == FtpSecurityKind::ImplicitTls {
+                990
+            } else {
+                21
+            };
+            Some((host.to_ascii_lowercase(), port))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if `known_tls_certs` currently stores a trust entry for `(host, port)`.
+pub fn has_saved_tls_trust(host: &str, port: u16) -> bool {
+    has_known_tls_entry(&default_known_tls_certs_path(), host, port)
+}
+
+/// Removes any saved TLS trust record (`WEBPKI` marker or pinned SHA-256) for `(host, port)`.
+pub fn reset_saved_tls_trust(host: &str, port: u16) -> Result<bool, String> {
+    remove_known_tls_entry(&default_known_tls_certs_path(), host, port)
 }
 
 /// Shows a Win32 YES/NO confirmation dialog on the UI thread displaying the server's SHA-256
@@ -1239,6 +1346,7 @@ impl MountManager {
                 let upload_ok_hook = mgr.make_upload_success_hook(profile.name.clone());
                 let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
                 let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
+                let crash_recovery_hook = mgr.make_crash_recovery_hook(profile.name.clone());
                 let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
                 let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
                 let disk_cache = if profile.use_disk_cache
@@ -1253,6 +1361,7 @@ impl MountManager {
                     Some(upload_ok_hook),
                     Some(upload_hook),
                     Some(conflict_hook),
+                    Some(crash_recovery_hook),
                     Some(lock_hook),
                     Some(od_refresh_hook),
                     disk_cache,
@@ -1465,6 +1574,33 @@ impl MountManager {
         })
     }
 
+    fn make_crash_recovery_hook(self: &Arc<Self>, profile_name: String) -> CrashRecoveryHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |recovery_dir, count| {
+            if let Some(mgr) = weak_mgr.upgrade() {
+                let dir_str = recovery_dir.to_string_lossy().into_owned();
+                let cnt_str = count.to_string();
+                mgr.record_activity(
+                    ActivityLevel::Warning,
+                    profile_name.clone(),
+                    tf(
+                        "alog.ev.crash_recovery",
+                        &[("count", cnt_str.as_str()), ("dir", dir_str.as_str())],
+                    ),
+                );
+                mgr.push_notice_with_url(
+                    t("notice.crash_recovery_title"),
+                    tf(
+                        "notice.crash_recovery_body",
+                        &[("name", profile_name.as_str()), ("count", cnt_str.as_str())],
+                    ),
+                    NoticeLevel::Warning,
+                    Some(dir_str),
+                );
+            }
+        })
+    }
+
     fn make_file_lock_notice_hook(self: &Arc<Self>, profile_name: String) -> FileLockNoticeHook {
         let weak_mgr = Arc::downgrade(self);
         Arc::new(move |remote_path, owner| {
@@ -1546,6 +1682,7 @@ impl MountManager {
         let upload_ok_hook = self.make_upload_success_hook(profile.name.clone());
         let upload_hook = self.make_upload_error_hook(profile.name.clone());
         let conflict_hook = self.make_upload_conflict_hook(profile.name.clone());
+        let crash_recovery_hook = self.make_crash_recovery_hook(profile.name.clone());
         let lock_hook = self.make_file_lock_notice_hook(profile.name.clone());
         let od_refresh_hook = self.make_onedrive_refresh_hook(profile.id.clone());
         let disk_cache = if profile.use_disk_cache
@@ -1562,6 +1699,7 @@ impl MountManager {
             Some(upload_ok_hook),
             Some(upload_hook),
             Some(conflict_hook),
+            Some(crash_recovery_hook),
             Some(lock_hook),
             Some(od_refresh_hook),
             disk_cache,
@@ -1881,6 +2019,7 @@ fn build_and_mount_profile(
     upload_success_hook: Option<UploadSuccessHook>,
     upload_error_hook: Option<UploadErrorHook>,
     upload_conflict_hook: Option<UploadConflictHook>,
+    crash_recovery_hook: Option<CrashRecoveryHook>,
     file_lock_notice_hook: Option<FileLockNoticeHook>,
     onedrive_refresh_hook: Option<RefreshTokenRotatedHook>,
     disk_cache: Option<Arc<DiskBlockCache>>,
@@ -1940,9 +2079,11 @@ fn build_and_mount_profile(
             ..default_cc
         },
         staging: StagingConfig {
+            staging_dir: Some(profile_staging_dir(&prof.id)),
             on_upload_success: upload_success_hook,
             on_upload_error: upload_error_hook,
             on_upload_conflict: upload_conflict_hook,
+            on_crash_recovery: crash_recovery_hook,
             ..StagingConfig::default()
         },
         file_lock: FileLockConfig {
@@ -3420,8 +3561,44 @@ mod tests {
             !is_promptable_tls_rejection(&mk_rej(TlsRejectKind::WebPkiDowngrade)),
             "WebPKI downgrade MITM must NEVER offer an interactive YES/NO prompt"
         );
+        assert!(
+            !is_promptable_tls_rejection(&mk_rej(TlsRejectKind::WebPkiCertExpired)),
+            "Expired public cert must surface dedicated expired alert, not auto-pin"
+        );
         assert!(!is_promptable_tls_rejection(&mk_rej(
             TlsRejectKind::SystemRootsRejected
         )));
+
+        // Verify TLS host/port extraction for R-1 UI reset button
+        let wd_prof = DriveProfile {
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("https://nas.example.com:5006/dav/"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(
+            extract_tls_host_port(&wd_prof),
+            Some((String::from("nas.example.com"), 5006))
+        );
+        let plain_http = DriveProfile {
+            backend_kind: ProfileBackendKind::HttpDir,
+            http_endpoint: String::from("http://192.168.0.10:8080/"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(extract_tls_host_port(&plain_http), None);
+        let ftps_prof = DriveProfile {
+            backend_kind: ProfileBackendKind::Ftp,
+            ftp_host: String::from("192.168.0.11"),
+            ftp_port: 2121,
+            ftp_security: FtpSecurityKind::ExplicitTls,
+            ..DriveProfile::default()
+        };
+        assert_eq!(
+            extract_tls_host_port(&ftps_prof),
+            Some((String::from("192.168.0.11"), 2121))
+        );
+
+        // Verify persistent per-profile staging dir sanitizes path traversal
+        let sd = profile_staging_dir("../evil/prof_1");
+        assert!(sd.ends_with("evilprof_1"));
     }
 }
