@@ -33,6 +33,7 @@ use crate::about_wnd::{
     show_about_window, velomount_file_lock_guide_url, VELOMOUNT_FEEDBACK_URL,
 };
 use crate::activity_log::show_activity_log_window;
+use crate::disk_cache_wnd::show_disk_cache_window;
 use crate::config::{
     default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
     SftpAuthKind, TlsTrustKind,
@@ -42,8 +43,8 @@ use crate::fluent_ui::{
     enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
     ButtonStyle, Color, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette,
     FluentTooltipPopup, ICON_ADD, ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK,
-    ICON_FOLDER_OPEN, ICON_GLOBE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP,
-    ICON_SYNC,
+    ICON_FOLDER_OPEN, ICON_GLOBE, ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS,
+    ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
@@ -146,7 +147,7 @@ const IDC_EDIT_CONCURRENCY: usize = 1042;
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
-fn backend_items() -> [&'static str; 10] {
+fn backend_items() -> [&'static str; 11] {
     [
         t("backend.desc.sftp"),
         t("backend.desc.ftp"),
@@ -156,6 +157,7 @@ fn backend_items() -> [&'static str; 10] {
         t("backend.desc.http_dir"),
         t("backend.desc.s3"),
         t("backend.desc.onedrive"),
+        t("backend.desc.dropbox"),
         t("backend.desc.gdrive"),
         t("backend.desc.local"),
     ]
@@ -195,8 +197,9 @@ fn backend_kind_to_index(kind: ProfileBackendKind) -> usize {
         ProfileBackendKind::HttpDir => 5,
         ProfileBackendKind::S3 => 6,
         ProfileBackendKind::OneDrive => 7,
-        ProfileBackendKind::GoogleDrive => 8,
-        ProfileBackendKind::LocalFolder => 9,
+        ProfileBackendKind::Dropbox => 8,
+        ProfileBackendKind::GoogleDrive => 9,
+        ProfileBackendKind::LocalFolder => 10,
     }
 }
 
@@ -210,7 +213,8 @@ fn index_to_backend_kind(idx: usize) -> ProfileBackendKind {
         5 => ProfileBackendKind::HttpDir,
         6 => ProfileBackendKind::S3,
         7 => ProfileBackendKind::OneDrive,
-        8 => ProfileBackendKind::GoogleDrive,
+        8 => ProfileBackendKind::Dropbox,
+        9 => ProfileBackendKind::GoogleDrive,
         _ => ProfileBackendKind::LocalFolder,
     }
 }
@@ -287,6 +291,8 @@ enum HotSpot {
     AccordionAdvanced,
     ToggleBackendOpt,
     BtnBackendOptHelp,
+    ToggleDiskCache,
+    BtnOpenDiskCache,
     EditSaveAndConnect,
     EditSaveAndReconnect,
     EditSaveOnly,
@@ -365,6 +371,7 @@ struct EditLayoutPlan {
     rc_adv_card: RECT,
     rc_adv_header: RECT,
     adv_opt_switch: Option<(&'static str, RECT, RECT)>, // (title, toggle_rc, help_rc)
+    adv_disk_cache_toggle: Option<RECT>,
     adv_inline_tags: Vec<(&'static str, RECT)>,
 
     footer_buttons: Vec<ActionBtnSpec>,
@@ -461,6 +468,7 @@ struct SettingsState {
     val_readonly: bool,
     val_file_lock: bool,
     val_backend_opt: bool,
+    val_use_disk_cache: bool,
     advanced_open: bool,
     default_password_char: usize,
     secret_revealed: bool,
@@ -761,6 +769,7 @@ fn create_settings_window_inner(
         val_readonly: false,
         val_file_lock: false,
         val_backend_opt: false,
+        val_use_disk_cache: true,
         advanced_open: false,
         default_password_char,
         secret_revealed: false,
@@ -911,6 +920,14 @@ fn format_profile_endpoint_summary(p: &DriveProfile) -> String {
                 t("dash.summary_oauth_needed")
             };
             format!("Microsoft OneDrive ({auth})   ·   {root}")
+        }
+        ProfileBackendKind::Dropbox => {
+            let auth = if p.has_saved_oauth_refresh_token() || p.has_saved_secret() {
+                t("dash.summary_oauth_ready")
+            } else {
+                t("dash.summary_oauth_needed")
+            };
+            format!("Dropbox ({auth})   ·   {root}")
         }
         ProfileBackendKind::GoogleDrive => {
             let auth = if p.has_saved_oauth_refresh_token() || p.has_saved_secret() {
@@ -1240,7 +1257,7 @@ impl SettingsState {
 
     fn compute_form_fingerprint(&self) -> String {
         format!(
-            "b={}|d={}|a={}|hk={}|am={}|ro={}|fl={}|bo={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
+            "b={}|d={}|a={}|hk={}|am={}|ro={}|fl={}|bo={}|dc={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
             self.sel_backend_idx,
             self.sel_drive_idx,
             self.sel_auth_idx,
@@ -1249,6 +1266,7 @@ impl SettingsState {
             u8::from(self.val_readonly),
             u8::from(self.val_file_lock),
             u8::from(self.val_backend_opt),
+            u8::from(self.val_use_disk_cache),
             get_control_text(self.ed_name).trim(),
             get_control_text(self.ed_label).trim(),
             get_control_text(self.ed_host).trim(),
@@ -1365,6 +1383,7 @@ impl SettingsState {
         self.val_automount = prof.auto_mount;
         self.val_readonly = prof.read_only;
         self.val_file_lock = prof.file_lock_enabled;
+        self.val_use_disk_cache = prof.use_disk_cache;
 
         set_control_text(self.ed_chunk_mib, &prof.chunk_size_mib.to_string());
         set_control_text(self.ed_cache_mib, &prof.max_cache_mib.to_string());
@@ -1385,6 +1404,7 @@ impl SettingsState {
             cur_kind,
             ProfileBackendKind::GoogleDrive
                 | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::Dropbox
                 | ProfileBackendKind::LocalFolder
         ) {
             return false;
@@ -1615,6 +1635,10 @@ impl SettingsState {
                 set_edit_cue_banner(self.ed_host, t("hint.onedrive_client_id"));
                 set_edit_cue_banner(self.ed_secret, t("hint.manual_access_token"));
             }
+            ProfileBackendKind::Dropbox => {
+                set_edit_cue_banner(self.ed_host, t("hint.dropbox_client_id"));
+                set_edit_cue_banner(self.ed_secret, t("hint.manual_access_token"));
+            }
             ProfileBackendKind::LocalFolder => {
                 set_edit_cue_banner(self.ed_path_or_root, t("hint.local_folder"));
             }
@@ -1774,7 +1798,7 @@ impl SettingsState {
                 set_control_text(self.ed_path_or_root, &p.remote_root);
                 self.val_backend_opt = false;
             }
-            ProfileBackendKind::OneDrive => {
+            ProfileBackendKind::OneDrive | ProfileBackendKind::Dropbox => {
                 set_control_text(self.ed_host, &p.cloud_client_id);
                 set_control_text(self.ed_port, "");
                 set_control_text(self.ed_user, "");
@@ -1984,7 +2008,7 @@ impl SettingsState {
                     cleaned_path
                 };
             }
-            ProfileBackendKind::OneDrive => {
+            ProfileBackendKind::OneDrive | ProfileBackendKind::Dropbox => {
                 p.cloud_client_id = get_control_text(self.ed_host).trim().to_string();
                 p.remote_root = if cleaned_path.is_empty() {
                     String::from("/")
@@ -2490,6 +2514,51 @@ impl SettingsState {
                 set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
                 push_remote_browse_btn(&mut buttons, cy);
             }
+            ProfileBackendKind::Dropbox => {
+                let cy = add_row(t("edit.row.dropbox_app_key"), false, &mut cur_y);
+                set_edit(self.ed_host, 200, cy, 540, 28, false);
+
+                let cy = add_row(t("edit.row.onedrive_client"), false, &mut cur_y);
+                buttons.push(ActionBtnSpec {
+                    spot: HotSpot::BtnOAuthConsole,
+                    icon: "",
+                    label: String::from(t("edit.btn.dropbox_console")),
+                    style: ButtonStyle::Secondary,
+                    rc: rect_dpi(200, cy, 148, 28, d),
+                    enabled: true,
+                    bold: false,
+                });
+                set_edit(self.ed_keypath, 356, cy, 300, 28, true);
+                buttons.push(ActionBtnSpec {
+                    spot: HotSpot::BtnBrowseKey,
+                    icon: "",
+                    label: String::from(t("common.optional_input")),
+                    style: ButtonStyle::Secondary,
+                    rc: rect_dpi(664, cy, 76, 28, d),
+                    enabled: true,
+                    bold: false,
+                });
+
+                let cy = add_row(t("edit.row.browser_auth"), false, &mut cur_y);
+                buttons.push(ActionBtnSpec {
+                    spot: HotSpot::BtnOAuthLogin,
+                    icon: ICON_CLOUD,
+                    label: String::from(if self.oauth_cancel.is_some() {
+                        t("edit.btn.oauth_cancel")
+                    } else {
+                        t("edit.btn.oauth_dropbox")
+                    }),
+                    style: ButtonStyle::Accent,
+                    rc: rect_dpi(200, cy, 248, 28, d),
+                    enabled: true,
+                    bold: true,
+                });
+                set_edit(self.ed_hostkey_val, 458, cy, 282, 28, true);
+
+                let cy = add_row(t("edit.row.drive_start_path"), false, &mut cur_y);
+                set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
+                push_remote_browse_btn(&mut buttons, cy);
+            }
             ProfileBackendKind::LocalFolder => {
                 let cy = add_row(t("edit.row.local_folder"), false, &mut cur_y);
                 set_edit(self.ed_path_or_root, 200, cy, 436, 28, false);
@@ -2520,6 +2589,7 @@ impl SettingsState {
         let adv_top = cur_y;
         let rc_adv_header = rect_dpi(22, adv_top, 736, 38, d);
         let mut adv_opt_switch = None;
+        let mut adv_disk_cache_toggle = None;
         let mut adv_inline_tags = Vec::new();
         cur_y += 38;
 
@@ -2577,7 +2647,9 @@ impl SettingsState {
                     let cy = add_row(t("edit.adv.row.nfs_mount_port"), false, &mut cur_y);
                     set_edit(self.ed_hostkey_val, 200, cy, 540, 28, false);
                 }
-                ProfileBackendKind::GoogleDrive | ProfileBackendKind::OneDrive => {
+                ProfileBackendKind::GoogleDrive
+                | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::Dropbox => {
                     let cy = add_row(t("edit.adv.row.manual_token"), false, &mut cur_y);
                     set_edit(self.ed_secret, 200, cy, 428, 28, false);
                     buttons.push(ActionBtnSpec {
@@ -2606,7 +2678,8 @@ impl SettingsState {
                 | ProfileBackendKind::Nfs
                 | ProfileBackendKind::HttpDir
                 | ProfileBackendKind::GoogleDrive
-                | ProfileBackendKind::OneDrive => None,
+                | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::Dropbox => None,
             };
             if let Some(title) = opt_title {
                 adv_opt_switch = Some((
@@ -2624,6 +2697,22 @@ impl SettingsState {
             set_edit(self.ed_cache_mib, 452, cy, 86, 28, false);
             adv_inline_tags.push((t("edit.adv.concurrency"), rect_dpi(554, cy, 84, 28, d)));
             set_edit(self.ed_concurrency, 640, cy, 100, 28, false);
+
+            // Global L2 SSD Block Cache opt-in Row (for remote backends)
+            if kind != ProfileBackendKind::LocalFolder {
+                let cy = add_row(t("edit.adv.row.disk_cache"), false, &mut cur_y);
+                adv_inline_tags.push((t("edit.adv.disk_cache_hint"), rect_dpi(200, cy, 344, 28, d)));
+                buttons.push(ActionBtnSpec {
+                    spot: HotSpot::BtnOpenDiskCache,
+                    icon: ICON_HARD_DRIVE,
+                    label: String::from(t("edit.adv.btn.disk_cache_cfg")),
+                    style: ButtonStyle::Secondary,
+                    rc: rect_dpi(550, cy, 140, 28, d),
+                    enabled: true,
+                    bold: false,
+                });
+                adv_disk_cache_toggle = Some(rect_dpi(700, cy + 4, 40, 20, d));
+            }
         }
 
         let rc_adv_card = rect_dpi(22, adv_top, 736, cur_y - adv_top, d);
@@ -2727,6 +2816,7 @@ impl SettingsState {
             rc_adv_card,
             rc_adv_header,
             adv_opt_switch,
+            adv_disk_cache_toggle,
             adv_inline_tags,
             footer_buttons,
         }
@@ -2958,6 +3048,11 @@ impl SettingsState {
                     }
                     if pt_in_rect(help_rc, x, y) {
                         return Some(HotSpot::BtnBackendOptHelp);
+                    }
+                }
+                if let Some(dc_toggle_rc) = plan.adv_disk_cache_toggle {
+                    if pt_in_rect(dc_toggle_rc, x, y) {
+                        return Some(HotSpot::ToggleDiskCache);
                     }
                 }
                 for btn in &plan.footer_buttons {
@@ -4106,6 +4201,16 @@ impl SettingsState {
                     d,
                 );
             }
+            if let Some(dc_toggle_rc) = plan.adv_disk_cache_toggle {
+                cv.draw_toggle_switch(
+                    dc_toggle_rc,
+                    self.val_use_disk_cache,
+                    self.hovered == Some(HotSpot::ToggleDiskCache),
+                    true,
+                    p,
+                    d,
+                );
+            }
             for &(tag, tag_rc) in &plan.adv_inline_tags {
                 cv.draw_text(
                     tag_rc,
@@ -4217,6 +4322,7 @@ impl SettingsState {
                 .with_icon(ICON_SYNC)
                 .with_enabled(mounted_cnt > 0),
             PopupMenuEntry::Separator,
+            PopupMenuEntry::item(5, t("dash.tools.disk_cache")).with_icon(ICON_HARD_DRIVE),
             PopupMenuEntry::item(4, t("dash.tools.activity_log")).with_icon(ICON_INFO),
             PopupMenuEntry::Separator,
             PopupMenuEntry::item(1, t("dash.tools.export")).with_icon(ICON_COPY),
@@ -4263,6 +4369,9 @@ impl SettingsState {
                         6,
                     );
                 }
+            }
+            5 => {
+                show_disk_cache_window(self.manager.clone(), hwnd, self.app_icon);
             }
             4 => {
                 show_activity_log_window(self.manager.clone(), hwnd, self.app_icon);
@@ -4998,6 +5107,11 @@ impl SettingsState {
                     return Err((0, String::from(t("err.onedrive_token_required"))));
                 }
             }
+            ProfileBackendKind::Dropbox => {
+                if !p.has_saved_secret() && !p.has_saved_oauth_refresh_token() {
+                    return Err((0, String::from(t("err.dropbox_token_required"))));
+                }
+            }
             ProfileBackendKind::LocalFolder => {}
         }
         Ok(())
@@ -5226,6 +5340,12 @@ impl SettingsState {
             HotSpot::ToggleBackendOpt => {
                 self.val_backend_opt = !self.val_backend_opt;
             }
+            HotSpot::ToggleDiskCache => {
+                self.val_use_disk_cache = !self.val_use_disk_cache;
+            }
+            HotSpot::BtnOpenDiskCache => {
+                show_disk_cache_window(self.manager.clone(), hwnd, self.app_icon);
+            }
             HotSpot::BtnBackendOptHelp => {
                 let (title, _, detail) = backend_opt_help_copy(self.current_backend());
                 if !detail.is_empty() {
@@ -5387,7 +5507,9 @@ impl SettingsState {
                         set_control_text(self.ed_keypath, &p.to_string_lossy());
                     }
                 }
-                ProfileBackendKind::GoogleDrive | ProfileBackendKind::OneDrive => {
+                ProfileBackendKind::GoogleDrive
+                | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::Dropbox => {
                     if let Some(secret) = prompt_secret_modal(
                         hwnd,
                         self.app_icon,
@@ -5423,7 +5545,9 @@ impl SettingsState {
                         }
                     }
                 }
-                ProfileBackendKind::GoogleDrive | ProfileBackendKind::OneDrive => {
+                ProfileBackendKind::GoogleDrive
+                | ProfileBackendKind::OneDrive
+                | ProfileBackendKind::Dropbox => {
                     if let Some(tok) = prompt_secret_modal(
                         hwnd,
                         self.app_icon,
@@ -5492,6 +5616,9 @@ impl SettingsState {
                     shell_open(
                         "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
                     );
+                }
+                ProfileBackendKind::Dropbox => {
+                    shell_open("https://www.dropbox.com/developers/apps");
                 }
                 _ => {}
             },
@@ -5805,6 +5932,7 @@ impl SettingsState {
             .parse::<usize>()
             .unwrap_or(8)
             .clamp(1, 32);
+        p.use_disk_cache = self.val_use_disk_cache;
 
         Ok(p)
     }
@@ -5934,6 +6062,7 @@ impl SettingsState {
         let provider = match kind {
             ProfileBackendKind::GoogleDrive => OAuthProvider::GoogleDrive,
             ProfileBackendKind::OneDrive => OAuthProvider::OneDrive,
+            ProfileBackendKind::Dropbox => OAuthProvider::Dropbox,
             _ => return,
         };
 
@@ -6034,9 +6163,9 @@ impl SettingsState {
                     }
                 }
                 let apply_res = if let Some(rt) = tokens.refresh_token {
-                    if provider == OAuthProvider::OneDrive {
-                        // Native OneDriveBackend uses the fresh access_token immediately and
-                        // transparently refreshes via refresh_token on expiry / 401.
+                    if matches!(provider, OAuthProvider::OneDrive | OAuthProvider::Dropbox) {
+                        // Native OneDriveBackend & DropboxBackend use the fresh access_token immediately
+                        // and transparently refresh via refresh_token on expiry / 401.
                         self.editing_profile
                             .set_secret_plaintext(tokens.access_token.expose())
                             .and_then(|()| {
@@ -6799,7 +6928,8 @@ fn backend_opt_help_copy(
         | ProfileBackendKind::Nfs
         | ProfileBackendKind::HttpDir
         | ProfileBackendKind::GoogleDrive
-        | ProfileBackendKind::OneDrive => ("", "", ""),
+        | ProfileBackendKind::OneDrive
+        | ProfileBackendKind::Dropbox => ("", "", ""),
     }
 }
 
@@ -7317,6 +7447,7 @@ mod tests {
                         ProfileBackendKind::HttpDir,
                         ProfileBackendKind::S3,
                         ProfileBackendKind::OneDrive,
+                        ProfileBackendKind::Dropbox,
                         ProfileBackendKind::GoogleDrive,
                         ProfileBackendKind::LocalFolder,
                     ] {
@@ -7463,6 +7594,7 @@ mod tests {
                 ProfileBackendKind::HttpDir,
                 ProfileBackendKind::S3,
                 ProfileBackendKind::OneDrive,
+                ProfileBackendKind::Dropbox,
                 ProfileBackendKind::GoogleDrive,
                 ProfileBackendKind::LocalFolder,
             ] {
@@ -8271,6 +8403,7 @@ mod tests {
             ProfileBackendKind::HttpDir,
             ProfileBackendKind::S3,
             ProfileBackendKind::OneDrive,
+            ProfileBackendKind::Dropbox,
             ProfileBackendKind::GoogleDrive,
             ProfileBackendKind::LocalFolder,
         ] {

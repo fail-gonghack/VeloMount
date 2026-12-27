@@ -43,6 +43,10 @@ pub const VELOMOUNT_FILE_LOCK_GUIDE_EN_URL: &str =
     "https://github.com/fail-gonghack/VeloMount/blob/main/docs/shared-file-locking.md";
 pub const VELOMOUNT_FILE_LOCK_GUIDE_KO_URL: &str =
     "https://github.com/fail-gonghack/VeloMount/blob/main/docs/shared-file-locking.ko.md";
+pub const VELOMOUNT_DISK_CACHE_GUIDE_EN_URL: &str =
+    "https://github.com/fail-gonghack/VeloMount/blob/main/docs/ssd-block-cache.md";
+pub const VELOMOUNT_DISK_CACHE_GUIDE_KO_URL: &str =
+    "https://github.com/fail-gonghack/VeloMount/blob/main/docs/ssd-block-cache.ko.md";
 pub const WINFSP_REPO_URL: &str = "https://github.com/winfsp/winfsp";
 
 /// Returns the localized GitHub user guide URL for shared file locking and conflict recovery.
@@ -50,6 +54,18 @@ pub fn velomount_file_lock_guide_url(anchor: Option<&str>) -> String {
     let base = match crate::i18n::current_locale_code() {
         "ko" => VELOMOUNT_FILE_LOCK_GUIDE_KO_URL,
         _ => VELOMOUNT_FILE_LOCK_GUIDE_EN_URL,
+    };
+    match anchor {
+        Some(a) if !a.is_empty() => format!("{base}#{a}"),
+        _ => String::from(base),
+    }
+}
+
+/// Returns the localized GitHub user guide URL for the persistent SSD block cache.
+pub fn velomount_disk_cache_guide_url(anchor: Option<&str>) -> String {
+    let base = match crate::i18n::current_locale_code() {
+        "ko" => VELOMOUNT_DISK_CACHE_GUIDE_KO_URL,
+        _ => VELOMOUNT_DISK_CACHE_GUIDE_EN_URL,
     };
     match anchor {
         Some(a) if !a.is_empty() => format!("{base}#{a}"),
@@ -825,6 +841,16 @@ mod tests {
         assert_eq!(
             velomount_file_lock_guide_url(Some("locked-readonly")),
             format!("{VELOMOUNT_FILE_LOCK_GUIDE_EN_URL}#locked-readonly")
+        );
+        assert_eq!(
+            velomount_disk_cache_guide_url(Some("external-ssd")),
+            format!("{VELOMOUNT_DISK_CACHE_GUIDE_EN_URL}#external-ssd")
+        );
+
+        set_language_preference("ko");
+        assert_eq!(
+            velomount_disk_cache_guide_url(None),
+            VELOMOUNT_DISK_CACHE_GUIDE_KO_URL
         );
 
         set_language_preference(&prev);

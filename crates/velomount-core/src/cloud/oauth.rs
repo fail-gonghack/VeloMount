@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! RFC 8252 Native App OAuth 2.0 Loopback (`127.0.0.1`) + RFC 7636 PKCE (`S256`) browser sign-in
-//! helper for Google Drive and Microsoft OneDrive.
+//! helper for Google Drive, Microsoft OneDrive, and Dropbox.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, binds exclusively to `127.0.0.1`, verifies CSRF `state` in
 //! constant time, ignores stray browser `/favicon.ico` probes, and wraps returned tokens in
@@ -31,6 +31,7 @@ pub const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 53682;
 pub enum OAuthProvider {
     GoogleDrive,
     OneDrive,
+    Dropbox,
 }
 
 impl OAuthProvider {
@@ -38,6 +39,7 @@ impl OAuthProvider {
         match self {
             Self::GoogleDrive => "Google Drive",
             Self::OneDrive => "Microsoft OneDrive",
+            Self::Dropbox => "Dropbox",
         }
     }
 
@@ -45,6 +47,7 @@ impl OAuthProvider {
         match self {
             Self::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth",
             Self::OneDrive => "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            Self::Dropbox => "https://www.dropbox.com/oauth2/authorize",
         }
     }
 
@@ -52,13 +55,20 @@ impl OAuthProvider {
         match self {
             Self::GoogleDrive => "https://oauth2.googleapis.com/token",
             Self::OneDrive => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            Self::Dropbox => "https://api.dropboxapi.com/oauth2/token",
         }
     }
 
-    const fn scope(self) -> &'static str {
+    /// Optional OAuth2 scope parameter.
+    ///
+    /// Dropbox intentionally returns `None` so `/oauth2/authorize` omits `scope` completely and
+    /// automatically requests whichever permissions are enabled in the user's Dropbox App Console
+    /// (sending an empty `scope=` or unconfigured scope causes Dropbox to return HTTP 400).
+    const fn scope(self) -> Option<&'static str> {
         match self {
-            Self::GoogleDrive => "https://www.googleapis.com/auth/drive",
-            Self::OneDrive => "Files.ReadWrite offline_access",
+            Self::GoogleDrive => Some("https://www.googleapis.com/auth/drive"),
+            Self::OneDrive => Some("Files.ReadWrite offline_access"),
+            Self::Dropbox => None,
         }
     }
 }
@@ -230,12 +240,23 @@ where
         .map_err(|e| format!("OAuth 런타임 초기화 실패: {e}"))?;
 
     rt.block_on(async move {
-        // Bind strictly to loopback `127.0.0.1` (prefer 53682, fall back to any free port)
+        // Bind strictly to loopback `127.0.0.1`.
+        // Note: Dropbox enforces exact-match Redirect URIs including port (`http://127.0.0.1:53682/callback`),
+        // so when `preferred_port != 0` on Dropbox we report a clear port conflict instead of silently
+        // falling back to a random port that Dropbox would reject in the browser.
         let listener = match TcpListener::bind(("127.0.0.1", req.preferred_port)).await {
             Ok(l) => l,
-            Err(_) => TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .map_err(|e| format!("로컬 콜백 서버(127.0.0.1) 바인딩 실패: {e}"))?,
+            Err(bind_err) => {
+                if req.provider == OAuthProvider::Dropbox && req.preferred_port != 0 {
+                    return Err(format!(
+                        "Dropbox OAuth 콜백 포트(127.0.0.1:{})가 다른 프로그램에서 사용 중입니다 ({bind_err}). 잠시 후 다시 시도해 주세요.",
+                        req.preferred_port
+                    ));
+                }
+                TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .map_err(|e| format!("로컬 콜백 서버(127.0.0.1) 바인딩 실패: {e}"))?
+            }
         };
         let port = listener
             .local_addr()
@@ -248,11 +269,13 @@ where
             ("client_id", &client_id),
             ("redirect_uri", &redirect_uri),
             ("response_type", "code"),
-            ("scope", req.provider.scope()),
             ("state", &expected_state),
             ("code_challenge", &code_challenge),
             ("code_challenge_method", "S256"),
         ];
+        if let Some(sc) = req.provider.scope() {
+            params.push(("scope", sc));
+        }
         match req.provider {
             OAuthProvider::GoogleDrive => {
                 // `access_type=offline` + `prompt=consent` ensures Google ALWAYS issues a Refresh Token!
@@ -261,6 +284,10 @@ where
             }
             OAuthProvider::OneDrive => {
                 params.push(("prompt", "select_account"));
+            }
+            OAuthProvider::Dropbox => {
+                // `token_access_type=offline` instructs Dropbox to issue a long-lived `refresh_token`.
+                params.push(("token_access_type", "offline"));
             }
         }
 
@@ -741,5 +768,124 @@ mod tests {
         .unwrap_err();
 
         assert!(err.contains("CSRF state"));
+    }
+
+    #[test]
+    fn pkce_dropbox_omits_scope_sets_offline_and_exchanges_without_client_secret() {
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let captured_challenge = Arc::new(std::sync::Mutex::new(String::new()));
+        let challenge_srv = captured_challenge.clone();
+
+        let token_url = srv_rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdrs = String::from_utf8_lossy(&raw[..header_end]);
+                    let cl: usize = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let mut body = raw[header_end..].to_vec();
+                    while body.len() < cl {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                    let form: HashMap<String, String> =
+                        url::form_urlencoded::parse(&body[..cl]).into_owned().collect();
+
+                    assert!(
+                        !form.contains_key("client_secret"),
+                        "Dropbox PKCE public client must omit client_secret"
+                    );
+                    assert_eq!(form.get("client_id").map(String::as_str), Some("dbx-app-key"));
+                    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                    let expected_ch = challenge_srv.lock().unwrap().clone();
+                    assert_eq!(pkce_s256_challenge(&verifier), expected_ch);
+
+                    let json = r#"{"access_token":"sl.dbx_access","refresh_token":"dbx_refresh_forever","expires_in":14400}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+
+            format!("http://127.0.0.1:{port}/oauth2/token")
+        });
+
+        let mut req = OAuthPkceRequest::new(OAuthProvider::Dropbox, "dbx-app-key", None);
+        req.preferred_port = 0;
+        req.timeout = Duration::from_secs(10);
+        req.token_endpoint_override = Some(token_url);
+
+        let challenge_capture = captured_challenge.clone();
+        let res = run_pkce_browser_login(req, Arc::new(AtomicBool::new(false)), move |auth_url| {
+            let parsed = Url::parse(auth_url).unwrap();
+            let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+            assert!(
+                !params.contains_key("scope"),
+                "Dropbox auth URL must omit scope completely so App Console scopes apply cleanly"
+            );
+            assert_eq!(
+                params.get("token_access_type").map(String::as_str),
+                Some("offline")
+            );
+            assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+            *challenge_capture.lock().unwrap() = params.get("code_challenge").unwrap().clone();
+
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state = params.get("state").unwrap().clone();
+            std::thread::spawn(move || {
+                let cb_url = Url::parse(&redirect_uri).unwrap();
+                let addr = format!("127.0.0.1:{}", cb_url.port().unwrap());
+                let mut s = std::net::TcpStream::connect(&addr).unwrap();
+                use std::io::{Read, Write};
+                let http_get = format!(
+                    "GET /callback?code=dbx-code-77&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                );
+                s.write_all(http_get.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                assert!(resp.contains("200 OK"));
+            });
+        })
+        .unwrap();
+
+        assert_eq!(res.access_token.expose(), "sl.dbx_access");
+        assert_eq!(res.refresh_token.unwrap().expose(), "dbx_refresh_forever");
+        assert_eq!(res.expires_in, Some(14400));
     }
 }

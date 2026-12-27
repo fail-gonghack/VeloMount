@@ -6,13 +6,15 @@
 //!
 //! Supported providers:
 //! - **WebDAV** (Nextcloud, ownCloud, Synology/QNAP NAS, RFC 4918 servers)
-//! - **S3-compatible Object Storage** (AWS S3, Cloudflare R2, MinIO, Backblaze B2)
+//! - **S3-compatible Object Storage** (AWS S3, Cloudflare R2, MinIO, Backblaze B2, MEGA S4)
 //! - **Google Drive** (OAuth2 Access Token or Refresh Token + Client ID/Secret)
 //! - **Microsoft OneDrive** (native Microsoft Graph v1.0 backend in `cloud::onedrive`)
+//! - **Dropbox** (native Dropbox HTTP API v2 backend in `cloud::dropbox`)
 //!
 //! Uses `WriteStrategy::StageAndUpload` so `VeloVfs` automatically layers fixed-block
 //! HTTP Range `ChunkCache` + Read-ahead and local disk `StagingManager` background uploads.
 
+pub mod dropbox;
 pub mod http_transport;
 pub mod oauth;
 pub mod onedrive;

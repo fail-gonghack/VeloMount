@@ -22,6 +22,7 @@ use winfsp_dl::now_filetime;
 
 use crate::backend::{BackendError, BackendResult, EntryKind, RemoteMetadata, StorageBackend};
 use crate::chunk_cache::ChunkCache;
+use crate::disk_cache::ContentFingerprint;
 use crate::metadata_cache::{normalize_rel_path, split_parent_and_leaf, MetadataCache};
 
 const HYDRATE_BUF_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
@@ -1031,6 +1032,19 @@ impl<B: StorageBackend> StagingManager<B> {
             base_size,
             base_captured,
         );
+        // Post-upload L2 SSD Write-Through before removing the local staging snapshot
+        if let UploadOutcome::Uploaded(ref md) = outcome {
+            if snap_size > 0 && md.size == snap_size && self.core.chunk_cache.has_healthy_disk_cache()
+            {
+                let fp = ContentFingerprint::new(md.size, md.last_write_time, md.etag.as_deref());
+                let _ = self.core.chunk_cache.seed_l2_from_local_file(
+                    &remote_path,
+                    fp,
+                    &snap_path,
+                    snap_size,
+                );
+            }
+        }
         let _ = fs::remove_file(&snap_path);
 
         match outcome {
@@ -1686,7 +1700,8 @@ impl<B: StorageBackend> StagingManager<B> {
                 base_captured,
             );
             // Read small-file snapshot (still hot in OS page cache) before deletion so immediate
-            // post-upload reads hit `ChunkCache` with 0 remote round-trips.
+            // post-upload reads hit `ChunkCache` with 0 remote round-trips, AND seed the persistent
+            // L2 SSD block cache (Write-Through) for larger files too before removing `snap_path`.
             let small_wt_bytes: Option<Vec<u8>> = if matches!(outcome, UploadOutcome::Uploaded(_))
                 && snap_size > 0
                 && snap_size <= core.chunk_cache.effective_write_through_limit() as u64
@@ -1697,6 +1712,26 @@ impl<B: StorageBackend> StagingManager<B> {
             } else {
                 None
             };
+            if let UploadOutcome::Uploaded(ref remote_md) = outcome {
+                if snap_size > 0
+                    && remote_md.size == snap_size
+                    && core.chunk_cache.has_healthy_disk_cache()
+                {
+                    let fp = ContentFingerprint::new(
+                        remote_md.size,
+                        remote_md.last_write_time,
+                        remote_md.etag.as_deref(),
+                    );
+                    if small_wt_bytes.is_none() {
+                        let _ = core.chunk_cache.seed_l2_from_local_file(
+                            &remote_path,
+                            fp,
+                            &snap_path,
+                            snap_size,
+                        );
+                    }
+                }
+            }
             let _ = fs::remove_file(&snap_path);
 
             let mut need_requeue = false;
@@ -1715,7 +1750,7 @@ impl<B: StorageBackend> StagingManager<B> {
 
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.exists_on_remote = true;
-                    st.base_etag = new_etag;
+                    st.base_etag = new_etag.clone();
                     st.base_mtime = Some(new_mtime);
                     st.base_size = Some(new_size);
                     st.base_captured = true;
@@ -1727,10 +1762,24 @@ impl<B: StorageBackend> StagingManager<B> {
                     let inv_gen = core.chunk_cache.invalidate_file(task.file_id);
                     if !st.deleted && st.dirty_generation == gen_uploaded {
                         if let Some(bytes) = small_wt_bytes {
+                            let arc_bytes = Arc::new(bytes);
+                            if new_size == snap_size {
+                                let fp = ContentFingerprint::new(
+                                    new_size,
+                                    new_mtime,
+                                    new_etag.as_deref(),
+                                );
+                                core.chunk_cache.seed_l2_block(
+                                    &remote_path,
+                                    fp,
+                                    0,
+                                    arc_bytes.clone(),
+                                );
+                            }
                             let _ = core.chunk_cache.put_complete_small_file(
                                 task.file_id,
                                 inv_gen,
-                                Arc::new(bytes),
+                                arc_bytes,
                             );
                         }
                     }
@@ -2249,5 +2298,152 @@ mod tests {
             captured_errs.lock().unwrap().is_empty(),
             "discarded file must not emit spurious background upload error notifications"
         );
+    }
+
+    #[test]
+    fn post_upload_large_file_write_through_seeds_l2_ssd_for_zero_remote_reread() {
+        use crate::backend::{InstrumentedBackend, LocalBackend, WriteStrategy};
+        use crate::chunk_cache::{ChunkCacheConfig, SeqReadTracker};
+        use crate::concurrency::IoSemaphore;
+        use crate::disk_cache::{DiskBlockCache, DiskCacheConfig, DiskCachePreset};
+        use crate::metadata_cache::MetadataCacheConfig;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_l2_wt_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let remote_root = tmp.join("remote");
+        let cache_dir = tmp.join("l2_cache");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let chunk_sz = 256 * 1024;
+        // 1.5 MiB file (> 1 MiB small-file L1 WT cap, spans 6 full chunks!)
+        let file_len = 6 * chunk_sz;
+        let payload: Vec<u8> = (0..file_len)
+            .map(|i: usize| ((i.wrapping_mul(37) + 13) & 0xFF) as u8)
+            .collect();
+
+        let l2 = DiskBlockCache::open_resilient(DiskCacheConfig {
+            cache_dir: cache_dir.clone(),
+            max_bytes: 32 * 1024 * 1024,
+            full_block_size: chunk_sz,
+            sub_block_size: 64 * 1024,
+            sub_zone_percent: 20,
+            preset: DiskCachePreset::Performance,
+            min_free_space_ratio: 0.0,
+            min_free_space_bytes: 0,
+            slab_max_bytes: 8 * 1024 * 1024,
+            ..DiskCacheConfig::default()
+        })
+        .unwrap();
+
+        let local = LocalBackend::new(&remote_root, WriteStrategy::StageAndUpload).unwrap();
+        let backend = Arc::new(InstrumentedBackend::new(local, Duration::ZERO, Duration::ZERO));
+        let sem = Arc::new(IoSemaphore::new(4));
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let cc = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem.clone(),
+            ChunkCacheConfig {
+                chunk_size: chunk_sz,
+                sub_chunk_size: 64 * 1024,
+                max_write_through_bytes: 512 * 1024, // strictly smaller than file_len!
+                max_cache_bytes: 2 * chunk_sz,
+                read_ahead_chunks: 0,
+                prefetch_workers: 0,
+                disk_cache: Some(l2.clone()),
+                disk_cache_namespace: String::from("stage-prof"),
+                ..ChunkCacheConfig::default()
+            },
+        ));
+        let mgr = StagingManager::new(
+            backend.clone(),
+            meta.clone(),
+            cc.clone(),
+            StagingConfig {
+                staging_dir: Some(tmp.join("stage")),
+                upload_workers: 1,
+                max_staging_bytes: 32 * 1024 * 1024,
+                conflict_protection: false,
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let base_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+        mgr.create_new_staged(701, "/render.mov").unwrap();
+        mgr.write_at(701, "/render.mov", &base_md, 0, false, false, &payload, true)
+            .unwrap();
+        mgr.on_handle_closed(701);
+        assert!(mgr.flush_all(Duration::from_secs(5)));
+        l2.flush_blocking();
+
+        let remote_md = backend.stat("/render.mov").unwrap();
+        assert_eq!(remote_md.size, file_len as u64);
+
+        // Now open a BRAND-NEW cold L1 ChunkCache pointing to the same L2 SSD cache and read
+        // back the entire 1.5 MiB uploaded file -> MUST hit L2 SSD with ZERO remote reads!
+        backend.read_calls.store(0, Ordering::SeqCst);
+        let cold_cc = ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig {
+                chunk_size: chunk_sz,
+                sub_chunk_size: 64 * 1024,
+                max_cache_bytes: 2 * chunk_sz,
+                read_ahead_chunks: 0,
+                prefetch_workers: 0,
+                disk_cache: Some(l2.clone()),
+                disk_cache_namespace: String::from("stage-prof"),
+                ..ChunkCacheConfig::default()
+            },
+        );
+        let fp = ContentFingerprint::new(
+            remote_md.size,
+            remote_md.last_write_time,
+            remote_md.etag.as_deref(),
+        );
+        let tracker = SeqReadTracker::new();
+        let mut got = Vec::with_capacity(file_len);
+        let mut pos = 0usize;
+        while pos < file_len {
+            let mut buf = vec![0u8; chunk_sz];
+            let n = cold_cc
+                .read_at_fingerprinted(
+                    888,
+                    "/render.mov",
+                    remote_md.size,
+                    Some(fp),
+                    pos as u64,
+                    &mut buf,
+                    &tracker,
+                )
+                .unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+            pos += n;
+        }
+        assert_eq!(got, payload);
+        assert_eq!(
+            backend.read_calls.load(Ordering::SeqCst),
+            0,
+            "reading freshly uploaded multi-chunk file must hit L2 Write-Through with 0 remote reads"
+        );
+        assert_eq!(cold_cc.l2_hit_count(), 6);
+
+        drop(cold_cc);
+        drop(mgr);
+        drop(cc);
+        l2.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -75,7 +75,11 @@ $bundleFiles = @(
     @{ Src = (Join-Path $RepoRoot "README.ko.md"); Dst = "README.ko.md" },
     @{ Src = (Join-Path $RepoRoot "CHANGELOG.md"); Dst = "CHANGELOG.md" },
     @{ Src = (Join-Path $RepoRoot "docs\shared-file-locking.md"); Dst = "docs\shared-file-locking.md" },
-    @{ Src = (Join-Path $RepoRoot "docs\shared-file-locking.ko.md"); Dst = "docs\shared-file-locking.ko.md" }
+    @{ Src = (Join-Path $RepoRoot "docs\shared-file-locking.ko.md"); Dst = "docs\shared-file-locking.ko.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\ssd-block-cache.md"); Dst = "docs\ssd-block-cache.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\ssd-block-cache.ko.md"); Dst = "docs\ssd-block-cache.ko.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\cloud-drive-setup.md"); Dst = "docs\cloud-drive-setup.md" },
+    @{ Src = (Join-Path $RepoRoot "docs\cloud-drive-setup.ko.md"); Dst = "docs\cloud-drive-setup.ko.md" }
 )
 foreach ($item in $bundleFiles) {
     if (-not (Test-Path $item.Src)) {

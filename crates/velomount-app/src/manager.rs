@@ -14,22 +14,26 @@ use std::time::Duration;
 use velomount_core::{
     is_app_lock_rel_path, is_velolock_filename,
     winfsp_dl::{FileSystemHost, MountOptions},
-    ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, FileLockConfig, FileLockMode,
-    FileLockNoticeHook, FtpBackend, FtpConfig, FtpEncoding, FtpSecurityMode, HostKeyPolicy,
-    HttpDirAuth, HttpDirBackend, HttpDirConfig, LocalBackend, LockSnapshotEntry, NfsBackend,
-    NfsConfig, OneDriveBackend, OneDriveConfig, RefreshTokenRotatedHook, SftpAuth, SftpBackend,
-    SftpConfig, SmbBackend, SmbConfig, StagingConfig, StorageBackend, TlsCertPolicy,
-    UploadConflictHook, UploadErrorHook, UploadSuccessHook, VeloVfs, VeloVfsConfig,
-    VfsTransferSnapshot, WriteStrategy,
+    ChunkCacheConfig, CloudBackend, CloudConfig, CloudProvider, DiskBlockCache,
+    DiskCacheCipherMode, DiskCacheConfig, DiskCacheHealthHook, DiskCacheStats, DropboxBackend,
+    DropboxConfig, FileLockConfig, FileLockMode, FileLockNoticeHook, FtpBackend, FtpConfig,
+    FtpEncoding, FtpSecurityMode, HostKeyPolicy, HttpDirAuth, HttpDirBackend, HttpDirConfig,
+    LocalBackend, LockSnapshotEntry, NfsBackend, NfsConfig, OneDriveBackend, OneDriveConfig,
+    RefreshTokenRotatedHook, SftpAuth, SftpBackend, SftpConfig, SmbBackend, SmbConfig,
+    StagingConfig, StorageBackend, TlsCertPolicy, UploadConflictHook, UploadErrorHook,
+    UploadSuccessHook, VeloVfs, VeloVfsConfig, VfsTransferSnapshot, WriteStrategy,
 };
 
-use crate::about_wnd::{refresh_about_if_open, velomount_file_lock_guide_url};
+use crate::about_wnd::{
+    refresh_about_if_open, velomount_disk_cache_guide_url, velomount_file_lock_guide_url,
+};
 use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
-    default_known_hosts_path, default_known_tls_certs_path, export_profiles_to_json_file,
-    import_profiles_from_json_file, AppConfig, DriveProfile, FtpSecurityKind, HostKeyMode,
-    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    default_disk_cache_dir, default_known_hosts_path, default_known_tls_certs_path,
+    export_profiles_to_json_file, import_profiles_from_json_file, AppConfig, DiskCacheAppConfig,
+    DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
+use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
 use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
 use crate::fluent_ui::backend_visual_spec;
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
@@ -255,6 +259,8 @@ struct ManagerInner {
     /// and active mounts so simultaneous mounts to the same host IP never collide with
     /// `STATUS_OBJECT_NAME_COLLISION`.
     active_share_tags: HashMap<String, String>,
+    /// Lazily opened shared global L2 SSD block cache pool (`S3-FIFO` dual-zone slabs).
+    disk_cache: Option<Arc<DiskBlockCache>>,
     pending_notices: VecDeque<TrayNotice>,
     activity_log: VecDeque<ActivityLogEntry>,
     activity_seq: u64,
@@ -285,6 +291,7 @@ impl MountManager {
                 states: HashMap::new(),
                 active_hosts: HashMap::new(),
                 active_share_tags: HashMap::new(),
+                disk_cache: None,
                 pending_notices: VecDeque::new(),
                 activity_log: VecDeque::with_capacity(64),
                 activity_seq: 0,
@@ -366,8 +373,247 @@ impl MountManager {
         set_language_preference(&norm);
         refresh_about_if_open();
         refresh_activity_log_if_open();
+        refresh_disk_cache_wnd_if_open();
         self.post_ui_update();
         Ok(())
+    }
+
+    /// Returns a snapshot of the global L2 SSD cache configuration.
+    pub fn disk_cache_config(&self) -> DiskCacheAppConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .disk_cache
+            .clone()
+    }
+
+    fn make_disk_cache_health_hook(self: &Arc<Self>) -> DiskCacheHealthHook {
+        let weak_mgr = Arc::downgrade(self);
+        Arc::new(move |healthy, detail| {
+            if let Some(mgr) = weak_mgr.upgrade() {
+                if healthy {
+                    mgr.record_activity(
+                        ActivityLevel::Success,
+                        t("dcache.source_tag"),
+                        t("alog.ev.disk_cache_recovered"),
+                    );
+                    mgr.push_notice(
+                        t("notice.disk_cache_recovered_title"),
+                        t("notice.disk_cache_recovered_body"),
+                        NoticeLevel::Info,
+                    );
+                } else {
+                    mgr.record_activity(
+                        ActivityLevel::Warning,
+                        t("dcache.source_tag"),
+                        tf("alog.ev.disk_cache_degraded", &[("reason", detail)]),
+                    );
+                    mgr.push_notice_with_url(
+                        t("notice.disk_cache_degraded_title"),
+                        t("notice.disk_cache_degraded_body"),
+                        NoticeLevel::Warning,
+                        Some(velomount_disk_cache_guide_url(Some("external-ssd"))),
+                    );
+                }
+                refresh_disk_cache_wnd_if_open();
+                mgr.post_ui_update();
+            }
+        })
+    }
+
+    /// Lazily opens or returns the shared global L2 SSD block cache if enabled in settings.
+    pub fn ensure_disk_cache_handle(self: &Arc<Self>) -> Option<Arc<DiskBlockCache>> {
+        let mut cfg_snapshot = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.config.disk_cache.enabled {
+                return None;
+            }
+            if let Some(ref existing) = guard.disk_cache {
+                return Some(existing.clone());
+            }
+            guard.config.disk_cache.clone()
+        };
+
+        let cache_dir = {
+            let raw = cfg_snapshot.cache_dir.trim();
+            if raw.is_empty() {
+                default_disk_cache_dir()
+            } else {
+                PathBuf::from(raw)
+            }
+        };
+        let (cipher_mode, master_key, key_generated) = if cfg_snapshot.encrypt_blocks {
+            match cfg_snapshot.ensure_or_decrypt_master_key() {
+                Ok((mk, generated)) => (DiskCacheCipherMode::Auto, Some(mk), generated),
+                Err(e) => {
+                    self.record_activity(
+                        ActivityLevel::Error,
+                        t("dcache.source_tag"),
+                        tf("alog.ev.disk_cache_error", &[("error", e.as_str())]),
+                    );
+                    return None;
+                }
+            }
+        } else {
+            (DiskCacheCipherMode::Off, None, false)
+        };
+
+        if key_generated {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.config.disk_cache.encrypted_master_key_hex =
+                cfg_snapshot.encrypted_master_key_hex.clone();
+            let _ = guard.config.save_default();
+        }
+
+        let max_gib = cfg_snapshot.max_size_gib.clamp(1, 1024);
+        let min_free_gib = cfg_snapshot.min_free_gib.min(256);
+        let core_cfg = DiskCacheConfig {
+            cache_dir,
+            max_bytes: max_gib * 1024 * 1024 * 1024,
+            preset: cfg_snapshot.preset.into(),
+            cipher_mode,
+            master_key,
+            min_free_space_ratio: 0.10,
+            min_free_space_bytes: min_free_gib * 1024 * 1024 * 1024,
+            on_health_change: Some(self.make_disk_cache_health_hook()),
+            ..DiskCacheConfig::default()
+        };
+
+        match DiskBlockCache::open_resilient(core_cfg) {
+            Ok(handle) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.config.disk_cache.enabled {
+                    drop(guard);
+                    handle.shutdown();
+                    return None;
+                }
+                if let Some(ref existing) = guard.disk_cache {
+                    let ret = existing.clone();
+                    drop(guard);
+                    handle.shutdown();
+                    return Some(ret);
+                }
+                guard.disk_cache = Some(handle.clone());
+                Some(handle)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.record_activity(
+                    ActivityLevel::Error,
+                    t("dcache.source_tag"),
+                    tf("alog.ev.disk_cache_error", &[("error", msg.as_str())]),
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns live L2 SSD cache telemetry if enabled (lazily opens when `open_if_enabled` is true).
+    pub fn disk_cache_stats(self: &Arc<Self>, open_if_enabled: bool) -> Option<DiskCacheStats> {
+        let handle = if open_if_enabled {
+            self.ensure_disk_cache_handle()
+        } else {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disk_cache
+                .clone()
+        };
+        handle.map(|h| h.stats())
+    }
+
+    /// Saves updated global L2 SSD cache settings and reloads the shared pool handle.
+    /// Returns `Ok(has_active_mounts)` so the UI can remind the user that running drives
+    /// will pick up the updated cache handle on reconnect.
+    pub fn update_disk_cache_config(
+        self: &Arc<Self>,
+        mut next_cfg: DiskCacheAppConfig,
+    ) -> Result<bool, String> {
+        next_cfg.cache_dir = next_cfg.cache_dir.trim().to_string();
+        if next_cfg.cache_dir.is_empty() {
+            next_cfg.cache_dir = default_disk_cache_dir().to_string_lossy().into_owned();
+        }
+        next_cfg.max_size_gib = next_cfg.max_size_gib.clamp(1, 1024);
+        next_cfg.min_free_gib = next_cfg.min_free_gib.min(256);
+
+        let (old_handle, has_active_mounts) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Preserve existing DPAPI-encrypted master key so toggling other fields does not rotate it
+            if next_cfg.encrypted_master_key_hex.is_empty() {
+                next_cfg.encrypted_master_key_hex =
+                    guard.config.disk_cache.encrypted_master_key_hex.clone();
+            }
+            if next_cfg.enabled && next_cfg.encrypt_blocks {
+                let _ = next_cfg.ensure_or_decrypt_master_key()?;
+            }
+            guard.config.disk_cache = next_cfg.clone();
+            guard.config.save_default()?;
+            let prev = guard.disk_cache.take();
+            let active = !guard.active_hosts.is_empty();
+            (prev, active)
+        };
+
+        if let Some(prev) = old_handle {
+            // Note: existing mounted drives keep their Arc<DiskBlockCache> until unmount;
+            // flushing here ensures index.vmeta is safely persisted before opening the new handle.
+            prev.flush_blocking();
+        }
+        if next_cfg.enabled {
+            let _ = self.ensure_disk_cache_handle();
+        }
+        refresh_disk_cache_wnd_if_open();
+        self.post_ui_update();
+        Ok(has_active_mounts)
+    }
+
+    /// Clears all persisted L2 SSD slab files and resets the S3-FIFO index.
+    pub fn clear_disk_cache_blocking(self: &Arc<Self>) -> Result<(), String> {
+        let existing = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disk_cache
+            .clone();
+        if let Some(dc) = existing {
+            dc.clear_all_blocking();
+        } else {
+            let dir_str = self.disk_cache_config().cache_dir;
+            let dir = PathBuf::from(dir_str.trim());
+            if dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        let s = name.to_string_lossy();
+                        if s.ends_with(".vcache") || s == "index.vmeta" || s == "index.vmeta.tmp" {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+        self.record_activity(
+            ActivityLevel::Info,
+            t("dcache.source_tag"),
+            t("alog.ev.disk_cache_cleared"),
+        );
+        refresh_disk_cache_wnd_if_open();
+        Ok(())
+    }
+
+    /// Probes for a reconnected external/Thunderbolt SSD when L2 cache is degraded.
+    pub fn try_recover_disk_cache(&self) -> bool {
+        let existing = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disk_cache
+            .clone();
+        let ok = existing.is_some_and(|dc| dc.try_recover_now());
+        if ok {
+            refresh_disk_cache_wnd_if_open();
+        }
+        ok
     }
 
     /// Returns the user's custom shared-file-lock display name (empty means OS `USERNAME@COMPUTERNAME`).
@@ -689,6 +935,13 @@ impl MountManager {
                 let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
                 let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
                 let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
+                let disk_cache = if profile.use_disk_cache
+                    && profile.backend_kind != ProfileBackendKind::LocalFolder
+                {
+                    mgr.ensure_disk_cache_handle()
+                } else {
+                    None
+                };
                 let res = build_and_mount_profile(
                     &profile,
                     Some(upload_ok_hook),
@@ -696,6 +949,7 @@ impl MountManager {
                     Some(conflict_hook),
                     Some(lock_hook),
                     Some(od_refresh_hook),
+                    disk_cache,
                     &lock_owner_override,
                     &share_tag,
                     true,
@@ -932,6 +1186,13 @@ impl MountManager {
         let conflict_hook = self.make_upload_conflict_hook(profile.name.clone());
         let lock_hook = self.make_file_lock_notice_hook(profile.name.clone());
         let od_refresh_hook = self.make_onedrive_refresh_hook(profile.id.clone());
+        let disk_cache = if profile.use_disk_cache
+            && profile.backend_kind != ProfileBackendKind::LocalFolder
+        {
+            self.ensure_disk_cache_handle()
+        } else {
+            None
+        };
         let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
         let prof_name = profile.name.clone();
         match build_and_mount_profile(
@@ -941,6 +1202,7 @@ impl MountManager {
             Some(conflict_hook),
             Some(lock_hook),
             Some(od_refresh_hook),
+            disk_cache,
             &lock_owner_override,
             &share_tag,
             false,
@@ -1171,6 +1433,15 @@ impl MountManager {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.states.insert(id, MountState::Stopped);
         }
+        let dc = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disk_cache
+            .take();
+        if let Some(cache) = dc {
+            cache.shutdown();
+        }
         self.post_ui_update();
     }
 }
@@ -1247,12 +1518,15 @@ fn build_and_mount_profile(
     upload_conflict_hook: Option<UploadConflictHook>,
     file_lock_notice_hook: Option<FileLockNoticeHook>,
     onedrive_refresh_hook: Option<RefreshTokenRotatedHook>,
+    disk_cache: Option<Arc<DiskBlockCache>>,
     lock_owner_override: &str,
     share_tag_override: &str,
     apply_drive_icon: bool,
 ) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
     let chunk_bytes = prof.chunk_size_mib.clamp(1, 16) * 1024 * 1024;
     let max_cache_bytes = prof.max_cache_mib.max(prof.chunk_size_mib).clamp(16, 4096) * 1024 * 1024;
+    let effective_disk_cache =
+        disk_cache.filter(|dc| chunk_bytes <= dc.config().full_block_size);
 
     let is_sftp_low_spec =
         prof.backend_kind == ProfileBackendKind::Sftp && prof.sftp_low_spec_server;
@@ -1293,6 +1567,8 @@ fn build_and_mount_profile(
             } else {
                 default_cc.prefetch_workers
             },
+            disk_cache: effective_disk_cache,
+            disk_cache_namespace: prof.id.clone(),
             ..default_cc
         },
         staging: StagingConfig {
@@ -1341,6 +1617,29 @@ fn build_and_mount_profile(
                 vfs,
                 MountOptions::network("velomount", share_tag_override)
                     .with_file_system_name("VeloOneDrive")
+                    .with_read_only(prof.read_only),
+                mp_arg,
+                apply_drive_icon,
+            )
+        }
+        ProfileBackendKind::Dropbox => {
+            let cfg =
+                build_dropbox_config_for_profile(prof, remote_root, onedrive_refresh_hook)?;
+            let backend = Arc::new(DropboxBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "Dropbox"), ("error", err.as_str())],
+                )
+            })?);
+            let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
+                let err = e.to_string();
+                tf("err.vfs_init_failed", &[("error", err.as_str())])
+            })?;
+            mount_vfs_host(
+                vfs,
+                MountOptions::network("velomount", share_tag_override)
+                    .with_file_system_name("VeloDropbox")
                     .with_read_only(prof.read_only),
                 mp_arg,
                 apply_drive_icon,
@@ -1761,6 +2060,7 @@ fn build_cloud_config_for_profile(
             })
         }
         ProfileBackendKind::OneDrive
+        | ProfileBackendKind::Dropbox
         | ProfileBackendKind::Sftp
         | ProfileBackendKind::Ftp
         | ProfileBackendKind::Smb
@@ -1797,6 +2097,38 @@ fn build_onedrive_config_for_profile(
     }
 
     let mut cfg = OneDriveConfig::new(access_token, refresh_token, client_id, client_secret)
+        .with_root(remote_root);
+    if let Some(hook) = rotation_hook {
+        cfg = cfg.with_refresh_token_rotated_hook(hook);
+    }
+    Ok(cfg)
+}
+
+fn build_dropbox_config_for_profile(
+    prof: &DriveProfile,
+    remote_root: &str,
+    rotation_hook: Option<RefreshTokenRotatedHook>,
+) -> Result<DropboxConfig, String> {
+    let access_token = prof.decrypt_secret()?;
+    let refresh_token = prof.decrypt_oauth_refresh_token()?;
+    let client_secret = prof.decrypt_oauth_client_secret()?;
+    let client_id = {
+        let cid = prof.cloud_client_id.trim();
+        if cid.is_empty() {
+            None
+        } else {
+            Some(cid.to_string())
+        }
+    };
+
+    if access_token.is_none() && refresh_token.is_none() {
+        return Err(String::from(t("err.dropbox_token_required")));
+    }
+    if refresh_token.is_some() && client_id.is_none() {
+        return Err(String::from(t("err.dropbox_client_required")));
+    }
+
+    let mut cfg = DropboxConfig::new(access_token, refresh_token, client_id, client_secret)
         .with_root(remote_root);
     if let Some(hook) = rotation_hook {
         cfg = cfg.with_refresh_token_rotated_hook(hook);
@@ -2003,6 +2335,45 @@ pub fn test_profile_connection(prof: &DriveProfile) -> Result<ConnectionTestRepo
                     &[
                         ("proto", "OneDrive"),
                         ("target", "Microsoft OneDrive (Graph API)"),
+                        ("root", remote_root),
+                        ("ms", ms.as_str()),
+                    ],
+                ),
+            })
+        }
+        ProfileBackendKind::Dropbox => {
+            let cfg = build_dropbox_config_for_profile(prof, remote_root, None)?;
+            let backend = DropboxBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "Dropbox"), ("error", err.as_str())],
+                )
+            })?;
+            let root_md = backend.stat("/").map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.remote_root_stat_failed",
+                    &[("root", remote_root), ("error", err.as_str())],
+                )
+            })?;
+            if !root_md.is_dir() {
+                return Err(tf("err.remote_root_not_dir", &[("root", remote_root)]));
+            }
+            let _ = backend.space_info();
+            let ms = started.elapsed().as_millis().to_string();
+            drop(backend);
+
+            Ok(ConnectionTestReport {
+                status_bar_summary: tf(
+                    "conn.cloud_summary",
+                    &[("proto", "Dropbox"), ("ms", ms.as_str())],
+                ),
+                dialog_body: tf(
+                    "conn.cloud_dialog",
+                    &[
+                        ("proto", "Dropbox"),
+                        ("target", "Dropbox (API v2)"),
                         ("root", remote_root),
                         ("ms", ms.as_str()),
                     ],
@@ -2257,6 +2628,7 @@ fn preferred_share_tag_for_profile(prof: &DriveProfile) -> String {
         ProfileBackendKind::WebDav
         | ProfileBackendKind::GoogleDrive
         | ProfileBackendKind::OneDrive
+        | ProfileBackendKind::Dropbox
         | ProfileBackendKind::HttpDir
         | ProfileBackendKind::LocalFolder => prof.name.trim(),
     };
@@ -2481,6 +2853,21 @@ pub fn connect_remote_dir_session(prof: &DriveProfile) -> Result<RemoteDirSessio
                 tf(
                     "err.connect_auth_failed",
                     &[("proto", "OneDrive"), ("error", err.as_str())],
+                )
+            })?;
+            Ok(RemoteDirSession {
+                inner: Box::new(backend),
+                base_prefix: String::from("/"),
+                initial_rel_path: requested_path,
+            })
+        }
+        ProfileBackendKind::Dropbox => {
+            let cfg = build_dropbox_config_for_profile(prof, "/", None)?;
+            let backend = DropboxBackend::connect(cfg).map_err(|e| {
+                let err = e.to_string();
+                tf(
+                    "err.connect_auth_failed",
+                    &[("proto", "Dropbox"), ("error", err.as_str())],
                 )
             })?;
             Ok(RemoteDirSession {

@@ -5,6 +5,29 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [v0.1.6] - 2026-12-27
+
+### Added / 주요 기능 추가
+- **Native Dropbox HTTP API v2 Engine & OAuth2 PKCE Browser Sign-In — 11th Built-In Protocol ([#1](https://github.com/fail-gonghack/VeloMount/issues/1)):**
+  Implemented a pure safe-Rust (`#![forbid(unsafe_code)]`) Dropbox HTTP API v2 backend in `velomount-core` with **zero added external crates** (`316` dependencies, `0` copyleft crates).
+  - Supports RFC 8252 loopback + RFC 7636 `S256` PKCE browser sign-in (`token_access_type=offline`, no `client_secret` required for desktop App Keys), automatic single-flight `401` token refresh, and Windows DPAPI refresh-token rotation persistence.
+  - Includes RFC 8259 HTTP-Header-Safe `Dropbox-API-Arg` JSON escaping (`\uXXXX` UTF-16 encoding for non-ASCII paths such as Korean Hangul and emoji surrogate pairs), direct 1-RTT HTTP `Range` partial reads (`/2/files/download`), `8 MiB` (`4 MiB`-aligned) streaming `upload_session/{start, append_v2, finish}` uploads with live Dashboard progress, atomic `move_v2` overwrite renames, non-downloadable cloud stub (`.paper`/`.gdoc`) filtering, Remote Folder Browser & Connection Test support, and bilingual Cloud/OAuth setup & troubleshooting guides (`docs/cloud-drive-setup*.md`, including MEGA via `MEGAcmd` WebDAV / MEGA S4).
+- **네이티브 Dropbox HTTP API v2 엔진 및 OAuth2 PKCE 브라우저 로그인 추가 — 11번째 내장 프로토콜 ([#1](https://github.com/fail-gonghack/VeloMount/issues/1)):**
+  외부 크레이트 추가 없이(`316`개 유지, 카피레프트 `0`건) 순수 안전 Rust(`#![forbid(unsafe_code)]`)로 Dropbox HTTP API v2 네이티브 백엔드를 직접 구현했습니다.
+  - 데스크톱 `App Key`만으로 영구 자동 갱신이 가능한 OAuth2 PKCE(`token_access_type=offline`) 브라우저 로그인과 회전 리프레시 토큰 Windows DPAPI 자동 저장을 지원합니다.
+  - `Dropbox-API-Arg` 헤더 한글·이모지 `\uXXXX` 유니코드 안전 직렬화, `/2/files/download` 1-RTT 직접 HTTP `Range` 부분 읽기, `8 MiB`(`4 MiB` 배수) 스트리밍 대용량 업로드 세션 및 실시간 업로드 진행률, `move_v2` 덮어쓰기 리네임, 비다운로드 클라우드 문서(`.paper`/`.gdoc`) 안전 필터링, 원격 폴더 브라우저·연결 테스트 통합 및 클라우드 연동·오류 해결 가이드(`docs/cloud-drive-setup.ko.md`, Dropbox `Team Scopes` 루프·MEGA 연동 포함)를 추가했습니다.
+- **Global Persistent SSD Block Cache (`L2 Cache`) & Efficiency Report UI:**
+  Added an optional shared persistent L2 block cache pool across all 11 remote protocols on internal NVMe or external Thunderbolt/USB SSDs (`velomount-core::disk_cache` + `velomount-app`).
+  - **Dual-Zone Aligned Slabs + Scan-Resistant `S3-FIFO`:** Stores only read `256 KiB` / `4 MiB` blocks inside `<= 256 MiB` exFAT/NTFS-safe containers with zero-copy trailer reads, lock-free parallel reads (honest `FILE_FLAG_NO_BUFFERING` Cold Direct I/O measured at `3,680–3,840 MiB/s` internal NVMe / `2,380–2,400 MiB/s` Thunderbolt external SSD), 2-thread parallel writers, post-upload Write-Through seeding, and `100%` hot working-set survival through giant one-shot folder scans.
+  - **3-Tier Endurance Presets & Optional AEAD Encryption:** Choose **`Performance`**, **`Balanced`** *(default)*, or **`Endurance (2-Hit)`** *(cuts SSD TBW up to `81.7%`)*, plus optional hardware-accelerated **`AES-256-GCM`** (`ChaCha20-Poly1305` fallback) block encryption protected by a Windows DPAPI master key.
+  - **External SSD Hot-Unplug Resilience & Efficiency Report:** Unplugging an external SSD falls back seamlessly to RAM without dropping active mounts and auto-recovers on reconnect; trailing slabs auto-shrink when host free disk space runs low. Includes a 2-tab Win11 Fluent **SSD Block Cache (`Settings` & `Efficiency Report`)** dialog displaying L1/L2/Remote breakdown, saved traffic/time, TBW avoided, a 14-day daily chart, and workload recommendations (`docs/ssd-block-cache*.md`).
+- **전역 영구 SSD 블록 캐시(`L2 Cache`) 및 효율 리포트 창 추가:**
+  내장 NVMe 또는 썬더볼트/USB 외장 SSD를 11종 원격 프로토콜이 공유하는 영구 블록 캐시 풀로 활용할 수 있습니다.
+  - **이중 정렬 슬랩 + 스캔 내성 `S3-FIFO` + 제로카피:** 실제 읽은 `256 KiB` / `4 MiB` 블록만 `<= 256 MiB` 컨테이너(exFAT·NTFS 호환)에 보관하며, 제로카피 트레일러 + 락 없는 병렬 읽기(OS 캐시 우회 Cold `Direct I/O` 실측 내장 NVMe `3,680~3,840 MiB/s` · 썬더볼트 외장 `2,380~2,400 MiB/s`), 2스레드 병렬 기록, 업로드 직후 L2 Write-Through 및 대용량 스캔 속 핫 작업 세트 `100%` 보존을 제공합니다.
+  - **3단계 수명·성능 프리셋 & 블록 암호화 & 핫-언플러그 폴백:** `최고 성능` · `균형(권장)` · `수명 보호(2-Hit, SSD 쓰기량 최대 81.7% 절감)` 프리셋, DPAPI 마스터키 기반 `AES-256-GCM` 하드웨어 가속 암호화, 외장 SSD 분리 시 무중단 RAM 폴백 및 자동 복구, 디스크 여유 부족 시 슬랩 자동 축소, 14일 일별 차트와 워크로드 적합성 진단을 제공하는 2-탭 **SSD 블록 캐시(`설정` · `효율 리포트`)** 창 및 사용자 가이드(`docs/ssd-block-cache.ko.md`)를 추가했습니다.
+
+---
+
 ## [v0.1.5] - 2026-12-27
 
 ### Bug Fixes & Native OneDrive Engine / OneDrive 네이티브 엔진 교체 및 버그 수정

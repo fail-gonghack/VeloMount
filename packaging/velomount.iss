@@ -8,7 +8,7 @@
 ;   the official WinFsp release page if WinFsp is not yet installed.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.5"
+  #define MyAppVersion "0.1.6"
 #endif
 
 #ifndef MyStageDir
@@ -84,6 +84,10 @@ Source: "..\README.ko.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\shared-file-locking.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\shared-file-locking.ko.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\ssd-block-cache.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\ssd-block-cache.ko.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\cloud-drive-setup.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\cloud-drive-setup.ko.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\VeloMount"; Filename: "{app}\velomount.exe"

@@ -22,6 +22,7 @@ body:
         - "HTTP / HTTPS Web Folder (Autoindex)"
         - "S3 / MinIO / Cloudflare R2 / Backblaze B2"
         - "Microsoft OneDrive (OAuth2 PKCE)"
+        - "Dropbox (OAuth2 PKCE)"
         - "Google Drive (OAuth2 PKCE)"
         - "Local Folder"
         - "Windows Explorer / VFS Cache"
@@ -33,8 +34,8 @@ body:
     id: version
     attributes:
       label: "VeloMount Version / 버전"
-      description: "Shown in About VeloMount (e.g. v0.1.2)"
-      placeholder: "v0.1.2"
+      description: "Shown in About VeloMount (e.g. v0.1.6)"
+      placeholder: "v0.1.6"
     validations:
       required: true
 

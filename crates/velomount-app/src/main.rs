@@ -15,6 +15,7 @@
 mod about_wnd;
 mod activity_log;
 mod config;
+mod disk_cache_wnd;
 mod drive_icon;
 mod fluent_ui;
 mod i18n;
@@ -36,6 +37,9 @@ use activity_log::{
     activity_log_window_hwnd, close_activity_log_if_open, show_activity_log_window,
 };
 use config::{AppConfig, DriveProfile, ProfileBackendKind};
+use disk_cache_wnd::{
+    close_disk_cache_wnd_if_open, disk_cache_window_hwnd, show_disk_cache_window,
+};
 use manager::{test_profile_connection, MountManager};
 use settings_wnd::{close_settings_if_open, settings_window_hwnd, show_settings_window};
 use tray::{TrayHost, TRAY_HOST_CLASS_NAME};
@@ -208,10 +212,12 @@ fn run_self_test() -> Result<(), String> {
         assert_eq!(refreshed_txt, "Fresh remote update!");
         println!("[4/7] Verified pre-mount Connection Test, live mount '{drive}\\', and Tray Cache Refresh");
 
-        // 5. Open & close Activity Log window + About & Settings -> verify all HWNDs destroyed to 0 while drive stays alive!
+        // 5. Open & close Activity Log + Disk Cache + About & Settings -> verify all HWNDs destroyed to 0 while drive stays alive!
         let alog_h = show_activity_log_window(manager.clone(), settings_h, tray.icon_idle);
+        let dcache_h = show_disk_cache_window(manager.clone(), settings_h, tray.icon_idle);
         pump_pending_messages();
         assert_ne!(alog_h, 0);
+        assert_ne!(dcache_h, 0);
         assert!(
             !manager.activity_log_snapshot().is_empty(),
             "activity log must record live mount events"
@@ -224,10 +230,16 @@ fn run_self_test() -> Result<(), String> {
             "live read on mounted drive must increment transfer read counter"
         );
 
+        close_disk_cache_wnd_if_open();
         close_activity_log_if_open();
         close_about_if_open();
         close_settings_if_open();
         pump_pending_messages();
+        assert_eq!(
+            disk_cache_window_hwnd(),
+            0,
+            "Disk Cache window must be destroyed on close"
+        );
         assert_eq!(activity_log_window_hwnd(), 0, "Activity Log window must be destroyed on close");
         assert_eq!(about_window_hwnd(), 0, "About window must be destroyed on close");
         assert_eq!(settings_window_hwnd(), 0, "Settings window must be destroyed on close");

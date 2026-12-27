@@ -12,6 +12,7 @@ pub mod chunk_cache;
 #[cfg(feature = "cloud")]
 pub mod cloud;
 pub mod concurrency;
+pub mod disk_cache;
 pub mod file_lock;
 #[cfg(feature = "lan")]
 pub mod ftp;
@@ -35,6 +36,7 @@ pub mod vfs;
 
 #[cfg(feature = "cloud")]
 pub use cloud::{
+    dropbox::{to_dropbox_header_json, DropboxBackend, DropboxConfig},
     oauth::{
         parse_google_client_secret_json, run_pkce_browser_login, ImportedGoogleClient,
         OAuthPkceRequest, OAuthProvider, OAuthTokenResult, DEFAULT_OAUTH_CALLBACK_PORT,
@@ -67,6 +69,12 @@ pub use backend::{
 };
 pub use chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 pub use concurrency::{IoSemaphore, SemaphorePermit};
+pub use disk_cache::{
+    cipher_display_name, compute_block_key, cpu_supports_aes_ni, current_epoch_day,
+    epoch_day_to_month_day, resolve_cipher_id, ContentFingerprint, DiskBlockCache,
+    DiskCacheCipherMode, DiskCacheConfig, DiskCacheDailyBucket, DiskCacheHealthHook,
+    DiskCacheMasterKey, DiskCachePreset, DiskCacheStats, DiskCacheVerdict,
+};
 pub use file_lock::{
     default_lock_owner_label, is_velolock_filename, lockfile_path_for, target_path_from_lockfile,
     FileLockConfig, FileLockManager, FileLockMode, FileLockNoticeHook, LockAcquireOutcome,

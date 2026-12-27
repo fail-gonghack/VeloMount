@@ -1,29 +1,36 @@
 // Copyright 2026 VeloMount Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Adaptive two-tier byte-bounded LRU chunk cache with Singleflight in-flight request
-//! coalescing, asynchronous sequential Read-ahead prefetching, and post-flush small-file
-//! Write-Through caching.
+//! Adaptive two-tier byte-bounded S3-FIFO chunk cache with Singleflight in-flight request
+//! coalescing, asynchronous sequential Read-ahead prefetching, and post-flush Write-Through caching.
 //!
+//! - **Byte-Bounded S3-FIFO RAM Eviction (`Small` 15% / `Main` 85% / `Ghost`):**
+//!   Protects hot working-set RAM blocks against 1-shot giant sequential scans (e.g. copying
+//!   or streaming a multi-gigabyte video) while turning every L1 read hit into an `O(1)` 2-bit
+//!   counter increment (eliminating `BTreeMap` removal/re-insertion on the hot path).
 //! - **Cold non-sequential / random seeks:** fetches an aligned sub-chunk (default `256 KiB`)
 //!   instead of a full `4 MiB` chunk, cutting random seek bandwidth up to `16x` and slashing
 //!   media scrubbing / thumbnail sniffing latency.
 //! - **Sequential stream promotion:** once consecutive reads establish a sequential stream,
 //!   promotes to full `chunk_size` (`4 MiB ~ 8 MiB`) fetches, evicts overlapping sub-chunks
 //!   atomically with zero byte-accounting drift, and drives background Read-ahead workers.
-//! - **Small-file Write-Through:** accepts verified post-flush small-file payloads directly
-//!   into chunk 0 under strict generation guards so immediate post-write reads hit RAM with
-//!   zero remote round-trips.
+//! - **Small-file & Post-Upload Write-Through:** accepts verified post-flush payloads directly
+//!   into `Main` RAM (small files) and streams larger staged uploads into the persistent L2 SSD
+//!   block cache so immediate post-write reads hit local storage with zero remote round-trips.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::concurrency::IoSemaphore;
+use crate::disk_cache::{ContentFingerprint, DiskBlockCache};
 
 /// Configuration for `ChunkCache`.
 #[derive(Clone, Debug)]
@@ -44,6 +51,10 @@ pub struct ChunkCacheConfig {
     pub prefetch_workers: usize,
     /// Maximum time a foreground read waits for an I/O concurrency permit (default: 30s).
     pub read_permit_timeout: Duration,
+    /// Optional shared persistent Level-2 SSD block cache (`S3-FIFO` dual-zone slabs).
+    pub disk_cache: Option<Arc<DiskBlockCache>>,
+    /// Namespace key isolating this drive/profile inside a shared global `disk_cache` pool.
+    pub disk_cache_namespace: String,
 }
 
 impl Default for ChunkCacheConfig {
@@ -56,6 +67,8 @@ impl Default for ChunkCacheConfig {
             read_ahead_chunks: 2,                 // up to 8 MiB read-ahead per sequential stream
             prefetch_workers: 2,
             read_permit_timeout: Duration::from_secs(30),
+            disk_cache: None,
+            disk_cache_namespace: String::new(),
         }
     }
 }
@@ -72,19 +85,35 @@ struct CacheBlockKey {
     is_full: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum L1Queue {
+    Small,
+    Main,
+}
+
 struct CachedBlock {
-    lru_tick: u64,
+    entry_id: u64,
+    queue: L1Queue,
+    /// 2-bit S3-FIFO access counter (`0..=3`) bumped in `O(1)` on every L1 RAM hit.
+    freq: u8,
     /// Zero-copy `Arc<Vec<u8>>` avoiding extra allocation + memcpy of `Arc::<[u8]>::from(Vec)`.
     bytes: Arc<Vec<u8>>,
 }
 
-struct LruStore {
+struct S3FifoStore {
     chunk_size: u64,
-    next_tick: u64,
+    next_entry_id: u64,
     current_bytes: usize,
+    small_bytes: usize,
+    main_bytes: usize,
     max_bytes: usize,
+    small_budget: usize,
+    ghost_cap: usize,
     blocks: HashMap<CacheBlockKey, CachedBlock>,
-    lru_order: BTreeMap<u64, CacheBlockKey>,
+    small_queue: VecDeque<(u64, CacheBlockKey)>,
+    main_queue: VecDeque<(u64, CacheBlockKey)>,
+    ghost_queue: VecDeque<CacheBlockKey>,
+    ghost_set: HashSet<CacheBlockKey>,
     /// Per-file count of currently cached blocks enabling `O(1)` fast-path `invalidate_file`.
     file_chunk_counts: HashMap<u64, usize>,
     /// Tracks active sub-chunk `start_offset`s under `(file_id, generation, chunk_index)` so
@@ -96,15 +125,32 @@ struct LruStore {
     generations: HashMap<u64, u64>,
 }
 
-impl LruStore {
+impl S3FifoStore {
     fn new(chunk_size: usize, max_bytes: usize) -> Self {
+        let cs = chunk_size.max(4096);
+        let small_budget = if max_bytes < cs.saturating_mul(2) {
+            0
+        } else {
+            ((max_bytes.saturating_mul(15)) / 100)
+                .max(cs)
+                .min(max_bytes - cs)
+        };
+        let est_blocks = (max_bytes / cs).max(16);
+        let ghost_cap = est_blocks.saturating_mul(2).clamp(64, 2048);
         Self {
-            chunk_size: chunk_size.max(4096) as u64,
-            next_tick: 1,
+            chunk_size: cs as u64,
+            next_entry_id: 1,
             current_bytes: 0,
+            small_bytes: 0,
+            main_bytes: 0,
             max_bytes,
+            small_budget,
+            ghost_cap,
             blocks: HashMap::new(),
-            lru_order: BTreeMap::new(),
+            small_queue: VecDeque::new(),
+            main_queue: VecDeque::new(),
+            ghost_queue: VecDeque::new(),
+            ghost_set: HashSet::new(),
             file_chunk_counts: HashMap::new(),
             sub_chunks_by_parent: HashMap::new(),
             epoch_floor: 0,
@@ -129,12 +175,32 @@ impl LruStore {
         }
     }
 
-    /// Removes `key` from all internal structures in lockstep (`blocks`, `lru_order`,
+    fn push_ghost(&mut self, key: CacheBlockKey) {
+        if self.ghost_cap == 0 || self.ghost_set.contains(&key) {
+            return;
+        }
+        while self.ghost_queue.len() >= self.ghost_cap {
+            if let Some(old) = self.ghost_queue.pop_front() {
+                self.ghost_set.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.ghost_queue.push_back(key);
+        self.ghost_set.insert(key);
+    }
+
+    /// Removes `key` from all internal structures in lockstep (`blocks`, queue byte counters,
     /// `current_bytes`, `file_chunk_counts`, and `sub_chunks_by_parent`).
+    /// Queue entries use `entry_id`-verified lazy tombstones for `O(1)` removal.
     fn remove_key(&mut self, key: &CacheBlockKey) -> Option<CachedBlock> {
         let removed = self.blocks.remove(key)?;
-        self.lru_order.remove(&removed.lru_tick);
-        self.current_bytes = self.current_bytes.saturating_sub(removed.bytes.len());
+        let len = removed.bytes.len();
+        self.current_bytes = self.current_bytes.saturating_sub(len);
+        match removed.queue {
+            L1Queue::Small => self.small_bytes = self.small_bytes.saturating_sub(len),
+            L1Queue::Main => self.main_bytes = self.main_bytes.saturating_sub(len),
+        }
         self.dec_file_count(key.file_id);
         if !key.is_full {
             let parent = (key.file_id, key.generation, key.start_offset / self.chunk_size);
@@ -150,22 +216,120 @@ impl LruStore {
         Some(removed)
     }
 
+    /// `O(1)` L1 cache hit: bumps the 2-bit S3-FIFO frequency counter with zero tree mutations.
     fn get(&mut self, key: &CacheBlockKey) -> Option<Arc<Vec<u8>>> {
         let block = self.blocks.get_mut(key)?;
-        self.lru_order.remove(&block.lru_tick);
-        let tick = self.next_tick;
-        self.next_tick += 1;
-        block.lru_tick = tick;
-        let data = block.bytes.clone();
-        self.lru_order.insert(tick, *key);
-        Some(data)
+        block.freq = block.freq.saturating_add(1).min(3);
+        Some(block.bytes.clone())
     }
 
     fn contains(&self, key: &CacheBlockKey) -> bool {
         self.blocks.contains_key(key)
     }
 
+    fn evict_from_main(&mut self) -> bool {
+        while let Some((eid, key)) = self.main_queue.pop_front() {
+            let Some(blk) = self.blocks.get_mut(&key) else {
+                continue;
+            };
+            if blk.entry_id != eid || blk.queue != L1Queue::Main {
+                continue;
+            }
+            if blk.freq > 0 {
+                blk.freq -= 1;
+                self.main_queue.push_back((eid, key));
+            } else {
+                let _ = self.remove_key(&key);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn evict_one(&mut self) -> bool {
+        loop {
+            if !self.small_queue.is_empty()
+                && (self.small_bytes > self.small_budget || self.main_bytes == 0)
+            {
+                let mut promoted = false;
+                while let Some((eid, key)) = self.small_queue.pop_front() {
+                    let Some(blk) = self.blocks.get(&key) else {
+                        continue;
+                    };
+                    if blk.entry_id != eid || blk.queue != L1Queue::Small {
+                        continue;
+                    }
+                    if blk.freq > 0 && self.small_budget > 0 && self.small_budget < self.max_bytes {
+                        let len = blk.bytes.len();
+                        let blk_mut = self.blocks.get_mut(&key).unwrap();
+                        blk_mut.queue = L1Queue::Main;
+                        blk_mut.freq = 0;
+                        self.small_bytes = self.small_bytes.saturating_sub(len);
+                        self.main_bytes = self.main_bytes.saturating_add(len);
+                        self.main_queue.push_back((eid, key));
+                        promoted = true;
+                        break;
+                    } else {
+                        let _ = self.remove_key(&key);
+                        self.push_ghost(key);
+                        return true;
+                    }
+                }
+                if promoted {
+                    continue;
+                }
+            }
+
+            if self.evict_from_main() {
+                return true;
+            }
+
+            // Fallback when Main is empty (e.g. incoming block larger than free tail space)
+            while let Some((eid, key)) = self.small_queue.pop_front() {
+                if self
+                    .blocks
+                    .get(&key)
+                    .is_some_and(|b| b.entry_id == eid && b.queue == L1Queue::Small)
+                {
+                    let _ = self.remove_key(&key);
+                    self.push_ghost(key);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    fn compact_queues_if_needed(&mut self) {
+        let cap_hint = self.blocks.len().saturating_mul(2).saturating_add(64);
+        if self.small_queue.len() > cap_hint {
+            let blocks = &self.blocks;
+            self.small_queue.retain(|(eid, k)| {
+                blocks
+                    .get(k)
+                    .is_some_and(|b| b.entry_id == *eid && b.queue == L1Queue::Small)
+            });
+        }
+        if self.main_queue.len() > cap_hint {
+            let blocks = &self.blocks;
+            self.main_queue.retain(|(eid, k)| {
+                blocks
+                    .get(k)
+                    .is_some_and(|b| b.entry_id == *eid && b.queue == L1Queue::Main)
+            });
+        }
+    }
+
     fn insert(&mut self, key: CacheBlockKey, bytes: Arc<Vec<u8>>) -> bool {
+        self.insert_with_hint(key, bytes, false)
+    }
+
+    fn insert_with_hint(
+        &mut self,
+        key: CacheBlockKey,
+        bytes: Arc<Vec<u8>>,
+        prefer_main: bool,
+    ) -> bool {
         if bytes.is_empty() || bytes.len() > self.max_bytes {
             return false;
         }
@@ -177,7 +341,7 @@ impl LruStore {
         let chunk_index = key.start_offset / self.chunk_size;
         if key.is_full {
             // Promoting to a full chunk: drop any overlapping sub-chunks under this chunk FIRST
-            // so their bytes are freed before running the `max_bytes` LRU eviction loop.
+            // so their bytes are freed before running the `max_bytes` S3-FIFO eviction loop.
             if let Some(sub_offsets) = self
                 .sub_chunks_by_parent
                 .remove(&(key.file_id, key.generation, chunk_index))
@@ -190,9 +354,16 @@ impl LruStore {
                         is_full: false,
                     };
                     if let Some(removed) = self.blocks.remove(&sub_key) {
-                        self.lru_order.remove(&removed.lru_tick);
-                        self.current_bytes =
-                            self.current_bytes.saturating_sub(removed.bytes.len());
+                        let len = removed.bytes.len();
+                        self.current_bytes = self.current_bytes.saturating_sub(len);
+                        match removed.queue {
+                            L1Queue::Small => {
+                                self.small_bytes = self.small_bytes.saturating_sub(len);
+                            }
+                            L1Queue::Main => {
+                                self.main_bytes = self.main_bytes.saturating_sub(len);
+                            }
+                        }
                         self.dec_file_count(sub_key.file_id);
                     }
                 }
@@ -212,17 +383,33 @@ impl LruStore {
 
         let _ = self.remove_key(&key);
 
+        let was_in_ghost = self.ghost_set.remove(&key);
+        let target_queue = if self.small_budget == 0 || prefer_main || was_in_ghost {
+            L1Queue::Main
+        } else {
+            L1Queue::Small
+        };
+
         while self.current_bytes + bytes.len() > self.max_bytes {
-            let Some((_oldest_tick, oldest_key)) = self.lru_order.pop_first() else {
+            if !self.evict_one() {
                 break;
-            };
-            let _ = self.remove_key(&oldest_key);
+            }
         }
 
-        let tick = self.next_tick;
-        self.next_tick += 1;
-        self.current_bytes += bytes.len();
-        self.lru_order.insert(tick, key);
+        let entry_id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+        let len = bytes.len();
+        self.current_bytes += len;
+        match target_queue {
+            L1Queue::Small => {
+                self.small_bytes += len;
+                self.small_queue.push_back((entry_id, key));
+            }
+            L1Queue::Main => {
+                self.main_bytes += len;
+                self.main_queue.push_back((entry_id, key));
+            }
+        }
         *self.file_chunk_counts.entry(key.file_id).or_insert(0) += 1;
         if !key.is_full {
             self.sub_chunks_by_parent
@@ -233,10 +420,13 @@ impl LruStore {
         self.blocks.insert(
             key,
             CachedBlock {
-                lru_tick: tick,
+                entry_id,
+                queue: target_queue,
+                freq: 0,
                 bytes,
             },
         );
+        self.compact_queues_if_needed();
         true
     }
 
@@ -259,11 +449,12 @@ impl LruStore {
         for k in stale_keys {
             let _ = self.remove_key(&k);
         }
+        self.compact_queues_if_needed();
         next_gen
     }
 
     /// Atomically verifies `expected_generation`, advances the file generation (invalidating any
-    /// pre-flush in-flight reads), and caches `bytes` as complete full chunk 0.
+    /// pre-flush in-flight reads), and caches `bytes` directly into `Main` as complete chunk 0.
     fn put_complete_small_file(
         &mut self,
         file_id: u64,
@@ -283,7 +474,7 @@ impl LruStore {
             start_offset: 0,
             is_full: true,
         };
-        if self.insert(key, bytes) {
+        if self.insert_with_hint(key, bytes, true) {
             Some(new_gen)
         } else {
             None
@@ -301,39 +492,29 @@ impl LruStore {
         self.epoch_floor = max_gen + 1;
         self.generations.clear();
         self.blocks.clear();
-        self.lru_order.clear();
+        self.small_queue.clear();
+        self.main_queue.clear();
+        self.ghost_queue.clear();
+        self.ghost_set.clear();
         self.file_chunk_counts.clear();
         self.sub_chunks_by_parent.clear();
         self.current_bytes = 0;
+        self.small_bytes = 0;
+        self.main_bytes = 0;
     }
 
     #[cfg(test)]
     fn assert_invariants(&self) {
-        assert_eq!(
-            self.blocks.len(),
-            self.lru_order.len(),
-            "blocks vs lru_order length mismatch"
-        );
-        let sum_bytes: usize = self.blocks.values().map(|b| b.bytes.len()).sum();
-        assert_eq!(
-            self.current_bytes, sum_bytes,
-            "current_bytes accounting drift"
-        );
-        assert!(
-            self.current_bytes <= self.max_bytes,
-            "current_bytes {} exceeded max_bytes {}",
-            self.current_bytes,
-            self.max_bytes
-        );
-
+        let mut sum_small = 0usize;
+        let mut sum_main = 0usize;
         let mut recomputed_counts: HashMap<u64, usize> = HashMap::new();
         let mut recomputed_subs: HashMap<(u64, u64, u64), usize> = HashMap::new();
         for (k, blk) in &self.blocks {
-            assert_eq!(
-                self.lru_order.get(&blk.lru_tick),
-                Some(k),
-                "lru_order reverse link broken for {k:?}"
-            );
+            assert!(blk.freq <= 3, "S3-FIFO freq out of bounds: {}", blk.freq);
+            match blk.queue {
+                L1Queue::Small => sum_small += blk.bytes.len(),
+                L1Queue::Main => sum_main += blk.bytes.len(),
+            }
             *recomputed_counts.entry(k.file_id).or_insert(0) += 1;
             let parent = (k.file_id, k.generation, k.start_offset / self.chunk_size);
             if k.is_full {
@@ -345,6 +526,19 @@ impl LruStore {
                 *recomputed_subs.entry(parent).or_insert(0) += 1;
             }
         }
+        assert_eq!(self.small_bytes, sum_small, "small_bytes accounting drift");
+        assert_eq!(self.main_bytes, sum_main, "main_bytes accounting drift");
+        assert_eq!(
+            self.current_bytes,
+            sum_small + sum_main,
+            "current_bytes accounting drift"
+        );
+        assert!(
+            self.current_bytes <= self.max_bytes,
+            "current_bytes {} exceeded max_bytes {}",
+            self.current_bytes,
+            self.max_bytes
+        );
         assert_eq!(
             self.file_chunk_counts, recomputed_counts,
             "file_chunk_counts accounting drift"
@@ -388,6 +582,8 @@ struct PrefetchJob {
     generation: u64,
     chunk_index: u64,
     known_file_size: u64,
+    last_write_time: u64,
+    etag: Option<String>,
 }
 
 struct BlockReadResult {
@@ -395,17 +591,21 @@ struct BlockReadResult {
     block_start: u64,
     block_max_len: usize,
     is_full: bool,
+    from_l1_ram: bool,
 }
 
 struct CacheCore<B: StorageBackend> {
     backend: Arc<B>,
     semaphore: Arc<IoSemaphore>,
+    disk_cache: Option<Arc<DiskBlockCache>>,
+    disk_cache_namespace: String,
     chunk_size: usize,
     sub_chunk_size: usize,
     permit_timeout: Duration,
-    store: Mutex<LruStore>,
+    store: Mutex<S3FifoStore>,
     inflight: Mutex<HashMap<CacheBlockKey, Arc<InFlightSlot>>>,
     pub cache_hits: AtomicUsize,
+    pub l2_hits: AtomicUsize,
     pub cache_misses: AtomicUsize,
     pub coalesced_waits: AtomicUsize,
     pub prefetched_chunks: AtomicUsize,
@@ -422,6 +622,7 @@ impl<B: StorageBackend> CacheCore<B> {
         generation: u64,
         cur_offset: u64,
         known_file_size: u64,
+        fingerprint: Option<ContentFingerprint<'_>>,
         prefer_sub_chunk: bool,
         is_prefetch: bool,
     ) -> BackendResult<BlockReadResult> {
@@ -471,16 +672,20 @@ impl<B: StorageBackend> CacheCore<B> {
                     block_start: full_key.start_offset,
                     block_max_len: full_max_len,
                     is_full: true,
+                    from_l1_ram: true,
                 });
             }
             if let Some((sub_key, sub_max_len)) = sub_candidate {
                 if let Some(hit) = store.get(&sub_key) {
-                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    if !is_prefetch {
+                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(BlockReadResult {
                         bytes: hit,
                         block_start: sub_key.start_offset,
                         block_max_len: sub_max_len,
                         is_full: false,
+                        from_l1_ram: true,
                     });
                 }
             }
@@ -510,6 +715,7 @@ impl<B: StorageBackend> CacheCore<B> {
                         block_start: full_key.start_offset,
                         block_max_len: full_max_len,
                         is_full: true,
+                        from_l1_ram: true,
                     });
                 }
                 if let Some((sub_key, sub_max_len)) = sub_candidate {
@@ -520,6 +726,7 @@ impl<B: StorageBackend> CacheCore<B> {
                             block_start: sub_key.start_offset,
                             block_max_len: sub_max_len,
                             is_full: false,
+                            from_l1_ram: true,
                         });
                     }
                 }
@@ -556,6 +763,7 @@ impl<B: StorageBackend> CacheCore<B> {
                     block_start: fetch_key.start_offset,
                     block_max_len: fetch_max_len,
                     is_full: fetch_key.is_full,
+                    from_l1_ram: false,
                 });
             }
             self.coalesced_waits.fetch_add(1, Ordering::Relaxed);
@@ -572,6 +780,7 @@ impl<B: StorageBackend> CacheCore<B> {
                 block_start: fetch_key.start_offset,
                 block_max_len: fetch_max_len,
                 is_full: fetch_key.is_full,
+                from_l1_ram: false,
             });
         }
 
@@ -614,16 +823,8 @@ impl<B: StorageBackend> CacheCore<B> {
             completed: false,
         };
 
-        // 3. Acquire concurrency semaphore permit and read exact bounded byte slice
+        // 3. Check persistent L2 SSD cache BEFORE consuming remote network permits!
         let fetch_result: BackendResult<Arc<Vec<u8>>> = (|| {
-            let _permit = if is_prefetch {
-                // Low-priority prefetch waits briefly rather than blocking forever
-                self.semaphore
-                    .acquire_timeout(Duration::from_millis(500))?
-            } else {
-                self.semaphore.acquire_timeout(self.permit_timeout)?
-            };
-
             let target_len = if known_file_size > fetch_key.start_offset {
                 fetch_max_len.min(
                     (known_file_size - fetch_key.start_offset).min(usize::MAX as u64) as usize,
@@ -634,10 +835,76 @@ impl<B: StorageBackend> CacheCore<B> {
             if target_len == 0 {
                 return Ok(Arc::new(Vec::new()));
             }
+
+            if let (Some(dc), Some(fp)) = (&self.disk_cache, fingerprint) {
+                let l2_hit = if fetch_key.is_full {
+                    let k_full =
+                        dc.block_key(&self.disk_cache_namespace, remote_path, fp, chunk_start, true);
+                    dc.get_by_key(&k_full, true)
+                } else {
+                    let k_sub = dc.block_key(
+                        &self.disk_cache_namespace,
+                        remote_path,
+                        fp,
+                        fetch_key.start_offset,
+                        false,
+                    );
+                    if let Some(sub_bytes) = dc.get_by_key(&k_sub, false) {
+                        Some(sub_bytes)
+                    } else {
+                        // Also check if a covering full 4 MiB block is already persisted on L2 SSD!
+                        let k_full = dc.block_key(
+                            &self.disk_cache_namespace,
+                            remote_path,
+                            fp,
+                            chunk_start,
+                            true,
+                        );
+                        dc.get_by_key(&k_full, true).and_then(|full_bytes| {
+                            let rel = (fetch_key.start_offset - chunk_start) as usize;
+                            if rel < full_bytes.len() {
+                                let end = (rel + target_len).min(full_bytes.len());
+                                Some(Arc::new(full_bytes[rel..end].to_vec()))
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                };
+
+                if let Some(arc) = l2_hit {
+                    if !arc.is_empty() {
+                        self.l2_hits.fetch_add(1, Ordering::Relaxed);
+                        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let inserted = store.insert(fetch_key, arc.clone());
+                        if is_prefetch && inserted {
+                            self.prefetched_chunks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(arc);
+                    }
+                }
+            }
+
+            // 4. L2 miss: acquire concurrency semaphore permit and read exact bounded byte slice remotely
+            let _permit = if is_prefetch {
+                // Low-priority prefetch waits briefly rather than blocking forever
+                self.semaphore
+                    .acquire_timeout(Duration::from_millis(500))?
+            } else {
+                self.semaphore.acquire_timeout(self.permit_timeout)?
+            };
+
             let mut raw = vec![0u8; target_len];
+            let t_rem = self.disk_cache.as_ref().map(|_| Instant::now());
             let n = self
                 .backend
                 .read_at(remote_path, fetch_key.start_offset, &mut raw)?;
+            if let (Some(dc), Some(t0)) = (&self.disk_cache, t_rem) {
+                if n > 0 {
+                    let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    dc.record_remote_read(n as u64, us);
+                }
+            }
             raw.truncate(n);
             if raw.capacity() > n.saturating_add(64 * 1024) {
                 raw.shrink_to_fit();
@@ -645,6 +912,21 @@ impl<B: StorageBackend> CacheCore<B> {
             let arc = Arc::new(raw);
 
             if !arc.is_empty() {
+                if let (Some(dc), Some(fp)) = (&self.disk_cache, fingerprint) {
+                    let l2_key = dc.block_key(
+                        &self.disk_cache_namespace,
+                        remote_path,
+                        fp,
+                        fetch_key.start_offset,
+                        fetch_key.is_full,
+                    );
+                    dc.put_async_for_namespace(
+                        &self.disk_cache_namespace,
+                        l2_key,
+                        fetch_key.is_full,
+                        arc.clone(),
+                    );
+                }
                 let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
                 let inserted = store.insert(fetch_key, arc.clone());
                 if is_prefetch && inserted {
@@ -667,6 +949,7 @@ impl<B: StorageBackend> CacheCore<B> {
             block_start: fetch_key.start_offset,
             block_max_len: fetch_max_len,
             is_full: fetch_key.is_full,
+            from_l1_ram: false,
         })
     }
 }
@@ -836,15 +1119,22 @@ impl<B: StorageBackend> ChunkCache<B> {
                 .min(config.max_cache_bytes);
         }
 
+        if let Some(ref dc) = config.disk_cache {
+            dc.track_mount_attached();
+        }
+
         let core = Arc::new(CacheCore {
             backend,
             semaphore,
+            disk_cache: config.disk_cache.clone(),
+            disk_cache_namespace: config.disk_cache_namespace.clone(),
             chunk_size: config.chunk_size,
             sub_chunk_size: config.sub_chunk_size,
             permit_timeout: config.read_permit_timeout,
-            store: Mutex::new(LruStore::new(config.chunk_size, config.max_cache_bytes)),
+            store: Mutex::new(S3FifoStore::new(config.chunk_size, config.max_cache_bytes)),
             inflight: Mutex::new(HashMap::new()),
             cache_hits: AtomicUsize::new(0),
+            l2_hits: AtomicUsize::new(0),
             cache_misses: AtomicUsize::new(0),
             coalesced_waits: AtomicUsize::new(0),
             prefetched_chunks: AtomicUsize::new(0),
@@ -887,12 +1177,22 @@ impl<B: StorageBackend> ChunkCache<B> {
                             .unwrap_or_else(|e| e.into_inner())
                             .contains(&key);
                         if !already_cached {
+                            let fp = if job.last_write_time > 0 || job.etag.is_some() {
+                                Some(ContentFingerprint::new(
+                                    job.known_file_size,
+                                    job.last_write_time,
+                                    job.etag.as_deref(),
+                                ))
+                            } else {
+                                None
+                            };
                             let _ = worker_core.fetch_or_get_block(
                                 &job.remote_path,
                                 job.file_id,
                                 job.generation,
                                 chunk_start,
                                 job.known_file_size,
+                                fp,
                                 false,
                                 true,
                             );
@@ -955,6 +1255,118 @@ impl<B: StorageBackend> ChunkCache<B> {
         )
     }
 
+    /// Returns total foreground + prefetch blocks served directly from the L2 SSD cache (0 remote RPCs).
+    pub fn l2_hit_count(&self) -> usize {
+        self.core.l2_hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if a persistent L2 SSD cache is attached and currently healthy.
+    pub fn has_healthy_disk_cache(&self) -> bool {
+        self.core
+            .disk_cache
+            .as_ref()
+            .is_some_and(|dc| dc.is_healthy())
+    }
+
+    /// Asynchronously seeds a single verified post-write full block into the attached L2 SSD cache
+    /// (Write-Through) using the authoritative post-upload remote fingerprint.
+    pub fn seed_l2_block(
+        &self,
+        remote_path: &str,
+        fingerprint: ContentFingerprint<'_>,
+        start_offset: u64,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        if bytes.is_empty() || bytes.len() > self.config.chunk_size {
+            return;
+        }
+        let Some(ref dc) = self.core.disk_cache else {
+            return;
+        };
+        if !dc.is_healthy() {
+            return;
+        }
+        let key = dc.block_key(
+            &self.core.disk_cache_namespace,
+            remote_path,
+            fingerprint,
+            start_offset,
+            true,
+        );
+        dc.put_async_for_namespace(&self.core.disk_cache_namespace, key, true, bytes);
+    }
+
+    /// Streams a verified post-upload local staging snapshot into the persistent L2 SSD cache in
+    /// `chunk_size` blocks (Write-Through) so re-opening freshly uploaded large files hits local
+    /// SSD with zero remote re-downloads.
+    ///
+    /// Automatically skips giant archival files exceeding half the L2 cache budget (or 4 GiB)
+    /// and honors the configured L2 preset (`Balanced` write throttle / `Endurance` 2-hit Ghost).
+    pub fn seed_l2_from_local_file(
+        &self,
+        remote_path: &str,
+        fingerprint: ContentFingerprint<'_>,
+        local_path: &Path,
+        expected_size: u64,
+    ) -> usize {
+        if expected_size == 0 || fingerprint.file_size != expected_size {
+            return 0;
+        }
+        let Some(ref dc) = self.core.disk_cache else {
+            return 0;
+        };
+        if !dc.is_healthy() {
+            return 0;
+        }
+        // Avoid trashing the cache when uploading a single giant backup archive
+        let max_seed_bytes = (dc.config().max_bytes / 2).min(4 * 1024 * 1024 * 1024);
+        if expected_size > max_seed_bytes {
+            return 0;
+        }
+        let Ok(mut f) = File::open(local_path) else {
+            return 0;
+        };
+        let chunk_sz = self.config.chunk_size.min(dc.config().full_block_size);
+        let mut offset = 0u64;
+        let mut seeded = 0usize;
+
+        while offset < expected_size {
+            let want = chunk_sz.min((expected_size - offset) as usize);
+            let mut buf = vec![0u8; want];
+            let mut filled = 0usize;
+            while filled < want {
+                match f.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => return seeded,
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            buf.truncate(filled);
+            let key = dc.block_key(
+                &self.core.disk_cache_namespace,
+                remote_path,
+                fingerprint,
+                offset,
+                true,
+            );
+            dc.put_async_for_namespace(
+                &self.core.disk_cache_namespace,
+                key,
+                true,
+                Arc::new(buf),
+            );
+            offset += filled as u64;
+            seeded += 1;
+            if filled < want {
+                break;
+            }
+        }
+        seeded
+    }
+
     /// Invalidates all cached blocks (both full chunks and sub-chunks) for `file_id` and bumps
     /// its generation so any in-flight prefetches for older generations cannot re-insert stale data.
     /// Returns the newly assigned generation counter.
@@ -997,16 +1409,45 @@ impl<B: StorageBackend> ChunkCache<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
+        if let Some(ref dc) = self.core.disk_cache {
+            if !self.core.disk_cache_namespace.is_empty() {
+                dc.clear_namespace(&self.core.disk_cache_namespace);
+            }
+        }
     }
 
-    /// Reads `dst.len()` bytes starting at `offset` for `(file_id, remote_path, known_file_size)`,
-    /// adaptively fetching sub-chunks for cold random seeks and promoting to full chunks with
-    /// background Read-ahead once sequential streaming is detected.
+    /// Reads `dst.len()` bytes starting at `offset` for `(file_id, remote_path, known_file_size)`
+    /// without a content fingerprint (L1 RAM only; kept for legacy callers and unit tests).
     pub fn read_at(
         &self,
         file_id: u64,
         remote_path: &str,
         known_file_size: u64,
+        offset: u64,
+        dst: &mut [u8],
+        tracker: &SeqReadTracker,
+    ) -> BackendResult<usize> {
+        self.read_at_fingerprinted(
+            file_id,
+            remote_path,
+            known_file_size,
+            None,
+            offset,
+            dst,
+            tracker,
+        )
+    }
+
+    /// Reads `dst.len()` bytes starting at `offset` through the L1 RAM -> L2 SSD -> Remote hierarchy,
+    /// adaptively fetching sub-chunks for cold random seeks and promoting to full chunks with
+    /// background Read-ahead once sequential streaming is detected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_at_fingerprinted(
+        &self,
+        file_id: u64,
+        remote_path: &str,
+        known_file_size: u64,
+        fingerprint: Option<ContentFingerprint<'_>>,
         offset: u64,
         dst: &mut [u8],
         tracker: &SeqReadTracker,
@@ -1045,6 +1486,7 @@ impl<B: StorageBackend> ChunkCache<B> {
                 generation,
                 cur_offset,
                 known_file_size,
+                fingerprint,
                 prefer_sub_chunk,
                 false,
             )?;
@@ -1057,6 +1499,11 @@ impl<B: StorageBackend> ChunkCache<B> {
             let to_copy = avail.min(max_readable - total_copied);
             dst[total_copied..total_copied + to_copy]
                 .copy_from_slice(&fetched.bytes[within_block..within_block + to_copy]);
+            if fetched.from_l1_ram && to_copy > 0 {
+                if let Some(ref dc) = self.core.disk_cache {
+                    dc.record_l1_ram_hit(to_copy as u64);
+                }
+            }
             total_copied += to_copy;
             last_served_from_sub = !fetched.is_full;
 
@@ -1080,6 +1527,8 @@ impl<B: StorageBackend> ChunkCache<B> {
                 let read_end = offset + total_copied as u64;
                 let cur_chunk = (read_end - 1) / chunk_sz;
                 let total_chunks = known_file_size.div_ceil(chunk_sz);
+                let fp_mtime = fingerprint.map(|f| f.last_write_time).unwrap_or(0);
+                let fp_etag = fingerprint.and_then(|f| f.etag.map(str::to_string));
 
                 // If the stream just transitioned to sequential while still consuming a sub-chunk
                 // inside `cur_chunk`, eagerly promote `cur_chunk` in the background so the upcoming
@@ -1096,6 +1545,8 @@ impl<B: StorageBackend> ChunkCache<B> {
                         generation,
                         chunk_index: cur_chunk,
                         known_file_size,
+                        last_write_time: fp_mtime,
+                        etag: fp_etag.clone(),
                     });
                 }
 
@@ -1111,6 +1562,8 @@ impl<B: StorageBackend> ChunkCache<B> {
                             generation,
                             chunk_index: target_chunk,
                             known_file_size,
+                            last_write_time: fp_mtime,
+                            etag: fp_etag.clone(),
                         });
                     }
                 }
@@ -1127,6 +1580,9 @@ impl<B: StorageBackend> Drop for ChunkCache<B> {
         drop(self.prefetch_tx.take());
         for handle in self.workers.drain(..) {
             let _ = handle.join();
+        }
+        if let Some(ref dc) = self.core.disk_cache {
+            dc.track_mount_detached();
         }
     }
 }
@@ -1342,10 +1798,10 @@ mod tests {
     }
 
     #[test]
-    fn lru_store_sub_chunk_promotion_eviction_and_write_through_invariants() {
+    fn s3_fifo_store_sub_chunk_promotion_eviction_and_write_through_invariants() {
         let chunk_sz = 256 * 1024;
         let max_bytes = 512 * 1024; // exactly 2 full chunks
-        let mut store = LruStore::new(chunk_sz, max_bytes);
+        let mut store = S3FifoStore::new(chunk_sz, max_bytes);
         let g0 = store.current_generation(1);
 
         // Insert 3 sub-chunks inside chunk 0 of file 1 (3 * 32 KiB = 96 KiB)
@@ -1439,7 +1895,7 @@ mod tests {
 
     #[test]
     fn clear_all_resets_bytes_and_rejects_stale_generations() {
-        let mut store = LruStore::new(256 * 1024, 1024 * 1024);
+        let mut store = S3FifoStore::new(256 * 1024, 1024 * 1024);
         let g0 = store.current_generation(7);
         store.insert(
             CacheBlockKey {
@@ -1470,5 +1926,234 @@ mod tests {
         );
         assert_eq!(store.current_bytes, 0);
         store.assert_invariants();
+    }
+
+    #[test]
+    fn l1_plus_l2_persistent_ssd_cache_serves_cold_remount_with_zero_remote_reads() {
+        use crate::disk_cache::{
+            DiskBlockCache, DiskCacheCipherMode, DiskCacheConfig, DiskCacheMasterKey,
+            DiskCachePreset,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_l1_l2_e2e_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let backing = tmp.join("remote");
+        let cache_dir = tmp.join("ssd_cache");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&backing).unwrap();
+
+        let chunk_sz = 256 * 1024;
+        let sub_sz = 64 * 1024;
+        let file_len = 4 * chunk_sz; // 1 MiB
+        let payload: Vec<u8> = (0..file_len)
+            .map(|i: usize| ((i.wrapping_mul(17) + 9) % 251) as u8)
+            .collect();
+        fs::write(backing.join("project.mov"), &payload).unwrap();
+
+        let master_key = DiskCacheMasterKey::generate_random().unwrap();
+        let l2_cfg = DiskCacheConfig {
+            cache_dir: cache_dir.clone(),
+            max_bytes: 32 * 1024 * 1024,
+            full_block_size: chunk_sz,
+            sub_block_size: sub_sz,
+            sub_zone_percent: 20,
+            preset: DiskCachePreset::Performance,
+            cipher_mode: DiskCacheCipherMode::Auto,
+            master_key: Some(master_key),
+            min_free_space_ratio: 0.0,
+            min_free_space_bytes: 0,
+            slab_max_bytes: 16 * 1024 * 1024,
+            ..DiskCacheConfig::default()
+        };
+        let fp_v1 = ContentFingerprint::new(file_len as u64, 123_456_789, Some("\"etag-1\""));
+
+        // Session 1: Cold read warms up encrypted L2 SSD cache
+        {
+            let l2 = DiskBlockCache::open_resilient(l2_cfg.clone()).unwrap();
+            let local = LocalBackend::new(&backing, WriteStrategy::DirectRandomWrite).unwrap();
+            let backend = Arc::new(InstrumentedBackend::new(local, Duration::ZERO, Duration::ZERO));
+            let sem = Arc::new(IoSemaphore::new(4));
+            let cc = ChunkCache::new(
+                backend.clone(),
+                sem,
+                ChunkCacheConfig {
+                    chunk_size: chunk_sz,
+                    sub_chunk_size: sub_sz,
+                    max_cache_bytes: 2 * chunk_sz,
+                    read_ahead_chunks: 0,
+                    prefetch_workers: 0,
+                    disk_cache: Some(l2.clone()),
+                    disk_cache_namespace: String::from("prof-1"),
+                    ..ChunkCacheConfig::default()
+                },
+            );
+
+            let tracker = SeqReadTracker::new();
+            let mut got = Vec::with_capacity(file_len);
+            let mut pos = 0usize;
+            while pos < file_len {
+                let mut buf = vec![0u8; chunk_sz];
+                let n = cc
+                    .read_at_fingerprinted(
+                        10,
+                        "/project.mov",
+                        file_len as u64,
+                        Some(fp_v1),
+                        pos as u64,
+                        &mut buf,
+                        &tracker,
+                    )
+                    .unwrap();
+                got.extend_from_slice(&buf[..n]);
+                pos += n;
+            }
+            assert_eq!(got, payload);
+            assert_eq!(backend.read_calls.load(Ordering::SeqCst), 4);
+            l2.flush_blocking();
+            drop(cc);
+            l2.shutdown();
+        }
+
+        // Session 2: Brand-new cold L1 RAM + reopened encrypted L2 SSD -> ZERO remote read calls!
+        {
+            let l2 = DiskBlockCache::open_resilient(l2_cfg.clone()).unwrap();
+            let local = LocalBackend::new(&backing, WriteStrategy::DirectRandomWrite).unwrap();
+            let backend = Arc::new(InstrumentedBackend::new(local, Duration::ZERO, Duration::ZERO));
+            let sem = Arc::new(IoSemaphore::new(4));
+            let cc = ChunkCache::new(
+                backend.clone(),
+                sem,
+                ChunkCacheConfig {
+                    chunk_size: chunk_sz,
+                    sub_chunk_size: sub_sz,
+                    max_cache_bytes: 2 * chunk_sz,
+                    read_ahead_chunks: 0,
+                    prefetch_workers: 0,
+                    disk_cache: Some(l2.clone()),
+                    disk_cache_namespace: String::from("prof-1"),
+                    ..ChunkCacheConfig::default()
+                },
+            );
+
+            // Both cold random sub-chunk seeks (sliced from persisted full blocks!) AND sequential
+            // full reads must hit L2 SSD with 0 remote RPCs!
+            let random_tracker = SeqReadTracker::new();
+            let mut sniff = vec![0u8; 8192];
+            let n_sniff = cc
+                .read_at_fingerprinted(
+                    10,
+                    "/project.mov",
+                    file_len as u64,
+                    Some(fp_v1),
+                    3 * chunk_sz as u64 + 12_345,
+                    &mut sniff,
+                    &random_tracker,
+                )
+                .unwrap();
+            assert_eq!(n_sniff, 8192);
+            assert_eq!(
+                &sniff[..],
+                &payload[3 * chunk_sz + 12_345..3 * chunk_sz + 12_345 + 8192]
+            );
+            assert_eq!(
+                backend.read_calls.load(Ordering::SeqCst),
+                0,
+                "random sub-chunk seek must hit persisted covering full block on L2 SSD"
+            );
+
+            let seq_tracker = SeqReadTracker::new();
+            let mut got = Vec::with_capacity(file_len);
+            let mut pos = 0usize;
+            while pos < file_len {
+                let mut buf = vec![0u8; chunk_sz];
+                let n = cc
+                    .read_at_fingerprinted(
+                        10,
+                        "/project.mov",
+                        file_len as u64,
+                        Some(fp_v1),
+                        pos as u64,
+                        &mut buf,
+                        &seq_tracker,
+                    )
+                    .unwrap();
+                got.extend_from_slice(&buf[..n]);
+                pos += n;
+            }
+            assert_eq!(got, payload);
+            assert_eq!(
+                backend.read_calls.load(Ordering::SeqCst),
+                0,
+                "cold remount full read must serve 100% from L2 SSD with 0 remote RPCs"
+            );
+            assert!(cc.l2_hit_count() >= 5);
+
+            // Changed ETag/mtime on remote server must immediately bypass stale L2 entries
+            let fp_v2 = ContentFingerprint::new(file_len as u64, 999_999_999, Some("\"etag-2\""));
+            let mut fresh = vec![0u8; 4096];
+            let _ = cc
+                .read_at_fingerprinted(
+                    10,
+                    "/project.mov",
+                    file_len as u64,
+                    Some(fp_v2),
+                    0,
+                    &mut fresh,
+                    &SeqReadTracker::new(),
+                )
+                .unwrap();
+            assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+
+            drop(cc);
+            l2.shutdown();
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn l1_s3_fifo_scan_resistance_protects_hot_ram_blocks_from_giant_scan() {
+        let chunk_sz = 64 * 1024;
+        // 16 chunks (1 MiB) RAM budget -> Small ~2 chunks, Main ~14 chunks
+        let mut store = S3FifoStore::new(chunk_sz, 16 * chunk_sz);
+
+        // 1. Warm 8 hot blocks and access each twice so freq > 0 promotes them into Main
+        let mut hot_keys = Vec::new();
+        for i in 0..8u64 {
+            let g = store.current_generation(i + 1);
+            let k = CacheBlockKey {
+                file_id: i + 1,
+                generation: g,
+                start_offset: 0,
+                is_full: true,
+            };
+            assert!(store.insert(k, Arc::new(vec![(i as u8) + 1; chunk_sz])));
+            assert!(store.get(&k).is_some());
+            assert!(store.get(&k).is_some());
+            hot_keys.push(k);
+            store.assert_invariants();
+        }
+
+        // 2. Blast a 1-shot sequential scan of 48 unique blocks (3x total L1 RAM capacity!)
+        for i in 100..148u64 {
+            let g = store.current_generation(i);
+            let k = CacheBlockKey {
+                file_id: i,
+                generation: g,
+                start_offset: 0,
+                is_full: true,
+            };
+            assert!(store.insert(k, Arc::new(vec![0xEE; chunk_sz])));
+            store.assert_invariants();
+        }
+
+        // 3. Under Naive LRU, 0/8 hot blocks would survive a 3x scan; S3-FIFO protects them!
+        let survived = hot_keys.iter().filter(|k| store.contains(k)).count();
+        assert!(
+            survived >= 7,
+            "L1 S3-FIFO must protect hot Main blocks from 1-shot giant scan (survived={survived}/8)"
+        );
     }
 }

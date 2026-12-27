@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use velomount_core::SecretString;
+use velomount_core::{DiskCacheMasterKey, DiskCachePreset, SecretString};
 
 static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -39,6 +39,7 @@ pub enum ProfileBackendKind {
     S3,
     GoogleDrive,
     OneDrive,
+    Dropbox,
     LocalFolder,
 }
 
@@ -68,6 +69,99 @@ fn default_nfs_port() -> u16 {
 
 fn default_uid_gid() -> u32 {
     1000
+}
+
+fn default_disk_cache_gib() -> u64 {
+    16
+}
+
+fn default_disk_cache_min_free_gib() -> u64 {
+    5
+}
+
+pub fn default_disk_cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("VeloMount")
+        .join("DiskCache")
+}
+
+fn default_disk_cache_dir_string() -> String {
+    default_disk_cache_dir().to_string_lossy().into_owned()
+}
+
+/// Persisted 3-tier L2 SSD cache admission preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskCachePresetKind {
+    Performance,
+    #[default]
+    Balanced,
+    Endurance,
+}
+
+impl From<DiskCachePresetKind> for DiskCachePreset {
+    fn from(k: DiskCachePresetKind) -> Self {
+        match k {
+            DiskCachePresetKind::Performance => Self::Performance,
+            DiskCachePresetKind::Balanced => Self::Balanced,
+            DiskCachePresetKind::Endurance => Self::Endurance,
+        }
+    }
+}
+
+/// Global shared persistent L2 SSD block cache configuration (local NVMe or external SSD).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiskCacheAppConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_disk_cache_dir_string")]
+    pub cache_dir: String,
+    #[serde(default = "default_disk_cache_gib")]
+    pub max_size_gib: u64,
+    #[serde(default)]
+    pub preset: DiskCachePresetKind,
+    #[serde(default)]
+    pub encrypt_blocks: bool,
+    #[serde(default = "default_disk_cache_min_free_gib")]
+    pub min_free_gib: u64,
+    /// Hex-encoded Windows DPAPI ciphertext for the random 256-bit AEAD cache master key.
+    #[serde(default)]
+    pub encrypted_master_key_hex: String,
+}
+
+impl Default for DiskCacheAppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cache_dir: default_disk_cache_dir_string(),
+            max_size_gib: default_disk_cache_gib(),
+            preset: DiskCachePresetKind::Balanced,
+            encrypt_blocks: false,
+            min_free_gib: default_disk_cache_min_free_gib(),
+            encrypted_master_key_hex: String::new(),
+        }
+    }
+}
+
+impl DiskCacheAppConfig {
+    /// Decrypts the DPAPI-protected 32-byte L2 cache master key, or generates and persists a fresh
+    /// random key if none has been provisioned yet. Returns `(key, newly_generated)`.
+    pub fn ensure_or_decrypt_master_key(&mut self) -> Result<(DiskCacheMasterKey, bool), String> {
+        if !self.encrypted_master_key_hex.trim().is_empty() {
+            let cipher = hex_decode(self.encrypted_master_key_hex.trim())?;
+            let raw = dpapi_decrypt_raw(&cipher)?;
+            if raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                return Ok((DiskCacheMasterKey::from_bytes(arr), false));
+            }
+        }
+        let fresh = DiskCacheMasterKey::generate_random().map_err(|e| e.to_string())?;
+        let cipher = dpapi_encrypt(fresh.as_bytes())?;
+        self.encrypted_master_key_hex = hex_encode(&cipher);
+        Ok((fresh, true))
+    }
 }
 
 /// TLS certificate verification mode for HTTPS / WebDAVS / FTPS / S3 / HTTP-Dir remotes.
@@ -222,7 +316,7 @@ pub struct DriveProfile {
     #[serde(default)]
     pub s3_virtual_host_style: bool,
 
-    // Cloud Drive OAuth2 settings (Google Drive, Microsoft OneDrive)
+    // Cloud Drive OAuth2 settings (Google Drive, Microsoft OneDrive, Dropbox)
     #[serde(default)]
     pub cloud_client_id: String,
     /// Optional Google Shared Drive ID (empty for My Drive).
@@ -243,6 +337,9 @@ pub struct DriveProfile {
     pub chunk_size_mib: usize,
     pub max_cache_mib: usize,
     pub max_concurrent_reads: usize,
+    /// Opt this drive into the shared global L2 SSD block cache when enabled (default: `true`).
+    #[serde(default = "default_true")]
+    pub use_disk_cache: bool,
 }
 
 impl Default for DriveProfile {
@@ -309,6 +406,7 @@ impl Default for DriveProfile {
             chunk_size_mib: 4,
             max_cache_mib: 256,
             max_concurrent_reads: 8,
+            use_disk_cache: true,
         }
     }
 }
@@ -506,6 +604,9 @@ pub struct AppConfig {
     /// (empty falls back to `USERNAME@COMPUTERNAME`).
     #[serde(default)]
     pub lock_owner_name: String,
+    /// Global shared L2 persistent SSD block cache pool settings.
+    #[serde(default)]
+    pub disk_cache: DiskCacheAppConfig,
 }
 
 impl Default for AppConfig {
@@ -515,6 +616,7 @@ impl Default for AppConfig {
             notifications_enabled: true,
             language: default_language(),
             lock_owner_name: String::new(),
+            disk_cache: DiskCacheAppConfig::default(),
         }
     }
 }
@@ -620,7 +722,7 @@ pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<SecretString, String> {
+pub fn dpapi_decrypt_raw(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     let in_blob = DATA_BLOB {
         cb_data: ciphertext.len() as u32,
         pb_data: ciphertext.as_ptr() as *mut u8,
@@ -651,7 +753,7 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<SecretString, String> {
 
     let len = out_blob.cb_data as usize;
     let slice = unsafe { core::slice::from_raw_parts_mut(out_blob.pb_data, len) };
-    let utf8_res = core::str::from_utf8(slice).map(SecretString::new);
+    let out = slice.to_vec();
 
     // Volatile zero-fill the Win32 LocalAlloc plaintext buffer BEFORE calling LocalFree!
     for byte in slice.iter_mut() {
@@ -663,6 +765,17 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<SecretString, String> {
         LocalFree(out_blob.pb_data as *mut c_void);
     }
 
+    Ok(out)
+}
+
+pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<SecretString, String> {
+    let mut raw = dpapi_decrypt_raw(ciphertext)?;
+    let utf8_res = core::str::from_utf8(&raw).map(SecretString::new);
+    for byte in raw.iter_mut() {
+        unsafe {
+            ptr::write_volatile(byte, 0);
+        }
+    }
     utf8_res.map_err(|_| String::from("decrypted DPAPI secret is not valid UTF-8"))
 }
 
@@ -802,7 +915,22 @@ mod tests {
         }"#;
         let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(!legacy_cfg.profiles[0].read_only);
+        assert!(legacy_cfg.profiles[0].use_disk_cache);
         assert!(legacy_cfg.lock_owner_name.is_empty());
+        assert!(!legacy_cfg.disk_cache.enabled);
+
+        // Verify L2 SSD cache master key DPAPI provisioning & roundtrip
+        let mut dc_cfg = DiskCacheAppConfig {
+            enabled: true,
+            encrypt_blocks: true,
+            ..DiskCacheAppConfig::default()
+        };
+        let (k1, gen1) = dc_cfg.ensure_or_decrypt_master_key().unwrap();
+        assert!(gen1);
+        assert!(!dc_cfg.encrypted_master_key_hex.is_empty());
+        let (k2, gen2) = dc_cfg.ensure_or_decrypt_master_key().unwrap();
+        assert!(!gen2);
+        assert_eq!(k1.as_bytes(), k2.as_bytes());
 
         // Verify shareable JSON export strips ALL secrets/keys and imports cleanly
         let export_path = std::env::temp_dir().join(format!(

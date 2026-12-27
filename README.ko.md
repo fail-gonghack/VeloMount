@@ -13,7 +13,7 @@
 
 **지원 언어:** **한국어**, **영어 (English)** — Windows 표시 언어를 자동 감지하며, 앱 하단 메뉴에서 재시작 없이 실시간 전환할 수 있습니다.
 
-POSIX FUSE 호환 계층이나 무거운 브라우저 기반 UI 없이 **WinFsp Native UTF-16 API**와 직접 연동하여, 평시 **`~3.4 MiB`** 메모리로 트레이에 상주하면서도 Windows 탐색기 프리징 없이 10종의 클라우드·NAS·사내 서버 스토리지를 쾌적하게 마운트합니다.
+POSIX FUSE 호환 계층이나 무거운 브라우저 기반 UI 없이 **WinFsp Native UTF-16 API**와 직접 연동하여, 평시 **`~3.4 MiB`** 메모리로 트레이에 상주하면서도 Windows 탐색기 프리징 없이 11종의 클라우드·NAS·사내 서버 스토리지를 쾌적하게 마운트합니다.
 
 | 광고 없는 드라이브 대시보드 (평시 트레이 `~3.4 MiB`) | 마운트 전 1클릭 연결 테스트 & Win11 Fluent 설정 |
 | :---: | :---: |
@@ -31,8 +31,8 @@ Windows 탐색기에 원격 드라이브를 표시하려면 무료 오픈소스 
 
 **2단계. VeloMount 다운로드 및 실행**
 👉 [VeloMount 다운로드 페이지(Releases)](https://github.com/fail-gonghack/VeloMount/releases/latest)에서 편한 방식 하나를 선택하세요.
-- **일반 설치형 (초보자 추천):** `velomount-v0.1.5-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
-- **무설치 포터블:** `velomount-v0.1.5-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
+- **일반 설치형 (초보자 추천):** `velomount-v0.1.6-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
+- **무설치 포터블:** `velomount-v0.1.6-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
 
 > **파란색 "Windows의 PC 보호(SmartScreen)" 창이 뜨나요?**
 > 비영리 오픈소스 초기 버전에는 유료 기업용 코드 서명이 아직 적용되어 있지 않아 Windows가 확인 창을 띄울 수 있습니다. 창 왼쪽의 **`추가 정보`**를 누른 뒤 **`실행`**을 클릭하시면 정상 실행됩니다.
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 릴리스 페이지의 `SHA256SUMS.txt`와 다운로드한 파일 해시 비교:
 ```powershell
-Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.6-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -67,14 +67,14 @@ Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 | **커널 브리지** | 자체 구현 **`winfsp-dl`** (Zero-SDK · Zero-Dependency Rust FFI) | POSIX FUSE 변환 없이 Windows 커널(`FSP_FILE_SYSTEM_INTERFACE`)과 UTF-16으로 직결됩니다. WinFsp SDK(`.h`/`.lib`)나 `bindgen` 없이 순수 `cargo build`로 컴파일되며, 모든 C 콜백 경계를 `catch_unwind`로 보호합니다. |
 | **VFS & 캐시 엔진** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% 메모리 안전 Rust로 탐색기 프리징을 원천 차단합니다. 탐색기 스팸 네거티브 캐시(`desktop.ini`/`Thumbs.db` 등 원격 RPC `0`회), 썸네일 폭주 동시성 세마포어, **2단계 적응형 청크 캐시**(`256 KiB` 랜덤 시크 → `4 MiB` 순차 + Read-Ahead 자동 승격), 원격 플러시 검증 기반 **소형 파일 Write-Through 캐시**(`<= 1 MiB`)를 통합했습니다. |
 | **데스크톱 & 트레이 UI** | 순수 **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Electron·WebView2·상주 GPU 프레임워크 없이 네이티브 Windows 11 Fluent 2-뷰 UI를 구현했습니다(OS 내장 `Segoe Fluent Icons`/`Segoe MDL2 Assets` 런타임 프로브, 다크/라이트 실시간 동기화, 커스텀 Fluent 팝업 메뉴, 원격 폴더 브라우저, 실시간 전송 속도·업로드 진행률, 인메모리 활동 로그 뷰어, mDNS LAN 자동 검색, [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 기반 실시간 **한국어/영어** 다국어 전환). 설정 창을 닫으면 모든 창을 즉시 파괴(`DestroyWindow`)해 마운트를 유지한 채 **`~3.4 MiB`**로 상주합니다. |
-| **프로토콜 & 암호화** | 순수 Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | 메타데이터/데이터 TCP+SSH를 물리 분리한 **Dual-Plane 파이프라이닝 SFTP**(최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + 저사양 서버용 `ChaCha20` 모드)와 외부 C 라이브러리 없는 순수 Rust 네이티브 **Microsoft Graph v1.0 OneDrive** · **SMB 2.1/3.0** · **NFS v3** 클라이언트를 내장했습니다. 단일 `ring` 크립토 스택으로 OpenSSL·`aws-lc-rs`를 배제하고 전체 316개 의존성 중 **카피레프트 0건**을 유지합니다. |
+| **프로토콜 & 암호화** | 순수 Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | 메타데이터/데이터 TCP+SSH를 물리 분리한 **Dual-Plane 파이프라이닝 SFTP**(최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + 저사양 서버용 `ChaCha20` 모드)와 외부 C 라이브러리 없는 순수 Rust 네이티브 **Microsoft Graph v1.0 OneDrive** · **Dropbox HTTP API v2** · **SMB 2.1/3.0** · **NFS v3** 클라이언트를 내장했습니다. 단일 `ring` 크립토 스택으로 OpenSSL·`aws-lc-rs`를 배제하고 전체 316개 의존성 중 **카피레프트 0건**을 유지합니다. |
 | **자격증명 & 호스트 보안** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 핀 고정** | 디스크(`%APPDATA%\VeloMount\profiles.json`)에 비밀번호·개인키·토큰 평문을 일절 저장하지 않고 Windows DPAPI 암호문으로만 보관합니다. 무검증 `accept-all` 연결을 금지하며, SSH 다중 데이터 세션 **Anti-Split-MITM 지문 핀 고정**, 악성 원격 파일명(`..`, ADS, `CON`/`NUL`) 및 FTP Bounce SSRF 차단을 기본 적용했습니다. |
 
 ---
 
-## 지원 프로토콜 (10종)
+## 지원 프로토콜 (11종)
 
-단일 `~16.9 MiB` 실행 파일(`7.4 MiB` 포터블 ZIP) 하나로 10종의 원격·로컬 스토리지를 모두 지원합니다.
+단일 `~16.9 MiB` 실행 파일(`7.4 MiB` 포터블 ZIP) 하나로 11종의 원격·로컬 스토리지를 모두 지원합니다.
 
 | 프로토콜 | 쓰기 방식 | 주요 기능 |
 | --- | --- | --- |
@@ -86,8 +86,11 @@ Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 | **HTTP / HTTPS 웹 폴더** | 읽기 전용 | Apache, Nginx(HTML/JSON), lighttpd, Caddy, Python 디렉터리 인덱스(Autoindex)를 HTTP `Range` 부분 시크로 마운트 |
 | **S3 / MinIO / R2 / B2** | 스테이징 업로드 | AWS SigV4, 가상 폴더 지원, 8 MiB 멀티파트 스트리밍 업로드, 서버사이드 `CopyObject` 리네임, 자체 서명 MinIO TLS 핀/TOFU 지원 |
 | **Microsoft OneDrive** | 스테이징 업로드 | 순수 Rust 네이티브 Microsoft Graph v1.0 클라이언트(개인용·비즈니스 모두 지원), RFC 8252 + RFC 7636 퍼블릭 클라이언트 PKCE 로그인 및 DPAPI 리프레시 토큰 자동 회전 저장, 6.25 MiB 스트리밍 대용량 업로드 세션, 1-RTT 사전 서명 CDN Range 읽기 |
+| **Dropbox** | 스테이징 업로드 | 순수 Rust 네이티브 Dropbox HTTP API v2 클라이언트, RFC 8252 + RFC 7636 PKCE 브라우저 로그인 및 오프라인 리프레시 토큰 자동 갱신, 한글 유니코드 헤더 안전 인코딩, 8 MiB 스트리밍 대용량 업로드 세션, 1-RTT 직접 HTTP `Range` 읽기 |
 | **Google Drive** *(고급)* | 스테이징 업로드 | 개인 Google 데스크톱 앱 `client_secret_*.json` 원클릭 임포트 + PKCE 브라우저 로그인 *(비영리 오픈소스 특성상 연간 유료 CASA 감사 없이 안전하게 사용 가능)* |
 | **로컬 폴더** | 직접 / 스테이징 | 로컬 폴더 가상 드라이브 매핑 및 엄격한 읽기 전용 마운트 지원 |
+
+👉 **클라우드 1분 연동 방법 및 오류 해결 (`Dropbox` 로그인 무한 루프/`Team Scopes`·Redirect URI 주의사항, `OneDrive`, `Google Drive`, `MEGA` 연동):** [클라우드 드라이브 연동 및 OAuth 설정 가이드](./docs/cloud-drive-setup.ko.md)
 
 ---
 
@@ -101,6 +104,18 @@ Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 - **기본 충돌 사본 백업 & 팀 설정 공유:** 잠금 옵션을 꺼두었거나 외부(웹·모바일)에서 동시 수정이 발생해도 원본을 덮어쓰지 않고 `(conflict - PC이름 - 날짜)` 사본으로 자동 보존합니다. **`도구 → 프로필 내보내기/가져오기`**로 비밀번호·토큰이 제외된 안전한 JSON 템플릿을 팀원들과 1클릭으로 공유할 수 있습니다.
 
 👉 **자세한 화면 메시지별 대처법과 FAQ:** [팀 공유 파일 잠금 및 충돌 해결 가이드](./docs/shared-file-locking.ko.md)
+
+---
+
+## 영구 SSD 블록 캐시 (L2 Cache)
+
+내장 NVMe 여유 공간이나 썬더볼트/USB 외장 SSD를 전역 캐시 풀로 할당해 11종 원격 스토리지의 반복 읽기를 로컬 SSD 속도로 가속할 수 있습니다.
+
+- **이중 정렬 슬랩 + L1/L2 `S3-FIFO` + 제로카피:** 전체 파일을 받지 않고 실제 읽은 `256 KiB` / `4 MiB` 블록만 최대 `256 MiB` 컨테이너에 보관하며(exFAT·NTFS 호환), 제로카피 트레일러 + 락 없는 병렬 읽기(OS 캐시 우회 `Direct I/O` 순수 Cold 실측 내장 NVMe **`3,680~3,840 MiB/s`** · 썬더볼트 외장 **`2,380~2,400 MiB/s`**), 2스레드 병렬 Writer, 업로드 직후 L2 Write-Through 및 대용량 스캔 속 핫 작업 파일 `100%` 보존을 제공합니다.
+- **3단계 수명·성능 프리셋 & 블록 암호화:** **`최고 성능`** · **`균형(권장)`** · **`수명 보호(2-Hit, SSD 쓰기량 최대 81.7% 절감)`** 프리셋과, 분실 대비 **`AES-256-GCM`** 하드웨어 가속 암호화(Cold 실측 오버헤드 `0.9~4.2%`)를 지원합니다.
+- **외장 SSD 핫-언플러그 무중단 폴백 & 자동 용량 회수:** 외장 SSD를 뽑아도 마운트가 끊기지 않고 메모리 캐시로 자동 전환·재연결되며, 호스트 디스크 여유 공간이 부족해지면 꼬리 슬랩을 자동으로 축소해 OS에 공간을 반환합니다. *(가능하면 Windows OS 드라이브 `C:`와 분리된 보조/외장 SSD 배치를 권장합니다.)*
+
+👉 **추천 사용자 직군 · 권장 장비 사양 · 1분 설정 · FAQ:** [영구 SSD 블록 캐시 사용자 가이드](./docs/ssd-block-cache.ko.md)
 
 ---
 
@@ -125,7 +140,7 @@ Get-FileHash .\velomount-v0.1.5-windows-x64-portable.zip -Algorithm SHA256
 | 크레이트 | 경로 | 안전성 모델 | 역할 |
 | --- | --- | --- | --- |
 | **`winfsp-dl`** | [`crates/winfsp-dl`](./crates/winfsp-dl/README.md) | FFI 격리 + `catch_unwind` | 단독 배포 가능한 Zero-SDK · Zero-Dependency WinFsp Native API 런타임 동적 로더 및 안전 Rust `FileSystem` 트레이트 |
-| **`velomount-core`** | [`crates/velomount-core`](./crates/velomount-core) | `#![forbid(unsafe_code)]` | 탐색기 프리징 방어 VFS, 메타/네거티브 캐시, 동시성 세마포어, 2단계 적응형 청크 캐시 + Write-Through, 스테이징 업로드 큐, 10종 스토리지 백엔드 |
+| **`velomount-core`** | [`crates/velomount-core`](./crates/velomount-core) | `#![forbid(unsafe_code)]` | 탐색기 프리징 방어 VFS, 메타/네거티브 캐시, 동시성 세마포어, 2단계 적응형 청크 캐시 + Write-Through, 스테이징 업로드 큐, 11종 스토리지 백엔드 |
 | **`velomount-app`** | [`crates/velomount-app`](./crates/velomount-app) | `catch_wndproc` 방어 | 순수 Win32 시스템 트레이, 온디맨드 Win11 Fluent 2-뷰 GUI, Windows DPAPI 자격증명 저장소, 트레이 알림 및 자동 실행 관리 |
 
 ---

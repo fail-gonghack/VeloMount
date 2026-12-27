@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
 use crate::activity_log::{close_activity_log_if_open, show_activity_log_window};
+use crate::disk_cache_wnd::{close_disk_cache_wnd_if_open, show_disk_cache_window};
 use crate::fluent_ui::{
     backend_visual_spec, is_system_dark_mode, ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN,
-    ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+    ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{t, tf};
 use crate::manager::{
@@ -48,6 +49,7 @@ const IDM_TOGGLE_STARTUP: usize = 4005;
 const IDM_TOGGLE_NOTIFICATIONS: usize = 4006;
 const IDM_OPEN_FEEDBACK: usize = 4007;
 const IDM_OPEN_ACTIVITY_LOG: usize = 4008;
+const IDM_OPEN_DISK_CACHE: usize = 4009;
 const IDM_PROFILE_TOGGLE_BASE: usize = 4100;
 const IDM_PROFILE_EXPLORE_BASE: usize = 4500;
 const IDM_PROFILE_REFRESH_CACHE_BASE: usize = 4900;
@@ -216,6 +218,7 @@ impl TrayHost {
     }
 
     pub fn shutdown(&self, remove_shell_icon: bool) {
+        close_disk_cache_wnd_if_open();
         close_activity_log_if_open();
         close_about_if_open();
         close_settings_if_open();
@@ -386,6 +389,10 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
         PopupMenuEntry::item(IDM_OPEN_SETTINGS, t("tray.menu.settings")).with_icon(ICON_SETTINGS),
     );
     entries.push(
+        PopupMenuEntry::item(IDM_OPEN_DISK_CACHE, t("tray.menu.disk_cache"))
+            .with_icon(ICON_HARD_DRIVE),
+    );
+    entries.push(
         PopupMenuEntry::item(IDM_OPEN_ACTIVITY_LOG, t("tray.menu.activity_log"))
             .with_icon(ICON_SYNC),
     );
@@ -454,6 +461,9 @@ fn handle_tray_command(
     match cmd {
         IDM_OPEN_SETTINGS => {
             show_settings_window(st.manager.clone(), cur_icon);
+        }
+        IDM_OPEN_DISK_CACHE => {
+            show_disk_cache_window(st.manager.clone(), settings_window_hwnd(), cur_icon);
         }
         IDM_OPEN_ACTIVITY_LOG => {
             show_activity_log_window(st.manager.clone(), settings_window_hwnd(), cur_icon);
@@ -640,6 +650,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = std::thread::Builder::new()
                         .name(String::from("velomount-power-resume"))
                         .spawn(move || {
+                            let _ = mgr.try_recover_disk_cache();
                             let refreshed = mgr.refresh_all_mounted_caches();
                             if refreshed > 0 {
                                 mgr.record_activity(

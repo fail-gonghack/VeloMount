@@ -48,6 +48,12 @@ extern "system" {
     pub fn GetLastError() -> u32;
     pub fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     pub fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut u64);
+    pub fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -89,4 +95,32 @@ pub fn now_filetime() -> u64 {
         GetSystemTimeAsFileTime(&mut ft as *mut u64);
     }
     ft
+}
+
+/// Queries `(free_bytes_available_to_caller, total_bytes)` for the volume containing `path`.
+/// Returns `None` if the directory or underlying volume is unavailable (e.g. an unplugged external SSD).
+pub fn disk_space_for_path(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(core::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `wide` is null-terminated UTF-16 and all out-pointers reference valid aligned stack `u64`s.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut avail as *mut u64,
+            &mut total as *mut u64,
+            &mut total_free as *mut u64,
+        )
+    };
+    if ok != 0 {
+        Some((avail, total))
+    } else {
+        None
+    }
 }

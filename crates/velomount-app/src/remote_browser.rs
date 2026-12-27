@@ -147,6 +147,7 @@ pub fn suggest_profile_display_name(p: &DriveProfile) -> String {
             }
         }
         ProfileBackendKind::OneDrive => return String::from("Microsoft OneDrive"),
+        ProfileBackendKind::Dropbox => return String::from("Dropbox"),
         ProfileBackendKind::GoogleDrive => return String::from("Google Drive"),
         ProfileBackendKind::LocalFolder => {
             if let Some(leaf) = last_path_segment(&p.local_backing_path) {

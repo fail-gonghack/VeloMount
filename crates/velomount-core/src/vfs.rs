@@ -21,6 +21,7 @@ use crate::backend::{
 };
 use crate::chunk_cache::{ChunkCache, ChunkCacheConfig, SeqReadTracker};
 use crate::concurrency::IoSemaphore;
+use crate::disk_cache::ContentFingerprint;
 use crate::file_lock::{
     is_velolock_filename, should_skip_locking, FileLockConfig, FileLockManager,
     LockAcquireOutcome, LockSnapshotEntry,
@@ -580,7 +581,7 @@ impl<B: StorageBackend> VeloVfs<B> {
         if let Some((expected_gen, payload, last_md)) = to_publish {
             if let Some(new_gen) =
                 self.chunk_cache
-                    .put_complete_small_file(ctx.file_id, expected_gen, payload)
+                    .put_complete_small_file(ctx.file_id, expected_gen, payload.clone())
             {
                 if !consume {
                     let mut guard = ctx.write_through.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,6 +596,14 @@ impl<B: StorageBackend> VeloVfs<B> {
                     }
                 }
                 if let Some(md) = last_md {
+                    if md.size == payload.len() as u64 {
+                        let fp = ContentFingerprint::new(
+                            md.size,
+                            md.last_write_time,
+                            md.etag.as_deref(),
+                        );
+                        self.chunk_cache.seed_l2_block(canonical, fp, 0, payload);
+                    }
                     self.meta_cache.on_updated(canonical, md);
                 }
             }
@@ -1145,17 +1154,23 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
         }
 
-        // 2. Serve through fixed-block LRU ChunkCache (+ Singleflight & Read-ahead)
+        // 2. Serve through L1 RAM -> L2 SSD -> Remote ChunkCache (+ Singleflight & Read-ahead)
         let canonical = Self::handle_path(context);
         let node = self
             .resolve_node(&canonical)
             .map_err(|e| e.to_ntstatus())?;
+        let fp = ContentFingerprint::new(
+            node.metadata.size,
+            node.metadata.last_write_time,
+            node.metadata.etag.as_deref(),
+        );
         let n = self
             .chunk_cache
-            .read_at(
+            .read_at_fingerprinted(
                 context.file_id,
                 &node.canonical_path,
                 node.metadata.size,
+                Some(fp),
                 offset,
                 buf,
                 &context.seq_tracker,

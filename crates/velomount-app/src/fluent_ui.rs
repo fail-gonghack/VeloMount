@@ -407,6 +407,18 @@ pub fn backend_visual_spec(
             Color::rgb(22, 58, 84),
             Color::rgb(125, 211, 252),
         ),
+        (ProfileBackendKind::Dropbox, false) => (
+            "Dropbox",
+            ICON_CLOUD,
+            Color::rgb(219, 234, 254),
+            Color::rgb(0, 97, 255),
+        ),
+        (ProfileBackendKind::Dropbox, true) => (
+            "Dropbox",
+            ICON_CLOUD,
+            Color::rgb(23, 47, 94),
+            Color::rgb(147, 197, 253),
+        ),
         (ProfileBackendKind::GoogleDrive, false) => (
             "Google Drive",
             ICON_CLOUD,
