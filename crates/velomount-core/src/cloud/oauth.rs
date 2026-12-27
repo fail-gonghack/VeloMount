@@ -26,6 +26,15 @@ use crate::security::SecretString;
 /// Default well-known desktop OAuth2 loopback callback port (falls back to ephemeral port if busy).
 pub const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 53682;
 
+/// Exact 5 Dropbox Individual Scopes required by VeloMount.
+///
+/// Explicitly passing only Individual Scopes on `/oauth2/authorize` guarantees that even if a user
+/// accidentally checks Team/Business scopes (`team_*`, `files.team_*`, `members.*`, `groups.*`,
+/// `files.permanent_delete`) in the Dropbox Developer Console, Dropbox never forces a Business
+/// Team Admin login (`"업무용 계정으로 로그인하세요."`) on personal accounts.
+pub const DROPBOX_INDIVIDUAL_SCOPES: &str =
+    "account_info.read files.metadata.read files.metadata.write files.content.read files.content.write";
+
 /// Supported OAuth 2.0 cloud storage providers for interactive PKCE browser sign-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OAuthProvider {
@@ -59,16 +68,19 @@ impl OAuthProvider {
         }
     }
 
-    /// Optional OAuth2 scope parameter.
+    /// OAuth2 scope parameter requested on `/authorize`.
     ///
-    /// Dropbox intentionally returns `None` so `/oauth2/authorize` omits `scope` completely and
-    /// automatically requests whichever permissions are enabled in the user's Dropbox App Console
-    /// (sending an empty `scope=` or unconfigured scope causes Dropbox to return HTTP 400).
-    const fn scope(self) -> Option<&'static str> {
+    /// For Dropbox, we explicitly request only the 5 Individual Scopes VeloMount uses rather than
+    /// omitting `scope`. When `scope` is omitted, Dropbox requests *every* checkbox enabled in the
+    /// user's App Console — so if a user accidentally checked any Team/Business scope, Dropbox
+    /// rejects personal accounts with `"업무용 계정으로 로그인하세요."` ("Please sign in with a work
+    /// account"). Explicitly listing only Individual Scopes prevents Team-Scope login loops while
+    /// catching missing required file scopes immediately via `invalid_scope`.
+    const fn scope(self) -> &'static str {
         match self {
-            Self::GoogleDrive => Some("https://www.googleapis.com/auth/drive"),
-            Self::OneDrive => Some("Files.ReadWrite offline_access"),
-            Self::Dropbox => None,
+            Self::GoogleDrive => "https://www.googleapis.com/auth/drive",
+            Self::OneDrive => "Files.ReadWrite offline_access",
+            Self::Dropbox => DROPBOX_INDIVIDUAL_SCOPES,
         }
     }
 }
@@ -269,13 +281,11 @@ where
             ("client_id", &client_id),
             ("redirect_uri", &redirect_uri),
             ("response_type", "code"),
+            ("scope", req.provider.scope()),
             ("state", &expected_state),
             ("code_challenge", &code_challenge),
             ("code_challenge_method", "S256"),
         ];
-        if let Some(sc) = req.provider.scope() {
-            params.push(("scope", sc));
-        }
         match req.provider {
             OAuthProvider::GoogleDrive => {
                 // `access_type=offline` + `prompt=consent` ensures Google ALWAYS issues a Refresh Token!
@@ -345,13 +355,25 @@ where
 
             if let Some(err_code) = err_opt {
                 let detail = err_desc_opt.unwrap_or_else(|| err_code.clone());
-                let html = build_result_html(
-                    false,
-                    req.provider.display_name(),
-                    &format!("인증이 거부되거나 취소되었습니다 ({detail})."),
-                );
+                let is_dbx_invalid_scope =
+                    req.provider == OAuthProvider::Dropbox && err_code == "invalid_scope";
+                let friendly = if is_dbx_invalid_scope {
+                    format!(
+                        "Dropbox 앱 권한(Permissions) 설정이 누락되었거나 저장되지 않았습니다 ({detail}). \
+                         Dropbox 개발자 콘솔 [권한(Permissions)] 탭에서 필수 5개 항목\
+                         (account_info.read, files.metadata.read, files.metadata.write, files.content.read, files.content.write)\
+                         을 모두 체크한 뒤 우측 상단 [변경사항 저장](또는 하단 [Submit]) 버튼을 눌러 저장하고 다시 로그인해 주세요."
+                    )
+                } else {
+                    format!("인증이 거부되거나 취소되었습니다 ({detail}).")
+                };
+                let html = build_result_html(false, req.provider.display_name(), &friendly);
                 let _ = write_html_response(&mut sock, 400, "Bad Request", &html).await;
-                return Err(format!("브라우저 인증 오류: {detail}"));
+                return Err(if is_dbx_invalid_scope {
+                    friendly
+                } else {
+                    format!("브라우저 인증 오류: {detail}")
+                });
             }
 
             let got_state = state_opt.unwrap_or_default();
@@ -771,7 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn pkce_dropbox_omits_scope_sets_offline_and_exchanges_without_client_secret() {
+    fn pkce_dropbox_requests_only_individual_scopes_sets_offline_and_exchanges_without_client_secret(
+    ) {
         let srv_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -855,10 +878,18 @@ mod tests {
         let res = run_pkce_browser_login(req, Arc::new(AtomicBool::new(false)), move |auth_url| {
             let parsed = Url::parse(auth_url).unwrap();
             let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
-            assert!(
-                !params.contains_key("scope"),
-                "Dropbox auth URL must omit scope completely so App Console scopes apply cleanly"
-            );
+            let scope = params
+                .get("scope")
+                .expect("Dropbox auth URL must explicitly pass Individual Scopes");
+            assert_eq!(scope, DROPBOX_INDIVIDUAL_SCOPES);
+            for token in scope.split_whitespace() {
+                assert!(
+                    !token.contains("team")
+                        && !token.starts_with("members.")
+                        && token != "files.permanent_delete",
+                    "Dropbox scope must never include Team Scopes: {token}"
+                );
+            }
             assert_eq!(
                 params.get("token_access_type").map(String::as_str),
                 Some("offline")
@@ -887,5 +918,46 @@ mod tests {
         assert_eq!(res.access_token.expose(), "sl.dbx_access");
         assert_eq!(res.refresh_token.unwrap().expose(), "dbx_refresh_forever");
         assert_eq!(res.expires_in, Some(14400));
+    }
+
+    #[test]
+    fn pkce_dropbox_invalid_scope_callback_returns_actionable_permissions_guidance() {
+        let mut req = OAuthPkceRequest::new(OAuthProvider::Dropbox, "dbx-app-key", None);
+        req.preferred_port = 0;
+        req.timeout = Duration::from_secs(5);
+
+        let err = run_pkce_browser_login(req, Arc::new(AtomicBool::new(false)), |auth_url| {
+            let parsed = Url::parse(auth_url).unwrap();
+            let redirect_uri = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .unwrap()
+                .1
+                .into_owned();
+            let state = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            std::thread::spawn(move || {
+                let cb_url = Url::parse(&redirect_uri).unwrap();
+                let addr = format!("127.0.0.1:{}", cb_url.port().unwrap());
+                let mut s = std::net::TcpStream::connect(&addr).unwrap();
+                use std::io::{Read, Write};
+                let http_get = format!(
+                    "GET /callback?error=invalid_scope&error_description=scope+not+permitted&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                );
+                let _ = s.write_all(http_get.as_bytes());
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                assert!(resp.contains("400 Bad Request"));
+                assert!(resp.contains("files.content.write"));
+            });
+        })
+        .unwrap_err();
+
+        assert!(err.contains("files.content.write"));
+        assert!(err.contains("변경사항 저장"));
     }
 }

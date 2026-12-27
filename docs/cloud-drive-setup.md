@@ -19,15 +19,15 @@ Even with a free personal Dropbox account, you can create your own **App Key** i
    - **1. Choose an API:** `Scoped access`
    - **2. Choose the type of access you need:** `Full Dropbox`
    - **3. Name your app:** Enter any globally unique name *(e.g. `VeloMount-MyPC-2026`)* → click **`Create app`**
-3. **Configure the `Permissions` Tab (Check ONLY 5 `Individual Scopes` + Click `[Submit]`!):**
-   - Switch to the **`Permissions`** tab and check **only these 5 boxes under `Individual Scopes`**:
-     - `account_info.read` *(displays your real Dropbox total/free space in File Explorer)*
+3. **Configure the `Permissions` Tab (Check ONLY 5 `Individual Scopes` + Click `[Save changes]` / `[Submit]`!):**
+   - Switch to the **`Permissions`** *(Korean UI: `권한`)* tab and check **only these 5 boxes** under **`Account Info`** and **`Files and folders`**:
+     - `account_info.read` *(checked by default — displays your real Dropbox total/free space in File Explorer)*
      - `files.metadata.read` *(checked by default)*
      - `files.metadata.write`
      - `files.content.read`
      - `files.content.write`
-   - ⚠️ **Important 1:** Leave **every checkbox under `Team Scopes` UNCHECKED!** *(Checking any Team Scope causes an endless login loop on personal accounts — see troubleshooting below.)*
-   - ⚠️ **Important 2:** Scroll to the bottom bar and click **`[Submit]`** to save your permissions!
+   - ⚠️ **Important 1 (Do NOT check Team Scopes):** Leave `files.permanent_delete` (*"Permanently delete team members' Dropbox files and folders"* inside `Files and folders`) and **every team/member checkbox further down the page (`team_*`, `files.team_*`, `members.*`, `groups.*`) UNCHECKED!** *(Checking any Team Scope forces a Business Team Admin login — `"Please sign in with a work account"` — on personal accounts; see troubleshooting ② below.)*
+   - ⚠️ **Important 2 (Save your changes):** Click **`[Save changes]`** at the top-right *(or **`[Submit]`** on the bottom bar in classic Console layouts)* to apply your permissions!
 4. **Register the Redirect URI & Copy Your `App key` on the `Settings` Tab:**
    - Return to the **`Settings`** tab, scroll to **`OAuth 2` → `Redirect URIs`**, paste the exact URI below, and click **`[Add]`**:
      ```text
@@ -49,17 +49,17 @@ Even with a free personal Dropbox account, you can create your own **App Key** i
   - ✅ Correct: `http://127.0.0.1:53682/callback`
   - ❌ Rejected: `http://127.0.0.1:53682/callback/` *(trailing `/`)*, `https://...`, or `http://localhost:53682/callback`
 
-#### ② Dropbox Keeps Prompting You to Log In Again Even Though You Are Already Signed In (Endless Login Loop)
-- **Cause (`Team Scopes` accidentally checked):** On the **`Permissions`** tab, below `Individual Scopes` is a **`Team Scopes`** section *(e.g. `files.team_metadata.write`, `team_info.read`, `members.read` — meant strictly for Dropbox Business Team Administrators)*. If **even one `Team Scope` is checked**, Dropbox rejects your logged-in **personal account** session and repeatedly displays the login screen asking for a Business Team Admin account.
+#### ② *"Please sign in with a work account"* (*"업무용 계정으로 로그인하세요."*) or Endless Login Loop on an Already Signed-In Browser
+- **Cause (`Team Scopes` accidentally checked):** On the **`Permissions`** (`권한`) tab, if **even one `Team Scope` is checked** *(such as `files.permanent_delete`, `files.team_metadata.write`, `team_info.read`, `members.read`, or `groups.read` — meant strictly for Dropbox Business Team Administrators)*, Dropbox rejects your logged-in **personal account** session and loops back to the login page with a red **"Please sign in with a work account."** banner.
 - **Fix:**
-  1. Open your app in the Dropbox App Console → **`Permissions`** tab.
-  2. Scroll down to **`Team Scopes`** and **uncheck every checkbox** in that section.
-  3. Keep only the 5 **`Individual Scopes`** (`account_info.read`, `files.metadata.read`, `files.metadata.write`, `files.content.read`, `files.content.write`) checked, and click **`[Submit]`** at the bottom.
-  4. Click **`[Sign in with Dropbox]`** in VeloMount again — it will go straight to the `Allow` screen.
+  1. Open your app in the Dropbox Developer Console → **`Permissions`** (`권한`) tab.
+  2. Scroll through the page and **uncheck `files.permanent_delete` and every team/member checkbox** (`team_*`, `files.team_*`, `members.*`, `groups.*`).
+  3. Keep only the 5 **`Individual Scopes`** (`account_info.read`, `files.metadata.read`, `files.metadata.write`, `files.content.read`, `files.content.write`) checked, and click **`[Save changes]`** at the top-right *(or **`[Submit]`** at the bottom)*.
+  4. If VeloMount currently shows **`[Waiting for sign-in (Cancel)]`**, click it once to cancel the old attempt, then click **`[Sign in with Dropbox]`** again — it will proceed straight to the `Allow` screen.
 
-#### ③ Sign-In Succeeded, but Connection Test or Uploads Fail with a `missing_scope` Error
-- **Cause:** Either **`[Submit]`** at the bottom of the `Permissions` tab wasn't clicked after checking the boxes, or you signed in *before* saving the updated permissions (tokens keep the scopes that were active when they were issued).
-- **Fix:** Confirm **`[Submit]`** was clicked on the `Permissions` tab, then click **`[Sign in with Dropbox]`** once more in VeloMount to issue a fresh token.
+#### ③ Sign-In Succeeded, but Connection Test or Uploads Fail with a `missing_scope` / `invalid_scope` Error
+- **Cause:** Either **`[Save changes]`** / **`[Submit]`** on the `Permissions` tab wasn't clicked after checking the boxes, or you signed in *before* saving the updated permissions (tokens keep the scopes that were active when they were issued).
+- **Fix:** Confirm all 5 scopes are checked and **`[Save changes]`** / **`[Submit]`** was clicked on the `Permissions` tab, then click **`[Sign in with Dropbox]`** once more in VeloMount to issue a fresh token.
 
 ---
 

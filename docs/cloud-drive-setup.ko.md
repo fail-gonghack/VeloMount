@@ -19,17 +19,17 @@ Dropbox는 무료 개인 계정으로도 개발자 콘솔에서 1분 만에 개�
    - **1. Choose an API:** `Scoped access`
    - **2. Choose the type of access you need:** `Full Dropbox` *(내 드롭박스 전체 폴더 접근)*
    - **3. Name your app:** 다른 앱과 겹치지 않는 고유한 이름 입력 *(예: `VeloMount-MyPC-2026`)* → **`Create app`** 클릭
-3. **상단 `Permissions` 탭 설정 (`Individual Scopes` 5개만 체크 + 하단 `[Submit]` 필수!):**
-   - **`Permissions`** 탭으로 이동해 **위쪽 `Individual Scopes` 구역**에서 아래 **5개만** 체크합니다:
-     - `account_info.read` *(탐색기 드라이브 전체/잔여 용량 표시용)*
+3. **상단 `권한(Permissions)` 탭 설정 (개인 권한 5개만 체크 + `[변경사항 저장]` / `[Submit]` 필수!):**
+   - **`권한`** *(영문 UI: `Permissions`)* 탭으로 이동해 **`계정 정보`** 및 **`파일과 폴더`** 구역에서 아래 **5개만** 체크합니다:
+     - `account_info.read` *(기본 체크됨 — 탐색기 드라이브 전체/잔여 용량 표시용)*
      - `files.metadata.read` *(기본 체크됨)*
      - `files.metadata.write`
      - `files.content.read`
      - `files.content.write`
-   - ⚠️ **주의 1:** 아래쪽 **`Team Scopes` 구역은 절대 체크하지 마세요!** *(개인 계정 로그인 무한 루프의 원인이 됩니다 — 아래 문제 해결 참고)*
-   - ⚠️ **주의 2:** 체크 후 반드시 화면 맨 아래에 떠 있는 **`[Submit]`** 버튼을 눌러 저장해야 적용됩니다!
-4. **상단 `Settings` 탭에서 Redirect URI 등록 및 `App key` 복사:**
-   - 다시 **`Settings`** 탭으로 돌아와 아래 **`OAuth 2` → `Redirect URIs`** 입력칸에 아래 주소를 **한 글자도 틀리지 않게 그대로** 붙여넣고 우측 **`[Add]`** 버튼을 누릅니다:
+   - ⚠️ **주의 1 (팀 전용 권한 체크 금지):** `파일과 폴더` 맨 아래에 섞여 있는 `files.permanent_delete` *(설명: "팀원의 Dropbox 파일과 폴더 영구 삭제")* 와, 그 아래쪽 **`팀` / `멤버` 관련 체크박스(`team_*`, `files.team_*`, `members.*`, `groups.*` 등 설명에 '팀' 또는 '팀원'이 적힌 모든 항목)**는 기업용 Dropbox Business 관리자 전용(`Team Scopes`)이므로 **절대 체크하지 마세요!** *(체크 시 개인 계정 로그인에서 `"업무용 계정으로 로그인하세요."` 오류가 발생합니다 — 아래 문제 해결 ② 참고)*
+   - ⚠️ **주의 2 (저장 버튼 클릭):** 체크 후 반드시 우측 상단의 **`[변경사항 저장]`** *(영문/구형 UI는 화면 맨 아래 **`[Submit]`**)* 버튼을 눌러 저장해야 적용됩니다!
+4. **상단 `설정(Settings)` 탭에서 Redirect URI 등록 및 `App key` 복사:**
+   - 다시 **`설정`** *(영문 UI: `Settings`)* 탭으로 돌아와 아래 **`OAuth 2` → `Redirect URIs`** 입력칸에 아래 주소를 **한 글자도 틀리지 않게 그대로** 붙여넣고 우측 **`[Add]`** *(추가)* 버튼을 누릅니다:
      ```text
      http://127.0.0.1:53682/callback
      ```
@@ -49,17 +49,17 @@ Dropbox는 무료 개인 계정으로도 개발자 콘솔에서 1분 만에 개�
   - ✅ 정상: `http://127.0.0.1:53682/callback`
   - ❌ 오류: `http://127.0.0.1:53682/callback/` *(끝에 `/` 붙음)*, `https://...` *(`s` 붙음)*, `http://localhost:53682/callback` *(`localhost` 사용)*
 
-#### ② 이미 Dropbox에 로그인된 같은 브라우저인데도 계속 Dropbox 로그인 창이 다시 뜨는 현상 (로그인 무한 루프)
-- **원인 (`Team Scopes` 체크 실수):** `Permissions` 탭 아래쪽의 **`Team Scopes`** *(예: `files.team_metadata.write`, `team_info.read`, `members.read` 등 기업용 Dropbox Business 팀 관리자 전용 권한)*가 **단 1개라도 체크**되어 있으면, Dropbox 서버가 현재 로그인된 **개인 계정 세션을 거부**하고 팀 관리자 계정으로 로그인하라며 로그인 창을 무한 반복해서 다시 띄웁니다.
+#### ② 이미 로그인된 브라우저인데 *"업무용 계정으로 로그인하세요."* (*"Please sign in with a work account"*) 경고와 함께 로그인 창이 반복될 때
+- **원인 (`Team Scopes` 체크 실수):** Dropbox 개발자 콘솔 **`권한(Permissions)`** 탭에서 **`Team Scopes`** *(예: `files.permanent_delete`, `files.team_metadata.write`, `team_info.read`, `members.read`, `groups.read` 등 설명에 **'팀'** 또는 **'팀원'**이 포함된 기업용 Dropbox Business 팀 관리자 전용 권한)*가 **단 1개라도 체크**되어 있으면, Dropbox 서버가 현재 로그인된 **개인 계정(Gmail 등) 세션을 거부**하고 `"업무용 계정으로 로그인하세요."` 배너를 띄우며 로그인 화면으로 되돌립니다.
 - **해결 방법:**
-  1. Dropbox 앱 콘솔 → **`Permissions`** 탭으로 이동합니다.
-  2. 스크롤을 아래로 내려 **`Team Scopes` 구역의 체크박스를 모두 체크 해제**합니다.
-  3. 위쪽 **`Individual Scopes`** 5개(`account_info.read`, `files.metadata.read`, `files.metadata.write`, `files.content.read`, `files.content.write`)만 남기고 맨 아래 **`[Submit]`**을 클릭합니다.
-  4. VeloMount에서 다시 **`[Dropbox 로그인 (자동 갱신)]`**을 누르면 로그인 창 없이 곧바로 권한 허용(`Allow`) 화면으로 넘어갑니다.
+  1. Dropbox 개발자 콘솔 → 해당 앱 → **`권한(Permissions)`** 탭으로 이동합니다.
+  2. `파일과 폴더` 아래의 `files.permanent_delete`를 포함해 스크롤 아래쪽에 있는 **팀/멤버 관련 체크박스(`team_*`, `files.team_*`, `members.*`, `groups.*` 등)를 모두 체크 해제**합니다.
+  3. 개인용 권한 5개(`account_info.read`, `files.metadata.read`, `files.metadata.write`, `files.content.read`, `files.content.write`)만 남기고 **우측 상단 `[변경사항 저장]`** *(영문 콘솔은 하단 `[Submit]`)* 버튼을 클릭합니다.
+  4. VeloMount에 파란색 **`[로그인 대기 중 (취소)]`** 버튼이 켜져 있다면 한 번 눌러 취소한 뒤, 다시 **`[Dropbox 로그인 (자동 갱신)]`**을 누르면 개인 계정으로 곧바로 권한 허용(`Allow`) 화면으로 넘어갑니다.
 
-#### ③ 로그인은 성공했는데 연결 테스트나 파일 쓰기에서 권한(`missing_scope`) 오류가 날 때
-- **원인:** `Permissions` 탭에서 체크박스만 누르고 하단 **`[Submit]`**을 누르지 않았거나, 권한을 저장하기 **전에** 먼저 로그인하여 구형 토큰이 발급된 경우입니다.
-- **해결 방법:** `Permissions` 탭 하단 **`[Submit]`** 저장을 확인한 뒤, VeloMount에서 **`[Dropbox 로그인 (자동 갱신)]`**을 다시 한 번 눌러 새 토큰을 발급받으세요.
+#### ③ 로그인은 성공했는데 연결 테스트나 파일 쓰기에서 권한(`missing_scope` / `invalid_scope`) 오류가 날 때
+- **원인:** `권한(Permissions)` 탭에서 체크박스만 누르고 우측 상단 **`[변경사항 저장]`**(또는 하단 **`[Submit]`**)을 누르지 않았거나, 권한을 저장하기 **전에** 먼저 로그인하여 구형 토큰이 발급된 경우입니다.
+- **해결 방법:** `권한(Permissions)` 탭에서 5개 항목 체크 및 **`[변경사항 저장]`**을 확인한 뒤, VeloMount에서 **`[Dropbox 로그인 (자동 갱신)]`**을 다시 한 번 눌러 새 토큰을 발급받으세요.
 
 ---
 
