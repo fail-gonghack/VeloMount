@@ -1068,6 +1068,11 @@ impl StorageBackend for FtpBackend {
         }))
     }
 
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        // FTP `RMD` is server-side non-recursive and rejects non-empty directories.
+        Ok(self.list_dir(rel_path)?.is_empty())
+    }
+
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
         if src_path == "/" || dst_path == "/" {
             return Err(BackendError::PermissionDenied);

@@ -5,13 +5,14 @@
 //! `If-Match` / `If` (`PUT`, `MOVE`, `DELETE`) HTTP client built directly on VeloMount's
 //! `reqwest` + `TlsCertPolicy` + RFC 7616 Digest pipeline with zero additional dependencies.
 
+use std::io::Seek;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use winfsp_dl::now_filetime;
@@ -40,6 +41,10 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'+');
 
 const OWNER_TAG_PREFIX: &str = " [velomount:";
+/// Files larger than 256 KiB stream directly from disk via `reqwest::Body::from(tokio::fs::File)`
+/// with a fixed `Content-Length` header (~8 KiB RAM) instead of loading into memory.
+const WEBDAV_STREAMING_THRESHOLD_BYTES: u64 = 256 * 1024;
+const WEBDAV_STALL_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 enum WebDavAuth {
@@ -524,19 +529,138 @@ impl WebDavDavClient {
         Ok(out)
     }
 
-    /// Performs a conditional/lock-aware WebDAV `PUT` attaching `If-Match` and/or `If: (<token>)`.
-    pub(crate) async fn put_conditional(
+    /// Streams a WebDAV `PUT` directly from `staged_path` with a fixed `Content-Length` header
+    /// (avoiding `Transfer-Encoding: chunked` rejections on legacy NAS servers), RFC 7616 Digest
+    /// `401` retry (re-opening the file cleanly on retry), real-time progress reporting via the
+    /// shared kernel file-offset probe, and idle-stall timeout protection (so multi-GiB uploads on
+    /// slow links never falsely trip a 60s total-request timeout).
+    async fn send_streaming_put(
+        &self,
+        url_str: &str,
+        extra_headers: HeaderMap,
+        staged_path: &Path,
+        expected_size: u64,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> BackendResult<reqwest::Response> {
+        let uri_pq = Self::uri_path_and_query(url_str);
+        let stall_timeout = self.io_timeout.max(WEBDAV_STALL_TIMEOUT_FLOOR);
+
+        // If Digest auth hasn't cached a server nonce yet, warm it with a 0-byte OPTIONS request
+        // before streaming gigabytes so we don't waste wire bandwidth on a first 401.
+        if let WebDavAuth::BasicOrDigest { digest, .. } = &self.auth {
+            if digest.preemptive_header("PUT", &uri_pq).is_none() {
+                let root_url = format!("{}{}/", self.endpoint_base, self.root_prefix);
+                let _ = self
+                    .send_authed(
+                        Method::OPTIONS,
+                        &root_url,
+                        HeaderMap::new(),
+                        Vec::new(),
+                        self.op_timeout,
+                    )
+                    .await;
+            }
+        }
+
+        let mut override_auth: Option<HeaderValue> = None;
+
+        for attempt in 0..2 {
+            let auth_hdr = if let Some(hv) = override_auth.take() {
+                Some(hv)
+            } else {
+                match &self.auth {
+                    WebDavAuth::None => None,
+                    WebDavAuth::Bearer(tok) => {
+                        HeaderValue::from_str(&format!("Bearer {}", tok.expose())).ok()
+                    }
+                    WebDavAuth::BasicOrDigest {
+                        basic_header,
+                        digest,
+                    } => digest
+                        .preemptive_header("PUT", &uri_pq)
+                        .or_else(|| Some(basic_header.clone())),
+                }
+            };
+
+            let std_file = std::fs::File::open(staged_path)
+                .map_err(|e| BackendError::Io(format!("failed opening staged file: {e}")))?;
+            let actual_len = std_file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(expected_size);
+            let mut offset_probe = std_file.try_clone().ok();
+            let tokio_file = tokio::fs::File::from_std(std_file);
+
+            let mut req = self
+                .client
+                .request(Method::PUT, url_str)
+                .headers(extra_headers.clone())
+                .header(CONTENT_LENGTH, actual_len)
+                .body(reqwest::Body::from(tokio_file));
+            if let Some(hv) = auth_hdr {
+                req = req.header(AUTHORIZATION, hv);
+            }
+
+            let send_fut = req.send();
+            tokio::pin!(send_fut);
+
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_pos = 0u64;
+            let mut last_progress_at = Instant::now();
+
+            let resp = loop {
+                tokio::select! {
+                    res = &mut send_fut => {
+                        break res.map_err(map_reqwest_err)?;
+                    }
+                    _ = ticker.tick() => {
+                        if let Some(ref mut probe) = offset_probe {
+                            if let Ok(pos) = probe.stream_position() {
+                                let clamped = pos.min(actual_len);
+                                if clamped > last_pos {
+                                    last_pos = clamped;
+                                    last_progress_at = Instant::now();
+                                    on_progress(clamped);
+                                }
+                            }
+                        }
+                        if last_progress_at.elapsed() >= stall_timeout {
+                            return Err(BackendError::Timeout);
+                        }
+                    }
+                }
+            };
+            drop(offset_probe);
+
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                if let WebDavAuth::BasicOrDigest { digest, .. } = &self.auth {
+                    if let Some(digest_hv) =
+                        digest.update_and_sign(resp.headers(), "PUT", &uri_pq)
+                    {
+                        override_auth = Some(digest_hv);
+                        continue;
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
+        Err(BackendError::PermissionDenied)
+    }
+
+    /// Performs a WebDAV `PUT` (streaming from disk with fixed `Content-Length` when larger than
+    /// 256 KiB so multi-GiB files use ~8 KiB RAM) with optional `If-Match` and/or `If: (<token>)`.
+    pub(crate) async fn put_streaming(
         &self,
         rel_path: &str,
         staged_path: &Path,
         expected_size: u64,
         expected_etag: Option<&str>,
         lock_token: Option<&str>,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
     ) -> BackendResult<RemoteMetadata> {
         let url_str = self.build_url(rel_path, false)?;
-        let data = tokio::fs::read(staged_path)
-            .await
-            .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?;
 
         let mut headers = HeaderMap::new();
         if let Some(etag) = expected_etag.map(str::trim).filter(|s| !s.is_empty()) {
@@ -551,12 +675,26 @@ impl WebDavDavClient {
             }
         }
 
-        let resp = self
-            .send_authed(Method::PUT, &url_str, headers, data, self.io_timeout)
-            .await?;
+        let resp = if expected_size > WEBDAV_STREAMING_THRESHOLD_BYTES {
+            self.send_streaming_put(&url_str, headers, staged_path, expected_size, on_progress)
+                .await?
+        } else {
+            let data = if expected_size == 0 {
+                Vec::new()
+            } else {
+                tokio::fs::read(staged_path)
+                    .await
+                    .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?
+            };
+            self.send_authed(Method::PUT, &url_str, headers, data, self.io_timeout)
+                .await?
+        };
 
         match resp.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                if expected_size > 0 {
+                    on_progress(expected_size);
+                }
                 let resp_etag = resp
                     .headers()
                     .get(ETAG)
@@ -589,7 +727,7 @@ impl WebDavDavClient {
             StatusCode::NOT_FOUND | StatusCode::CONFLICT => Err(BackendError::NotFound),
             StatusCode::INSUFFICIENT_STORAGE => Err(BackendError::DiskFull),
             other => Err(BackendError::Io(format!(
-                "WebDAV conditional PUT failed with HTTP {other}"
+                "WebDAV PUT failed with HTTP {other}"
             ))),
         }
     }
@@ -954,5 +1092,168 @@ mod tests {
         assert_eq!(ext.owner, "mailto:bob@corp.local");
         assert_eq!(ext.client_id, None);
         assert_eq!(ext.timeout_secs, 180);
+    }
+
+    #[test]
+    fn webdav_streaming_put_handles_digest_401_retry_fixed_content_length_and_progress() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // 1.5 MiB test file (exceeds 256 KiB WEBDAV_STREAMING_THRESHOLD_BYTES)
+            let payload_len = 1_572_864usize;
+            let mut payload = vec![0u8; payload_len];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = ((i * 31 + 17) & 0xFF) as u8;
+            }
+            let expected_hash = Sha256::digest(&payload).to_vec();
+
+            let tmp_file = std::env::temp_dir().join(format!(
+                "velomount_webdav_stream_put_{}.bin",
+                now_filetime()
+            ));
+            std::fs::write(&tmp_file, &payload).unwrap();
+
+            let saw_chunked = Arc::new(AtomicBool::new(false));
+            let saw_content_len = Arc::new(AtomicU64::new(0));
+            let saw_digest_put = Arc::new(AtomicBool::new(false));
+            let got_hash: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+
+            let sc = saw_chunked.clone();
+            let scl = saw_content_len.clone();
+            let sdp = saw_digest_put.clone();
+            let gh = got_hash.clone();
+
+            let srv = tokio::spawn(async move {
+                // Handle up to 4 requests (OPTIONS warmup + 401 stale-nonce PUT + retried Digest PUT)
+                let mut put_attempts = 0usize;
+                for _ in 0..4 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        continue;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let mut content_len: usize = 0;
+                    let mut has_digest = false;
+                    for line in hdr_str.lines().skip(1) {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                            sc.store(true, Ordering::SeqCst);
+                        }
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        if lower.starts_with("authorization:") && lower.contains("digest ") {
+                            has_digest = true;
+                        }
+                    }
+
+                    // Drain exact request body
+                    let mut body = buf[hdr_end..].to_vec();
+                    while body.len() < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    if first_line.starts_with("OPTIONS ") {
+                        // Force 401 Digest challenge on OPTIONS warmup
+                        let resp = "HTTP/1.1 401 Unauthorized\r\n\
+                                    WWW-Authenticate: Digest realm=\"VeloLab\", nonce=\"n1\", qop=\"auth\", algorithm=SHA-256\r\n\
+                                    Content-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("PUT ") {
+                        put_attempts += 1;
+                        if put_attempts == 1 {
+                            // Simulate a stale Digest nonce on first PUT so streaming retry MUST re-open file!
+                            let resp = "HTTP/1.1 401 Unauthorized\r\n\
+                                        WWW-Authenticate: Digest realm=\"VeloLab\", nonce=\"n2\", stale=true, qop=\"auth\", algorithm=SHA-256\r\n\
+                                        Content-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            scl.store(content_len as u64, Ordering::SeqCst);
+                            if has_digest {
+                                sdp.store(true, Ordering::SeqCst);
+                            }
+                            *gh.lock().unwrap() = Some(Sha256::digest(&body).to_vec());
+                            let resp = "HTTP/1.1 201 Created\r\n\
+                                        ETag: \"stream-ok\"\r\n\
+                                        Content-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let endpoint = format!("http://{addr}/dav");
+            let pw = SecretString::new("s3cr3t");
+            let (dav, _) = WebDavDavClient::new(
+                &endpoint,
+                "/",
+                Some("tester"),
+                Some(&pw),
+                None,
+                &TlsCertPolicy::SystemRoots,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+
+            let max_progress = Arc::new(AtomicU64::new(0));
+            let mp_clone = max_progress.clone();
+            let md = dav
+                .put_streaming(
+                    "/big_video.bin",
+                    &tmp_file,
+                    payload_len as u64,
+                    None,
+                    None,
+                    &move |sent| {
+                        mp_clone.fetch_max(sent, Ordering::SeqCst);
+                    },
+                )
+                .await
+                .expect("streaming WebDAV PUT with Digest 401 retry must succeed");
+
+            let _ = srv.await;
+            let _ = std::fs::remove_file(&tmp_file);
+
+            assert!(!saw_chunked.load(Ordering::SeqCst), "must send fixed Content-Length, never chunked");
+            assert_eq!(saw_content_len.load(Ordering::SeqCst), payload_len as u64);
+            assert!(saw_digest_put.load(Ordering::SeqCst), "retried PUT must carry Digest auth");
+            assert_eq!(got_hash.lock().unwrap().as_deref(), Some(expected_hash.as_slice()));
+            assert_eq!(md.etag.as_deref(), Some("\"stream-ok\""));
+            assert_eq!(max_progress.load(Ordering::SeqCst), payload_len as u64);
+        });
     }
 }

@@ -2235,6 +2235,12 @@ impl StorageBackend for SftpBackend {
         })
     }
 
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        // SFTP `rmdir` is server-side atomic and rejects non-empty directories even if hidden
+        // non-Windows-safe entries exist; checking `list_dir` gives fast `CanDelete` feedback.
+        Ok(self.list_dir(rel_path)?.is_empty())
+    }
+
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
         let src_remote = resolve_jailed_sftp_path(&self.base_root, src_path)?;
         let dst_remote = resolve_jailed_sftp_path(&self.base_root, dst_path)?;

@@ -2130,6 +2130,9 @@ mod tests {
             fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
                 self.inner.remove_dir(rel_path)
             }
+            fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+                self.inner.is_dir_empty_for_delete(rel_path)
+            }
             fn rename(&self, src: &str, dst: &str, overwrite: bool) -> BackendResult<()> {
                 self.inner.rename(src, dst, overwrite)
             }
@@ -2761,6 +2764,9 @@ mod tests {
             }
             fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
                 Err(BackendError::Unsupported)
+            }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
             }
             fn rename(&self, src_path: &str, dst_path: &str, _overwrite: bool) -> BackendResult<()> {
                 let mut guard = self.files.lock().unwrap();

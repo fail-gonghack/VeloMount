@@ -772,6 +772,11 @@ impl StorageBackend for SmbBackend {
         }))
     }
 
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        // SMB directory disposition delete is server-side non-recursive (`STATUS_DIRECTORY_NOT_EMPTY`).
+        Ok(self.list_dir(rel_path)?.is_empty())
+    }
+
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
         if src_path == "/" || dst_path == "/" {
             return Err(BackendError::PermissionDenied);

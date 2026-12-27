@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use winfsp_dl::now_filetime;
+use winfsp_dl::{disk_space_for_path, now_filetime};
 
 use crate::backend::{BackendError, BackendResult, EntryKind, RemoteMetadata, StorageBackend};
 use crate::chunk_cache::ChunkCache;
@@ -26,6 +26,10 @@ use crate::disk_cache::ContentFingerprint;
 use crate::metadata_cache::{normalize_rel_path, split_parent_and_leaf, MetadataCache};
 
 const HYDRATE_BUF_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
+const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB OS headroom floor
+const FREE_SPACE_CHECK_INTERVAL_NORMAL: u64 = 16 * 1024 * 1024; // 16 MiB bucket (~0% overhead)
+const FREE_SPACE_CHECK_INTERVAL_NEAR: u64 = 1024 * 1024; // 1 MiB precision near safety floor
+const FREE_SPACE_NEAR_MARGIN: u64 = 512 * 1024 * 1024; // Switch to 1 MiB precision within 512 MiB of floor
 
 static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -136,8 +140,13 @@ pub struct StagingConfig {
     pub staging_dir: Option<PathBuf>,
     /// Number of background upload worker threads (default: 2).
     pub upload_workers: usize,
-    /// Hard upper bound on total concurrent staged bytes on local disk (default: 2 GiB).
+    /// Optional hard upper bound on total concurrent staged bytes on local disk.
+    /// `0` (default) = dynamic, bounded only by `min_free_disk_bytes` OS headroom protection.
     pub max_staging_bytes: u64,
+    /// Minimum free bytes that MUST remain available on the host volume containing `staging_dir`
+    /// (default: 4 GiB) so large uploads can never exhaust `C:` / system drive space.
+    /// Set to `0` to disable host-volume headroom checks (e.g. in constrained unit tests).
+    pub min_free_disk_bytes: u64,
     /// When `true` (default), uploads verify remote ETag (`If-Match`) or pre-upload metadata
     /// and save conflicting edits as a sibling conflict backup copy instead of silently overwriting.
     pub conflict_protection: bool,
@@ -162,6 +171,7 @@ impl fmt::Debug for StagingConfig {
             .field("staging_dir", &self.staging_dir)
             .field("upload_workers", &self.upload_workers)
             .field("max_staging_bytes", &self.max_staging_bytes)
+            .field("min_free_disk_bytes", &self.min_free_disk_bytes)
             .field("conflict_protection", &self.conflict_protection)
             .field("conflict_host_tag", &self.conflict_host_tag)
             .field("has_upload_success_hook", &self.on_upload_success.is_some())
@@ -178,7 +188,8 @@ impl Default for StagingConfig {
         Self {
             staging_dir: None,
             upload_workers: 2,
-            max_staging_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB ceiling
+            max_staging_bytes: 0, // Dynamic (bounded by `min_free_disk_bytes` OS headroom guard)
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
             conflict_protection: true,
             conflict_host_tag: default_conflict_host_tag(),
             on_upload_success: None,
@@ -233,21 +244,59 @@ struct StagedState {
     write_failed: Option<BackendError>,
     /// Ensures the write-failure notification hook fires at most once per failed write cycle.
     failure_notified: bool,
+    /// Path currently being streamed directly by an in-flight background/sync upload worker.
+    /// When `Some(p)` matches `local_path`, any concurrent write/truncate forks a Copy-on-Write
+    /// sibling (`stage_<id>_v<gen>.bin`) so the in-flight uploader reads immutable bytes with
+    /// zero `fs::copy` overhead on the 99.9% non-contended fast path.
+    active_upload_path: Option<PathBuf>,
     /// Reusable local staging `File` handle held open across consecutive `write_at` / `set_len` /
     /// `read_at` IRPs to avoid Windows Defender (`MsMpEng.exe`) real-time scan hooks and NTFS
-    /// open/close churn on every 64 KiB block. Always closed via `close_active_file()` before any
-    /// `fs::copy` snapshot or `fs::remove_file` on Windows.
+    /// open/close churn on every 64 KiB block. Always closed via `close_active_file()` before
+    /// background streaming upload or `fs::remove_file` on Windows.
     active_file: Option<File>,
 }
 
 impl StagedState {
     /// Flushes and closes the cached local staging file handle so subsequent Windows
-    /// `fs::copy`, `remove_file`, or `remove_dir_all` calls never hit `ERROR_SHARING_VIOLATION`.
+    /// uploads, `remove_file`, or `remove_dir_all` calls never hit `ERROR_SHARING_VIOLATION`.
     fn close_active_file(&mut self) {
         if let Some(mut f) = self.active_file.take() {
             let _ = f.flush();
             drop(f);
         }
+    }
+
+    /// Ensures `self.local_path` is safe to mutate without disturbing an in-flight zero-copy
+    /// uploader streaming the previous generation. On the 99.9% uncontended path this is a
+    /// single-branch no-op; only when a concurrent write arrives mid-upload does it fork a
+    /// Copy-on-Write sibling (`stage_<id>_v<next_gen>.bin`).
+    fn ensure_writable_cow(
+        &mut self,
+        staging_dir: &Path,
+        file_id: u64,
+        truncate_new: bool,
+    ) -> BackendResult<()> {
+        if self.active_upload_path.as_ref() != Some(&self.local_path) {
+            return Ok(());
+        }
+        self.close_active_file();
+        let next_gen = self.dirty_generation.saturating_add(1);
+        let cow_path = staging_dir.join(format!("stage_{file_id}_v{next_gen}.bin"));
+        if truncate_new {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&cow_path)
+                .map_err(|e| BackendError::Io(e.to_string()))?;
+            self.active_file = Some(f);
+        } else {
+            fs::copy(&self.local_path, &cow_path).map_err(|e| BackendError::Io(e.to_string()))?;
+        }
+        write_stage_meta(&cow_path, &self.canonical_path);
+        self.local_path = cow_path;
+        Ok(())
     }
 
     /// Returns a mutable reference to the reusable local read/write file handle, opening it lazily.
@@ -493,7 +542,10 @@ struct StagingCore<B: StorageBackend> {
     staging_root: PathBuf,
     staging_dir: PathBuf,
     max_staging_bytes: u64,
+    min_free_disk_bytes: u64,
     total_staged_bytes: AtomicU64,
+    last_free_disk_bytes: AtomicU64,
+    bytes_since_free_check: AtomicU64,
     entries: Mutex<HashMap<u64, Arc<StagedEntry>>>,
     active_or_queued_uploads: Mutex<usize>,
     idle_cvar: Condvar,
@@ -550,14 +602,26 @@ impl<B: StorageBackend> StagingManager<B> {
         let (tx, rx) = mpsc::channel::<UploadTask>();
         let shared_rx = Arc::new(Mutex::new(rx));
 
+        let initial_free = disk_space_for_path(&active_dir)
+            .map(|(avail, _)| avail)
+            .unwrap_or(u64::MAX);
+        let max_staging_bytes = if config.max_staging_bytes == 0 {
+            0
+        } else {
+            config.max_staging_bytes.max(1024 * 1024)
+        };
+
         let core = Arc::new(StagingCore {
             backend,
             meta_cache,
             chunk_cache,
             staging_root,
             staging_dir: active_dir,
-            max_staging_bytes: config.max_staging_bytes.max(1024 * 1024),
+            max_staging_bytes,
+            min_free_disk_bytes: config.min_free_disk_bytes,
             total_staged_bytes: AtomicU64::new(0),
+            last_free_disk_bytes: AtomicU64::new(initial_free),
+            bytes_since_free_check: AtomicU64::new(0),
             entries: Mutex::new(HashMap::new()),
             active_or_queued_uploads: Mutex::new(0),
             idle_cvar: Condvar::new(),
@@ -890,6 +954,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 last_upload_error: None,
                 write_failed: None,
                 failure_notified: false,
+                active_upload_path: None,
                 active_file: Some(active_file),
             }),
             upload_cvar: Condvar::new(),
@@ -921,6 +986,7 @@ impl<B: StorageBackend> StagingManager<B> {
         )?;
         let now = now_filetime();
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ensure_writable_cow(&self.core.staging_dir, file_id, true)?;
         {
             let f = st.open_active_file_mut()?;
             f.set_len(0).map_err(|e| BackendError::Io(e.to_string()))?;
@@ -1044,6 +1110,7 @@ impl<B: StorageBackend> StagingManager<B> {
         }
 
         let write_io_res: BackendResult<()> = (|| {
+            st.ensure_writable_cow(&self.core.staging_dir, file_id, false)?;
             let f = st.open_active_file_mut()?;
             if start > old_size {
                 f.set_len(start)
@@ -1105,6 +1172,7 @@ impl<B: StorageBackend> StagingManager<B> {
             return Err(err);
         }
         let resize_res: BackendResult<()> = (|| {
+            st.ensure_writable_cow(&self.core.staging_dir, file_id, new_size == 0)?;
             let f = st.open_active_file_mut()?;
             f.set_len(new_size)
                 .map_err(|e| BackendError::Io(e.to_string()))
@@ -1252,6 +1320,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 if self.armed {
                     let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.uploading = false;
+                    st.active_upload_path = None;
                     self.entry.upload_cvar.notify_all();
                 }
             }
@@ -1260,7 +1329,7 @@ impl<B: StorageBackend> StagingManager<B> {
         let (
             gen_to_upload,
             remote_path,
-            snap_path,
+            upload_path,
             snap_size,
             exists_remote,
             base_etag,
@@ -1288,17 +1357,14 @@ impl<B: StorageBackend> StagingManager<B> {
                 }
             }
             st.close_active_file();
-            let snap = self
-                .core
-                .staging_dir
-                .join(format!("sync_{file_id}_gen{}.tmp", st.dirty_generation));
-            fs::copy(&st.local_path, &snap).map_err(|e| BackendError::Io(e.to_string()))?;
+            let direct_path = st.local_path.clone();
             st.uploading = true;
+            st.active_upload_path = Some(direct_path.clone());
             st.last_upload_error = None;
             (
                 st.dirty_generation,
                 st.canonical_path.clone(),
-                snap,
+                direct_path,
                 st.size,
                 st.exists_on_remote,
                 st.base_etag.clone(),
@@ -1317,7 +1383,7 @@ impl<B: StorageBackend> StagingManager<B> {
             &self.core,
             file_id,
             &remote_path,
-            &snap_path,
+            &upload_path,
             snap_size,
             exists_remote,
             base_etag.as_deref(),
@@ -1325,7 +1391,7 @@ impl<B: StorageBackend> StagingManager<B> {
             base_size,
             base_captured,
         );
-        // Post-upload L2 SSD Write-Through before removing the local staging snapshot
+        // Post-upload L2 SSD Write-Through directly from the zero-copy staging file
         if let UploadOutcome::Uploaded(ref md) = outcome {
             if snap_size > 0 && md.size == snap_size && self.core.chunk_cache.has_healthy_disk_cache()
             {
@@ -1333,18 +1399,19 @@ impl<B: StorageBackend> StagingManager<B> {
                 let _ = self.core.chunk_cache.seed_l2_from_local_file(
                     &remote_path,
                     fp,
-                    &snap_path,
+                    &upload_path,
                     snap_size,
                 );
             }
         }
-        let _ = fs::remove_file(&snap_path);
 
         match outcome {
             UploadOutcome::Uploaded(md) => {
                 self.core.completed_uploads.fetch_add(1, Ordering::Relaxed);
-                let need_requeue = {
+                let (need_requeue, remove_obsolete_upload) = {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_upload_path = None;
+                    let obsolete = st.deleted || st.local_path != upload_path;
                     st.exists_on_remote = true;
                     st.base_etag = md.etag.clone();
                     st.base_mtime = Some(md.last_write_time);
@@ -1362,8 +1429,11 @@ impl<B: StorageBackend> StagingManager<B> {
                         entry.upload_cvar.notify_all();
                     }
                     upload_guard.armed = false;
-                    requeue
+                    (requeue, obsolete)
                 };
+                if remove_obsolete_upload {
+                    remove_stage_files(&upload_path);
+                }
                 if need_requeue {
                     self.enqueue_upload(file_id, &entry);
                 }
@@ -1375,8 +1445,10 @@ impl<B: StorageBackend> StagingManager<B> {
                 Ok(())
             }
             UploadOutcome::ConflictBackedUp => {
-                let need_requeue = {
+                let (need_requeue, remove_obsolete_upload) = {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_upload_path = None;
+                    let obsolete = st.deleted || st.local_path != upload_path;
                     st.last_upload_error = None;
                     if gen_to_upload > st.uploaded_generation {
                         st.uploaded_generation = gen_to_upload;
@@ -1389,23 +1461,31 @@ impl<B: StorageBackend> StagingManager<B> {
                         entry.upload_cvar.notify_all();
                     }
                     upload_guard.armed = false;
-                    requeue
+                    (requeue, obsolete)
                 };
+                if remove_obsolete_upload {
+                    remove_stage_files(&upload_path);
+                }
                 if need_requeue {
                     self.enqueue_upload(file_id, &entry);
                 }
                 Ok(())
             }
             UploadOutcome::Failed(e) => {
-                let was_deleted = {
+                let (was_deleted, remove_obsolete_upload) = {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_upload_path = None;
                     let del = st.deleted;
+                    let obsolete = del || st.local_path != upload_path;
                     st.last_upload_error = Some((gen_to_upload, e.clone()));
                     st.uploading = false;
                     upload_guard.armed = false;
                     entry.upload_cvar.notify_all();
-                    del
+                    (del, obsolete)
                 };
+                if remove_obsolete_upload {
+                    remove_stage_files(&upload_path);
+                }
                 if !was_deleted {
                     self.core.failed_uploads.fetch_add(1, Ordering::Relaxed);
                     if let Some(hook) = &self.core.on_upload_error {
@@ -1474,7 +1554,11 @@ impl<B: StorageBackend> StagingManager<B> {
         let existed_remote = st.exists_on_remote;
         let _ = self.adjust_staged_bytes(st.size, 0);
         st.size = 0;
-        remove_stage_files(&st.local_path);
+        // If an in-flight worker is actively reading `st.local_path`, defer deletion until the
+        // worker drops its read handle (avoiding Windows `ERROR_SHARING_VIOLATION`).
+        if st.active_upload_path.as_ref() != Some(&st.local_path) {
+            remove_stage_files(&st.local_path);
+        }
         entry.upload_cvar.notify_all();
         existed_remote
     }
@@ -1561,6 +1645,38 @@ impl<B: StorageBackend> StagingManager<B> {
         }
     }
 
+    fn check_host_disk_headroom(&self, additional_bytes: u64) -> BackendResult<()> {
+        let min_free = self.core.min_free_disk_bytes;
+        if min_free == 0 {
+            return Ok(());
+        }
+        let since = self
+            .core
+            .bytes_since_free_check
+            .fetch_add(additional_bytes, Ordering::Relaxed)
+            .saturating_add(additional_bytes);
+        let cached_free = self.core.last_free_disk_bytes.load(Ordering::Relaxed);
+        let interval = if cached_free > min_free.saturating_add(FREE_SPACE_NEAR_MARGIN) {
+            FREE_SPACE_CHECK_INTERVAL_NORMAL
+        } else {
+            FREE_SPACE_CHECK_INTERVAL_NEAR
+        };
+        let estimated_free = cached_free.saturating_sub(since);
+        if since < interval && estimated_free >= min_free.saturating_add(additional_bytes) {
+            return Ok(());
+        }
+        if let Some((live_free, _)) = disk_space_for_path(&self.core.staging_root) {
+            self.core
+                .last_free_disk_bytes
+                .store(live_free, Ordering::Relaxed);
+            self.core.bytes_since_free_check.store(0, Ordering::Relaxed);
+            if live_free < min_free.saturating_add(additional_bytes) {
+                return Err(BackendError::DiskFull);
+            }
+        }
+        Ok(())
+    }
+
     fn adjust_staged_bytes(&self, old_size: u64, new_size: u64) -> BackendResult<()> {
         if new_size > old_size {
             let delta = new_size - old_size;
@@ -1568,11 +1684,19 @@ impl<B: StorageBackend> StagingManager<B> {
                 .core
                 .total_staged_bytes
                 .fetch_add(delta, Ordering::SeqCst);
-            if prev.saturating_add(delta) > self.core.max_staging_bytes {
+            if self.core.max_staging_bytes > 0
+                && prev.saturating_add(delta) > self.core.max_staging_bytes
+            {
                 self.core
                     .total_staged_bytes
                     .fetch_sub(delta, Ordering::SeqCst);
                 return Err(BackendError::DiskFull);
+            }
+            if let Err(err) = self.check_host_disk_headroom(delta) {
+                self.core
+                    .total_staged_bytes
+                    .fetch_sub(delta, Ordering::SeqCst);
+                return Err(err);
             }
         } else if old_size > new_size {
             let delta = old_size - new_size;
@@ -1697,6 +1821,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 last_upload_error: None,
                 write_failed: None,
                 failure_notified: false,
+                active_upload_path: None,
                 active_file: None,
             }),
             upload_cvar: Condvar::new(),
@@ -1929,7 +2054,9 @@ impl<B: StorageBackend> StagingManager<B> {
                 continue;
             };
 
-            // Snapshot current dirty generation so foreground reads/writes remain unblocked during upload
+            // Stream directly from the staged file with ZERO `fs::copy` overhead!
+            // If a concurrent writer mutates this file while the upload is in flight,
+            // `ensure_writable_cow` transparently forks a sibling `stage_<id>_v<gen>.bin`.
             let snapshot_info = {
                 let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.deleted
@@ -1937,49 +2064,31 @@ impl<B: StorageBackend> StagingManager<B> {
                     || st.dirty_generation <= st.uploaded_generation
                 {
                     st.uploading = false;
+                    st.active_upload_path = None;
                     entry.upload_cvar.notify_all();
                     None
                 } else {
                     st.close_active_file();
-                    let snap = core
-                        .staging_dir
-                        .join(format!("upload_{}_gen{}.tmp", task.file_id, st.dirty_generation));
-                    match fs::copy(&st.local_path, &snap) {
-                        Ok(_) => Some((
-                            st.dirty_generation,
-                            st.canonical_path.clone(),
-                            snap,
-                            st.size,
-                            st.exists_on_remote,
-                            st.base_etag.clone(),
-                            st.base_mtime,
-                            st.base_size,
-                            st.base_captured,
-                        )),
-                        Err(copy_err) => {
-                            let err = BackendError::Io(copy_err.to_string());
-                            let path_for_err = st.canonical_path.clone();
-                            let was_deleted = st.deleted;
-                            st.last_upload_error = Some((st.dirty_generation, err.clone()));
-                            st.uploading = false;
-                            entry.upload_cvar.notify_all();
-                            drop(st);
-                            if !was_deleted {
-                                core.failed_uploads.fetch_add(1, Ordering::Relaxed);
-                                if let Some(hook) = &core.on_upload_error {
-                                    hook(&path_for_err, &err);
-                                }
-                            }
-                            None
-                        }
-                    }
+                    let direct_path = st.local_path.clone();
+                    st.active_upload_path = Some(direct_path.clone());
+                    Some((
+                        st.dirty_generation,
+                        st.canonical_path.clone(),
+                        direct_path,
+                        st.size,
+                        st.exists_on_remote,
+                        st.base_etag.clone(),
+                        st.base_mtime,
+                        st.base_size,
+                        st.base_captured,
+                    ))
                 }
             };
 
             let Some((
                 gen_uploaded,
                 remote_path,
-                snap_path,
+                upload_path,
                 snap_size,
                 exists_remote,
                 base_etag,
@@ -1995,7 +2104,7 @@ impl<B: StorageBackend> StagingManager<B> {
                 core,
                 task.file_id,
                 &remote_path,
-                &snap_path,
+                &upload_path,
                 snap_size,
                 exists_remote,
                 base_etag.as_deref(),
@@ -2003,14 +2112,14 @@ impl<B: StorageBackend> StagingManager<B> {
                 base_size,
                 base_captured,
             );
-            // Read small-file snapshot (still hot in OS page cache) before deletion so immediate
-            // post-upload reads hit `ChunkCache` with 0 remote round-trips, AND seed the persistent
-            // L2 SSD block cache (Write-Through) for larger files too before removing `snap_path`.
+            // Read small-file bytes (still hot in OS page cache) so immediate post-upload reads
+            // hit `ChunkCache` with 0 remote round-trips, AND seed the persistent L2 SSD block
+            // cache (Write-Through) directly from `upload_path` with zero extra disk copy.
             let small_wt_bytes: Option<Vec<u8>> = if matches!(outcome, UploadOutcome::Uploaded(_))
                 && snap_size > 0
                 && snap_size <= core.chunk_cache.effective_write_through_limit() as u64
             {
-                fs::read(&snap_path)
+                fs::read(&upload_path)
                     .ok()
                     .filter(|b| b.len() as u64 == snap_size)
             } else {
@@ -2030,16 +2139,16 @@ impl<B: StorageBackend> StagingManager<B> {
                         let _ = core.chunk_cache.seed_l2_from_local_file(
                             &remote_path,
                             fp,
-                            &snap_path,
+                            &upload_path,
                             snap_size,
                         );
                     }
                 }
             }
-            let _ = fs::remove_file(&snap_path);
 
             let mut need_requeue = false;
             let mut evict_clean = false;
+            let mut remove_obsolete_upload = false;
 
             match outcome {
                 UploadOutcome::Uploaded(remote_md) => {
@@ -2053,6 +2162,10 @@ impl<B: StorageBackend> StagingManager<B> {
                     core.meta_cache.on_updated(&remote_path, remote_md);
 
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_upload_path = None;
+                    if st.deleted || st.local_path != upload_path {
+                        remove_obsolete_upload = true;
+                    }
                     st.exists_on_remote = true;
                     st.base_etag = new_etag.clone();
                     st.base_mtime = Some(new_mtime);
@@ -2111,6 +2224,10 @@ impl<B: StorageBackend> StagingManager<B> {
                 }
                 UploadOutcome::ConflictBackedUp => {
                     let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_upload_path = None;
+                    if st.deleted || st.local_path != upload_path {
+                        remove_obsolete_upload = true;
+                    }
                     st.last_upload_error = None;
                     if gen_uploaded > st.uploaded_generation {
                         st.uploaded_generation = gen_uploaded;
@@ -2124,6 +2241,10 @@ impl<B: StorageBackend> StagingManager<B> {
                 UploadOutcome::Failed(err) => {
                     let was_deleted = {
                         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_upload_path = None;
+                        if st.deleted || st.local_path != upload_path {
+                            remove_obsolete_upload = true;
+                        }
                         let del = st.deleted;
                         st.last_upload_error = Some((gen_uploaded, err.clone()));
                         st.uploading = false;
@@ -2137,6 +2258,10 @@ impl<B: StorageBackend> StagingManager<B> {
                         }
                     }
                 }
+            }
+
+            if remove_obsolete_upload {
+                remove_stage_files(&upload_path);
             }
 
             if need_requeue {
@@ -2344,6 +2469,9 @@ mod tests {
             fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
                 Ok(())
             }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
+            }
             fn rename(&self, _src: &str, _dst: &str, _overwrite: bool) -> BackendResult<()> {
                 Err(BackendError::Unsupported)
             }
@@ -2514,6 +2642,9 @@ mod tests {
             }
             fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
                 Ok(())
+            }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
             }
             fn rename(&self, _src: &str, _dst: &str, _overwrite: bool) -> BackendResult<()> {
                 Ok(())
@@ -2973,6 +3104,9 @@ mod tests {
             fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
                 Ok(())
             }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
+            }
             fn rename(&self, _s: &str, _d: &str, _o: bool) -> BackendResult<()> {
                 Ok(())
             }
@@ -3044,6 +3178,233 @@ mod tests {
             b"offline-work"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_zero_copy_streams_without_tmp_copy_and_uses_cow_on_concurrent_write() {
+        use std::sync::Barrier;
+
+        type UploadedRecords = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        struct CowVerifyingBackend {
+            gate_start: Arc<Barrier>,
+            gate_finish: Arc<Barrier>,
+            uploads: UploadedRecords,
+            saw_tmp_copy: Arc<AtomicUsize>,
+            call_count: AtomicUsize,
+        }
+        impl StorageBackend for CowVerifyingBackend {
+            fn write_strategy(&self) -> WriteStrategy {
+                WriteStrategy::StageAndUpload
+            }
+            fn stat(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::NotFound)
+            }
+            fn list_dir(&self, _rel_path: &str) -> BackendResult<Vec<crate::backend::RemoteEntry>> {
+                Ok(Vec::new())
+            }
+            fn read_at(&self, _rel_path: &str, _offset: u64, _buf: &mut [u8]) -> BackendResult<usize> {
+                Ok(0)
+            }
+            fn create_dir(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::Unsupported)
+            }
+            fn remove_file(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
+            }
+            fn rename(&self, _s: &str, _d: &str, _o: bool) -> BackendResult<()> {
+                Ok(())
+            }
+            fn put_staged_file(
+                &self,
+                rel_path: &str,
+                local_path: &Path,
+                size: u64,
+            ) -> BackendResult<RemoteMetadata> {
+                let n = self.call_count.fetch_add(1, Ordering::SeqCst);
+                let fname = local_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if fname.ends_with(".tmp") {
+                    self.saw_tmp_copy.fetch_add(1, Ordering::SeqCst);
+                }
+                if n == 0 {
+                    // Pause upload #1 so main thread writes v2 concurrently while upload #1 is in flight!
+                    self.gate_start.wait();
+                    self.gate_finish.wait();
+                }
+                let bytes = fs::read(local_path).map_err(|e| BackendError::Io(e.to_string()))?;
+                self.uploads
+                    .lock()
+                    .unwrap()
+                    .push((rel_path.to_string(), bytes));
+                let now = now_filetime();
+                Ok(RemoteMetadata {
+                    kind: EntryKind::File,
+                    size,
+                    read_only: false,
+                    creation_time: now,
+                    last_access_time: now,
+                    last_write_time: now,
+                    etag: Some(format!("\"v{}\"", n + 1)),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_zero_copy_cow_{}",
+            now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_root = tmp.join("stage");
+
+        let gate_start = Arc::new(Barrier::new(2));
+        let gate_finish = Arc::new(Barrier::new(2));
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let saw_tmp_copy = Arc::new(AtomicUsize::new(0));
+
+        let backend = Arc::new(CowVerifyingBackend {
+            gate_start: gate_start.clone(),
+            gate_finish: gate_finish.clone(),
+            uploads: uploads.clone(),
+            saw_tmp_copy: saw_tmp_copy.clone(),
+            call_count: AtomicUsize::new(0),
+        });
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(2));
+        let chunks = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+
+        let mgr = StagingManager::new(
+            backend,
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root.clone()),
+                upload_workers: 1,
+                min_free_disk_bytes: 0,
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let empty_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+        mgr.create_new_staged(77, "/video.bin").unwrap();
+        mgr.write_at(77, "/video.bin", &empty_md, 0, false, false, b"VERSION-ONE-IMMUTABLE", true)
+            .unwrap();
+        mgr.on_handle_closed(77);
+
+        // Wait until upload #1 is actively inside put_staged_file()
+        gate_start.wait();
+
+        // While upload #1 is streaming `stage_77.bin`, concurrently open & overwrite with v2!
+        assert!(mgr.on_open_if_staged(77));
+        mgr.mark_writer_handle(77);
+        mgr.write_at(77, "/video.bin", &empty_md, 0, false, false, b"VERSION-TWO-COW-WRITE", true)
+            .unwrap();
+        mgr.on_handle_closed(77);
+
+        // Resume upload #1 and wait for both generations to finish cleanly
+        gate_finish.wait();
+        assert!(mgr.flush_all(Duration::from_secs(5)));
+
+        assert_eq!(
+            saw_tmp_copy.load(Ordering::SeqCst),
+            0,
+            "zero-copy staging must stream stage_*.bin directly without upload_*.tmp copy"
+        );
+        let uploaded = uploads.lock().unwrap();
+        assert_eq!(uploaded.len(), 2, "must upload v1 then COW v2 cleanly");
+        assert_eq!(
+            uploaded[0].1, b"VERSION-ONE-IMMUTABLE",
+            "in-flight upload #1 must NOT be corrupted by concurrent v2 write!"
+        );
+        assert_eq!(
+            uploaded[1].1, b"VERSION-TWO-COW-WRITE",
+            "subsequent upload #2 must deliver intact COW v2 bytes!"
+        );
+
+        drop(uploaded);
+        drop(mgr);
+        assert!(!stage_root.exists(), "all COW & original stage files must clean up on Drop");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staging_dynamic_min_free_disk_guard_blocks_before_exhausting_host_volume() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_min_free_guard_{}",
+            now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let remote_root = tmp.join("remote");
+        let stage_root = tmp.join("stage");
+        fs::create_dir_all(&remote_root).unwrap();
+
+        let backend = Arc::new(
+            LocalBackend::new(&remote_root, WriteStrategy::StageAndUpload).unwrap(),
+        );
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(2));
+        let chunks = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+
+        // Set max_staging_bytes = 0 (dynamic unlimited), and min_free_disk_bytes impossibly high
+        // so host-volume headroom protection deterministically triggers DiskFull!
+        let mgr = StagingManager::new(
+            backend,
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root),
+                upload_workers: 1,
+                max_staging_bytes: 0,
+                min_free_disk_bytes: u64::MAX / 2,
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let empty_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 0,
+            read_only: false,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            etag: None,
+        };
+        mgr.create_new_staged(500, "/huge.mkv").unwrap();
+        let err = mgr
+            .write_at(500, "/huge.mkv", &empty_md, 0, false, false, &[0xAB; 64 * 1024], true)
+            .unwrap_err();
+        assert_eq!(err, BackendError::DiskFull);
+        mgr.on_handle_closed(500);
+        assert!(mgr.flush_all(Duration::from_secs(3)));
+        assert!(!remote_root.join("huge.mkv").exists());
+
+        drop(mgr);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

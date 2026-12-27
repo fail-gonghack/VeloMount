@@ -848,6 +848,11 @@ impl StorageBackend for NfsBackend {
         })
     }
 
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        // NFSv3 `RMDIR` is server-side non-recursive (`NFS3ERR_NOTEMPTY`).
+        Ok(self.list_dir(rel_path)?.is_empty())
+    }
+
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
         let (src_parent, src_name) = Self::split_validated_parent_name(src_path)?;
         let (dst_parent, dst_name) = Self::split_validated_parent_name(dst_path)?;
@@ -880,6 +885,7 @@ impl StorageBackend for NfsBackend {
             Ok(())
         })
     }
+
 }
 
 // ─── Portmapper (`TCP 111`) + `MOUNT v3` Root File-Handle Discovery ──────────

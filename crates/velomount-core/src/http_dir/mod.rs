@@ -560,6 +560,10 @@ impl StorageBackend for HttpDirBackend {
         Err(BackendError::ReadOnly)
     }
 
+    fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+        Err(BackendError::ReadOnly)
+    }
+
     fn rename(&self, _src_path: &str, _dst_path: &str, _overwrite: bool) -> BackendResult<()> {
         Err(BackendError::ReadOnly)
     }

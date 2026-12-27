@@ -312,9 +312,10 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// filename/type filtering (protecting recursive-delete backends like WebDAV, Google Drive,
     /// OneDrive, and Dropbox from deleting hidden/unsupported items such as OneNote packages,
     /// Dropbox Paper stubs, or macOS `:`/`Icon\r` files).
-    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
-        Ok(self.list_dir(rel_path)?.is_empty())
-    }
+    ///
+    /// Deliberately has NO default implementation so every new backend is forced at compile time
+    /// to make an explicit safety decision.
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool>;
 
     /// Atomically renames or moves `src_path` to `dst_path`.
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()>;
@@ -650,6 +651,14 @@ impl StorageBackend for LocalBackend {
             return Err(BackendError::NotADirectory);
         }
         fs::remove_dir(&p).map_err(Self::map_io_err)
+    }
+
+    fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+        let p = self.map_path(rel_path)?;
+        Ok(fs::read_dir(&p)
+            .map_err(Self::map_io_err)?
+            .next()
+            .is_none())
     }
 
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {

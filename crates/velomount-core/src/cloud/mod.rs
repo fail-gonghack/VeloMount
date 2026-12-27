@@ -660,77 +660,7 @@ impl StorageBackend for CloudBackend {
         staged_path: &Path,
         expected_size: u64,
     ) -> BackendResult<RemoteMetadata> {
-        let file_key = Self::to_file_key(rel_path)?;
-        let staged_owned = staged_path.to_path_buf();
-
-        self.rt.block_on(async {
-            let cap = self.op.info().capability();
-            if expected_size == 0 {
-                self.op
-                    .write(&file_key, Vec::<u8>::new())
-                    .await
-                    .map_err(map_opendal_err)?;
-            } else if cap.write_can_multi() && expected_size > MULTIPART_CHUNK_BYTES as u64 {
-                // Stream large files in 8 MiB multipart chunks (S3 / Google Drive) so RAM stays flat!
-                let mut f = tokio::fs::File::open(&staged_owned)
-                    .await
-                    .map_err(|e| BackendError::Io(format!("failed opening staged file: {e}")))?;
-                let mut writer = self
-                    .op
-                    .writer_with(&file_key)
-                    .chunk(MULTIPART_CHUNK_BYTES)
-                    .await
-                    .map_err(map_opendal_err)?;
-
-                let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB read slice
-                loop {
-                    let n = match f.read(&mut buf).await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            let _ = writer.abort().await;
-                            return Err(BackendError::Io(format!("staged file read error: {e}")));
-                        }
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if let Err(err) = writer.write(buf[..n].to_vec()).await {
-                        let _ = writer.abort().await;
-                        return Err(map_opendal_err(err));
-                    }
-                }
-                if let Err(err) = writer.close().await {
-                    let _ = writer.abort().await;
-                    return Err(map_opendal_err(err));
-                }
-            } else {
-                // Single-shot upload for OneShotWriter backends (WebDAV / OneDrive) or small files
-                let data = tokio::fs::read(&staged_owned)
-                    .await
-                    .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?;
-                self.op
-                    .write(&file_key, data)
-                    .await
-                    .map_err(map_opendal_err)?;
-            }
-
-            // Refresh remote metadata after upload (fall back cleanly if eventually consistent)
-            match self.op.stat(&file_key).await {
-                Ok(md) => Ok(metadata_to_remote(&md)),
-                Err(_) => {
-                    let now = now_filetime();
-                    Ok(RemoteMetadata {
-                        kind: EntryKind::File,
-                        size: expected_size,
-                        read_only: false,
-                        creation_time: now,
-                        last_access_time: now,
-                        last_write_time: now,
-                        etag: None,
-                    })
-                }
-            }
-        })
+        self.put_staged_file_with_progress(rel_path, staged_path, expected_size, None, None, &|_| {})
     }
 
     fn supports_conditional_put(&self) -> bool {
@@ -764,28 +694,32 @@ impl StorageBackend for CloudBackend {
         lock_token: Option<&str>,
         on_progress: &(dyn Fn(u64) + Send + Sync),
     ) -> BackendResult<RemoteMetadata> {
-        if let Some(ref dav) = self.webdav_client {
-            if expected_etag.is_some() || lock_token.is_some() {
-                let file_key = Self::to_file_key(rel_path)?;
-                return self.rt.block_on(async {
-                    let mut md = dav
-                        .put_conditional(rel_path, staged_path, expected_size, expected_etag, lock_token)
-                        .await?;
-                    if expected_size > 0 {
-                        on_progress(expected_size);
-                    }
-                    if md.etag.is_none() {
-                        if let Ok(fresh) = self.op.stat(&file_key).await {
-                            md = metadata_to_remote(&fresh);
-                        }
-                    }
-                    Ok(md)
-                });
-            }
-        }
-
         if rel_path == "/" {
             return Err(BackendError::PermissionDenied);
+        }
+        if let Some(ref dav) = self.webdav_client {
+            // Route ALL WebDAV PUTs (both conditional & unconditional) through fixed-Content-Length
+            // streaming PUT so multi-GiB uploads keep RAM flat (~8 KiB), support HTTP Digest 401
+            // retries, and report real-time progress without tripping a 60s total-request timeout.
+            let file_key = Self::to_file_key(rel_path)?;
+            return self.rt.block_on(async {
+                let mut md = dav
+                    .put_streaming(
+                        rel_path,
+                        staged_path,
+                        expected_size,
+                        expected_etag,
+                        lock_token,
+                        on_progress,
+                    )
+                    .await?;
+                if md.etag.is_none() {
+                    if let Ok(fresh) = self.op.stat(&file_key).await {
+                        md = metadata_to_remote(&fresh);
+                    }
+                }
+                Ok(md)
+            });
         }
         let file_key = Self::to_file_key(rel_path)?;
         let staged_owned = staged_path.to_path_buf();

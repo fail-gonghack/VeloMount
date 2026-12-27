@@ -1046,6 +1046,9 @@ mod tests {
             fn remove_dir(&self, rel_path: &str) -> BackendResult<()> {
                 self.0.remove_dir(rel_path)
             }
+            fn is_dir_empty_for_delete(&self, rel_path: &str) -> BackendResult<bool> {
+                self.0.is_dir_empty_for_delete(rel_path)
+            }
             fn rename(&self, src: &str, dst: &str, overwrite: bool) -> BackendResult<()> {
                 self.0.rename(src, dst, overwrite)
             }
