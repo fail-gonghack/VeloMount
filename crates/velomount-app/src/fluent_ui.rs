@@ -2202,6 +2202,85 @@ impl FluentCanvas {
         }
         Ok(())
     }
+
+    /// Captures a live Win32 window (such as a native `MessageBoxW` dialog) cleanly into a
+    /// rounded PNG using `PrintWindow(PW_RENDERFULLCONTENT)` and DWM extended frame bounds
+    /// without touching the user's desktop background.
+    #[cfg(test)]
+    pub fn capture_live_window_png(hwnd: isize, out_path: &std::path::Path) -> Result<(), String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PrintWindow(hwnd: isize, hdc_blt: isize, n_flags: u32) -> i32;
+        }
+
+        let mut win_rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut win_rc) } == 0 {
+            return Err(String::from("GetWindowRect failed"));
+        }
+        let win_w = (win_rc.right - win_rc.left).max(1);
+        let win_h = (win_rc.bottom - win_rc.top).max(1);
+
+        let full = Self::new(0, win_w, win_h)
+            .ok_or_else(|| String::from("failed allocating capture canvas"))?;
+        // PW_RENDERFULLCONTENT = 2 captures full DWM/ComCtl32 v6 native rendering
+        let ok = unsafe { PrintWindow(hwnd, full.hdc, 2) };
+        if ok == 0 {
+            let ok_fallback = unsafe { PrintWindow(hwnd, full.hdc, 0) };
+            if ok_fallback == 0 {
+                return Err(String::from("PrintWindow failed"));
+            }
+        }
+
+        // Trim Windows 10/11 invisible resize margins via DWMWA_EXTENDED_FRAME_BOUNDS (9)
+        let mut frame_rc = win_rc;
+        let dwm_dll = to_wide("dwmapi.dll");
+        let h_dwm = unsafe { LoadLibraryExW(dwm_dll.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if h_dwm != 0 {
+            let sym = unsafe { GetProcAddress(h_dwm, c"DwmGetWindowAttribute".as_ptr().cast()) };
+            if !sym.is_null() {
+                let get_attr: unsafe extern "system" fn(
+                    isize,
+                    u32,
+                    *mut c_void,
+                    u32,
+                ) -> i32 = unsafe { transmute_copy(&sym) };
+                let mut ext = RECT::default();
+                let hr = unsafe {
+                    get_attr(
+                        hwnd,
+                        9, // DWMWA_EXTENDED_FRAME_BOUNDS
+                        (&mut ext as *mut RECT).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                };
+                if hr == 0 && ext.right > ext.left && ext.bottom > ext.top {
+                    frame_rc = ext;
+                }
+            }
+        }
+
+        let crop_x = (frame_rc.left - win_rc.left).clamp(0, win_w - 1);
+        let crop_y = (frame_rc.top - win_rc.top).clamp(0, win_h - 1);
+        let crop_w = (frame_rc.right - frame_rc.left).clamp(1, win_w - crop_x);
+        let crop_h = (frame_rc.bottom - frame_rc.top).clamp(1, win_h - crop_y);
+
+        let cropped = Self::new(0, crop_w, crop_h)
+            .ok_or_else(|| String::from("failed allocating cropped capture canvas"))?;
+        unsafe {
+            BitBlt(
+                cropped.hdc,
+                0,
+                0,
+                crop_w,
+                crop_h,
+                full.hdc,
+                crop_x,
+                crop_y,
+                SRCCOPY,
+            );
+        }
+        cropped.save_rounded_window_png(out_path, 8.0, Color::rgb(140, 140, 140))
+    }
 }
 
 impl Drop for FluentCanvas {

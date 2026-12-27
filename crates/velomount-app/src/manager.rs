@@ -41,8 +41,8 @@ use crate::fluent_ui::backend_visual_spec;
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{
     current_local_timestamps, to_wide, MessageBoxW, PostMessageW, IDYES, MB_DEFBUTTON2,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, WM_APP_MOUNT_UPDATED,
-    WM_APP_NOTIFICATION, WM_APP_TLS_PROMPT,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    WM_APP_MOUNT_UPDATED, WM_APP_NOTIFICATION, WM_APP_TLS_PROMPT,
 };
 
 const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
@@ -253,6 +253,41 @@ pub fn format_tls_rejection_error(rej: &TlsCertRejection) -> String {
     }
 }
 
+fn format_two_line_hex(sha256_fp: &str) -> String {
+    let Some(hex) = format_sha256_colon_hex(sha256_fp) else {
+        return sha256_fp.to_string();
+    };
+    let parts: Vec<&str> = hex.split(':').collect();
+    if parts.len() == 32 {
+        format!("{}\n{}", parts[..16].join(":"), parts[16..].join(":"))
+    } else {
+        hex
+    }
+}
+
+/// Shows an informational red-error (`MB_OK | MB_ICONERROR`, NO Yes/No bypass) alert when a
+/// previously WebPKI-verified server downgrades to an untrusted self-signed certificate.
+pub fn show_tls_downgrade_blocked_alert(owner_hwnd: isize, rej: &TlsCertRejection) {
+    if rej.kind != TlsRejectKind::WebPkiDowngrade {
+        return;
+    }
+    let port_s = rej.port.to_string();
+    let hex_s = format_two_line_hex(&rej.actual_sha256);
+    let title_w = to_wide(t("tls.err.webpki_downgrade_title"));
+    let body_w = to_wide(&tf(
+        "tls.err.webpki_downgrade_dialog",
+        &[
+            ("host", rej.host.as_str()),
+            ("port", port_s.as_str()),
+            ("sha256", rej.actual_sha256.as_str()),
+            ("hex", hex_s.as_str()),
+        ],
+    ));
+    unsafe {
+        MessageBoxW(owner_hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 /// Shows a Win32 YES/NO confirmation dialog on the UI thread displaying the server's SHA-256
 /// certificate fingerprint. If approved, persists the pin in `known_tls_certs` and returns
 /// `Ok(true)` so the caller can immediately retry connecting.
@@ -264,7 +299,7 @@ pub fn prompt_tls_certificate_trust(
         return Ok(false);
     }
     let port_s = rej.port.to_string();
-    let hex_s = format_sha256_colon_hex(&rej.actual_sha256).unwrap_or_else(|| rej.actual_sha256.clone());
+    let hex_s = format_two_line_hex(&rej.actual_sha256);
 
     let (title, body, icon_flag) = match &rej.kind {
         TlsRejectKind::UntrustedNew if rej.is_private_network => (

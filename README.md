@@ -167,7 +167,7 @@ VeloMount is actively shaped by real-world NAS, homelab, and cloud storage users
 
 ## Security Policy
 
-Full architecture details and private vulnerability reporting instructions are documented in [SECURITY.md](./SECURITY.md).
+Full architecture details, live TLS verification screenshots, and private vulnerability reporting instructions are documented in [SECURITY.md](./SECURITY.md) ([한국어](./SECURITY.ko.md)).
 
 ---
 

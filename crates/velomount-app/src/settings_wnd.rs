@@ -50,8 +50,8 @@ use crate::i18n::{current_preference, current_selector_label, language_menu_opti
 use crate::manager::{
     clean_user_path, file_looks_like_private_key, format_human_bytes, format_human_rate,
     is_promptable_tls_rejection, prompt_manage_profile_locks_modal, prompt_tls_certificate_trust,
-    test_profile_connection_detailed, ActivityLevel, ConnectFailure, ConnectionTestReport,
-    MountManager, MountState,
+    show_tls_downgrade_blocked_alert, test_profile_connection_detailed, ActivityLevel,
+    ConnectFailure, ConnectionTestReport, MountManager, MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -6011,36 +6011,47 @@ impl SettingsState {
                 );
             }
             Err(fail) => {
-                if let Some(rej) = fail.tls_rejection.filter(is_promptable_tls_rejection) {
-                    match prompt_tls_certificate_trust(hwnd, &rej) {
-                        Ok(true) => {
-                            let port_s = rej.port.to_string();
-                            self.manager.record_activity(
-                                ActivityLevel::Info,
-                                draft.name.clone(),
-                                tf(
-                                    "alog.ev.tls_pinned",
-                                    &[
-                                        ("host", rej.host.as_str()),
-                                        ("port", port_s.as_str()),
-                                        ("sha256", rej.actual_sha256.as_str()),
-                                    ],
-                                ),
-                            );
-                            self.launch_connection_test_worker(hwnd, draft);
-                            return;
-                        }
-                        Ok(false) => {
-                            self.set_banner(BannerKind::Warning, t("tls.err.user_declined"), 12);
-                            return;
-                        }
-                        Err(save_err) => {
-                            self.set_banner(
-                                BannerKind::Error,
-                                tf("banner.test_failed", &[("error", save_err.as_str())]),
-                                15,
-                            );
-                            return;
+                if let Some(ref rej) = fail.tls_rejection {
+                    if rej.kind == velomount_core::TlsRejectKind::WebPkiDowngrade {
+                        self.set_banner(
+                            BannerKind::Error,
+                            tf("banner.test_failed", &[("error", fail.message.as_str())]),
+                            20,
+                        );
+                        show_tls_downgrade_blocked_alert(hwnd, rej);
+                        return;
+                    }
+                    if is_promptable_tls_rejection(rej) {
+                        match prompt_tls_certificate_trust(hwnd, rej) {
+                            Ok(true) => {
+                                let port_s = rej.port.to_string();
+                                self.manager.record_activity(
+                                    ActivityLevel::Info,
+                                    draft.name.clone(),
+                                    tf(
+                                        "alog.ev.tls_pinned",
+                                        &[
+                                            ("host", rej.host.as_str()),
+                                            ("port", port_s.as_str()),
+                                            ("sha256", rej.actual_sha256.as_str()),
+                                        ],
+                                    ),
+                                );
+                                self.launch_connection_test_worker(hwnd, draft);
+                                return;
+                            }
+                            Ok(false) => {
+                                self.set_banner(BannerKind::Warning, t("tls.err.user_declined"), 12);
+                                return;
+                            }
+                            Err(save_err) => {
+                                self.set_banner(
+                                    BannerKind::Error,
+                                    tf("banner.test_failed", &[("error", save_err.as_str())]),
+                                    15,
+                                );
+                                return;
+                            }
                         }
                     }
                 }
@@ -7983,6 +7994,250 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd);
         }
+    }
+
+    /// Runs LIVE end-to-end TLS security tests for all 4 scenarios (Public Untrusted,
+    /// Fingerprint Changed, WebPKI Downgrade Blocked, LAN Trusted Prompt + Auto-Reconnect)
+    /// and captures real Windows 11 dialog & banner screenshots into `VELOMOUNT_TLS_SHOT_DIR`.
+    #[test]
+    #[ignore = "runs live network TLS verification and captures screenshots on demand"]
+    fn capture_tls_security_screenshots() {
+        use crate::config::default_known_tls_certs_path;
+        use std::path::PathBuf;
+        use velomount_core::TlsRejectKind;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+            fn GetDlgItem(h_dlg: isize, n_id_dlg_item: i32) -> isize;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+            fn SetWindowTextW(hwnd: isize, lp_string: *const u16) -> i32;
+        }
+
+        const IDOK_USIZE: usize = 1;
+        const IDCANCEL_USIZE: usize = 2;
+        const IDYES_USIZE: usize = 6;
+        const IDNO: usize = 7;
+
+        let out_dir = std::env::var("VELOMOUNT_TLS_SHOT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("docs")
+                    .join("assets")
+            });
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let lan_url = std::env::var("VELOMOUNT_TLS_LAN_URL")
+            .expect("set VELOMOUNT_TLS_LAN_URL to local self-signed HTTPS URL");
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        init_modern_visual_styles_and_dpi();
+
+        let store_path = default_known_tls_certs_path();
+        if let Some(p) = store_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let _ = std::fs::remove_file(&store_path);
+
+        let spawn_dialog_capturer =
+            |expected_title: String, out_png: PathBuf, click_btn: usize, english_buttons: bool| {
+                std::thread::spawn(move || {
+                    let cls_w = to_wide("#32770");
+                    let title_w = to_wide(&expected_title);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let mut found = 0isize;
+                    while Instant::now() < deadline {
+                        let h = unsafe { FindWindowW(cls_w.as_ptr(), title_w.as_ptr()) };
+                        if h != 0 {
+                            found = h;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    assert_ne!(found, 0, "did not find MessageBoxW titled '{expected_title}'");
+                    if english_buttons {
+                        for (id, label) in [
+                            (IDYES_USIZE as i32, "&Yes"),
+                            (IDNO as i32, "&No"),
+                            (IDOK_USIZE as i32, "OK"),
+                            (IDCANCEL_USIZE as i32, "OK"),
+                        ] {
+                            let h_btn = unsafe { GetDlgItem(found, id) };
+                            if h_btn != 0 {
+                                let w = to_wide(label);
+                                unsafe {
+                                    SetWindowTextW(h_btn, w.as_ptr());
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        SetForegroundWindow(found);
+                    }
+                    std::thread::sleep(Duration::from_millis(280));
+                    FluentCanvas::capture_live_window_png(found, &out_png)
+                        .expect("capture MessageBoxW png");
+                    std::thread::sleep(Duration::from_millis(80));
+                    unsafe {
+                        if click_btn == IDOK_USIZE {
+                            // Win32 MB_OK assigns IDCANCEL (2) to its single OK button.
+                            let h_ok = GetDlgItem(found, IDOK_USIZE as i32);
+                            let h_cancel = GetDlgItem(found, IDCANCEL_USIZE as i32);
+                            if h_cancel != 0 {
+                                let _ = PostMessageW(found, WM_COMMAND, IDCANCEL_USIZE, h_cancel);
+                            } else if h_ok != 0 {
+                                let _ = PostMessageW(found, WM_COMMAND, IDOK_USIZE, h_ok);
+                            } else {
+                                let _ = PostMessageW(found, WM_CLOSE, 0, 0);
+                            }
+                        } else {
+                            let h_btn = GetDlgItem(found, click_btn as i32);
+                            let _ = PostMessageW(found, WM_COMMAND, click_btn, h_btn);
+                        }
+                    }
+                })
+            };
+
+        let pub_prof = DriveProfile {
+            id: String::from("tls-test-pub"),
+            name: String::from("Public HTTPS Test (badssl)"),
+            backend_kind: ProfileBackendKind::HttpDir,
+            http_endpoint: String::from("https://self-signed.badssl.com/"),
+            tls_trust_mode: TlsTrustKind::TrustOnFirstUse,
+            ..DriveProfile::default()
+        };
+
+        // ─── Live Network Probes (Run once against real TLS endpoints) ───
+        // 1. Public Untrusted Self-Signed Cert (`self-signed.badssl.com:443`)
+        let fail1 = test_profile_connection_detailed(&pub_prof)
+            .expect_err("Test 1 must reject unpinned public self-signed cert");
+        let rej1 = fail1.tls_rejection.expect("Test 1 must carry TlsCertRejection");
+        assert_eq!(rej1.kind, TlsRejectKind::UntrustedNew);
+        assert!(!rej1.is_private_network);
+        assert!(is_promptable_tls_rejection(&rej1));
+        println!("[Test 1] LIVE public self-signed rejected: {} ({})", rej1.host, rej1.actual_sha256);
+
+        // 2. Fingerprint Changed / MITM Warning (`self-signed.badssl.com:443`)
+        std::fs::write(
+            &store_path,
+            "[self-signed.badssl.com]:443 SHA256:k9mP4xQ2rT7vL1nW8yB5cF3hJ0dS6eU9aG2kR4qZ7wM=\n",
+        )
+        .unwrap();
+        let fail2 = test_profile_connection_detailed(&pub_prof)
+            .expect_err("Test 2 must reject changed fingerprint");
+        let rej2 = fail2.tls_rejection.expect("Test 2 must carry TlsCertRejection");
+        assert!(
+            matches!(rej2.kind, TlsRejectKind::FingerprintChanged { .. }),
+            "expected FingerprintChanged, got {:?}",
+            rej2.kind
+        );
+        assert!(is_promptable_tls_rejection(&rej2));
+        println!("[Test 2] LIVE fingerprint mismatch detected: got {}", rej2.actual_sha256);
+
+        // 3. WebPKI -> Self-Signed Downgrade HARD BLOCK (`untrusted-root.badssl.com:443`)
+        let downgrade_prof = DriveProfile {
+            id: String::from("tls-test-downgrade"),
+            name: String::from("Cloud HTTPS (Downgrade Blocked)"),
+            backend_kind: ProfileBackendKind::HttpDir,
+            http_endpoint: String::from("https://untrusted-root.badssl.com/"),
+            tls_trust_mode: TlsTrustKind::TrustOnFirstUse,
+            ..DriveProfile::default()
+        };
+        std::fs::write(&store_path, "[untrusted-root.badssl.com]:443 WEBPKI\n").unwrap();
+        let fail3 = test_profile_connection_detailed(&downgrade_prof)
+            .expect_err("Test 3 must hard-block WebPKI downgrade");
+        let rej3 = fail3.tls_rejection.unwrap_or_else(|| {
+            panic!("Test 3 must carry TlsCertRejection, got error: {}", fail3.message)
+        });
+        assert_eq!(rej3.kind, TlsRejectKind::WebPkiDowngrade);
+        assert!(
+            !is_promptable_tls_rejection(&rej3),
+            "WebPKI downgrade must NEVER allow interactive YES/NO prompt"
+        );
+        println!("[Test 3] LIVE WebPKI downgrade HARD-BLOCKED: {}", fail3.message);
+
+        // 4. Trusted LAN NAS First Connect (`127.0.0.1:18443`)
+        let _ = std::fs::remove_file(&store_path);
+        let lan_prof = DriveProfile {
+            id: String::from("tls-test-lan"),
+            name: String::from("Home Synology NAS (HTTPS)"),
+            backend_kind: ProfileBackendKind::HttpDir,
+            http_endpoint: lan_url,
+            tls_trust_mode: TlsTrustKind::TrustOnFirstUse,
+            ..DriveProfile::default()
+        };
+        let fail4 = test_profile_connection_detailed(&lan_prof)
+            .expect_err("Test 4 must prompt before trusting new LAN self-signed cert");
+        let rej4 = fail4.tls_rejection.expect("Test 4 must carry TlsCertRejection");
+        assert_eq!(rej4.kind, TlsRejectKind::UntrustedNew);
+        assert!(rej4.is_private_network);
+        assert!(is_promptable_tls_rejection(&rej4));
+        println!("[Test 4] LIVE LAN self-signed prompted: {}:{} ({})", rej4.host, rej4.port, rej4.actual_sha256);
+
+        // ─── Capture Native Windows 11 Dialogs in Both English (`en`) and Korean (`ko`) ───
+        for lang_code in ["en", "ko"] {
+            crate::i18n::set_language_preference(lang_code);
+            let en_btns = lang_code == "en";
+
+            // Scenario 1: Public Untrusted
+            let cap1 = spawn_dialog_capturer(
+                String::from(t("tls.prompt.public_title")),
+                out_dir.join(format!("tls-public-warning-{lang_code}.png")),
+                IDNO,
+                en_btns,
+            );
+            let approved1 = prompt_tls_certificate_trust(0, &rej1).unwrap();
+            cap1.join().unwrap();
+            assert!(!approved1);
+
+            // Scenario 2: Fingerprint Changed
+            let cap2 = spawn_dialog_capturer(
+                String::from(t("tls.prompt.changed_title")),
+                out_dir.join(format!("tls-fingerprint-changed-{lang_code}.png")),
+                IDNO,
+                en_btns,
+            );
+            let approved2 = prompt_tls_certificate_trust(0, &rej2).unwrap();
+            cap2.join().unwrap();
+            assert!(!approved2);
+
+            // Scenario 3: WebPKI Downgrade Hard-Block (OK-only red-X dialog)
+            let cap3 = spawn_dialog_capturer(
+                String::from(t("tls.err.webpki_downgrade_title")),
+                out_dir.join(format!("tls-webpki-downgrade-{lang_code}.png")),
+                IDOK_USIZE,
+                en_btns,
+            );
+            show_tls_downgrade_blocked_alert(0, &rej3);
+            cap3.join().unwrap();
+
+            // Scenario 4: LAN Trusted Environment Prompt (click YES on final iteration to verify live retry!)
+            let click_btn = if lang_code == "ko" { IDYES_USIZE } else { IDNO };
+            let cap4 = spawn_dialog_capturer(
+                String::from(t("tls.prompt.lan_title")),
+                out_dir.join(format!("tls-lan-prompt-{lang_code}.png")),
+                click_btn,
+                en_btns,
+            );
+            let approved4 = prompt_tls_certificate_trust(0, &rej4).unwrap();
+            cap4.join().unwrap();
+            assert_eq!(approved4, lang_code == "ko");
+        }
+
+        // Verify live retry against LAN server succeeds cleanly immediately after YES approval!
+        let ok4 = test_profile_connection_detailed(&lan_prof)
+            .expect("Test 4 retry after YES approval must connect cleanly");
+        assert!(
+            ok4.status_bar_summary.contains("TLS: SHA256:"),
+            "expected TLS fingerprint in summary, got: {}",
+            ok4.status_bar_summary
+        );
+        println!("[Test 4b] LIVE LAN retry SUCCEEDED: {}", ok4.status_bar_summary);
+
+        crate::i18n::set_language_preference(&prev_lang);
     }
 
     #[test]

@@ -167,7 +167,7 @@ VeloMount는 실제 NAS·홈랩·클라우드 사용자분들의 피드백을 �
 
 ## 보안 정책
 
-상세한 보안 아키텍처와 취약점 제보 절차는 [SECURITY.md](./SECURITY.md)를 참고하십시오.
+상세한 보안 아키텍처, TLS 검증 동작 캡처, 취약점 제보 절차는 [SECURITY.ko.md](./SECURITY.ko.md)([English](./SECURITY.md))를 참고하십시오.
 
 ---
 
