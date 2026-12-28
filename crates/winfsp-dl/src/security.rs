@@ -165,9 +165,22 @@ mod tests {
             win32::LocalFree(sddl_ptr as *mut c_void);
         }
 
+        // Windows `ConvertSecurityDescriptorToStringSecurityDescriptorW` canonicalizes well-known
+        // built-in RIDs into 2-letter SDDL aliases: built-in local Administrator (`...-500`, such
+        // as GitHub Actions `windows-latest` runners) renders as `LA`, Guest (`...-501`) as `LG`,
+        // and LocalSystem (`S-1-5-18`) as `SY`.
+        let expected_user_ace = if user_sid.ends_with("-500") {
+            String::from(";;;LA)")
+        } else if user_sid.ends_with("-501") {
+            String::from(";;;LG)")
+        } else if user_sid == "S-1-5-18" {
+            String::from(";;;SY)")
+        } else {
+            format!(";;;{user_sid})")
+        };
         assert!(
-            rendered.contains(&user_sid),
-            "SDDL must grant access to current user SID {user_sid}, got: {rendered}"
+            rendered.contains(&expected_user_ace) || rendered.contains(&format!(";;;{user_sid})")),
+            "SDDL must grant access to current user SID {user_sid} (or alias {expected_user_ace}), got: {rendered}"
         );
         assert!(
             !rendered.contains(";;;WD)"),
