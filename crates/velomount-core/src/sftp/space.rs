@@ -32,6 +32,20 @@ pub(crate) const PRECHECK_UNMATCHED_MIN_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const PRECHECK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 /// POSIX / OpenSSH `SSH_FXE_STATVFS_ST_RDONLY` flag bit.
 pub(crate) const STATVFS_FLAG_RDONLY: u64 = 0x1;
+/// Maximum concurrent-write jitter (`4 MiB`) tolerated between two pipelined `statvfs` probes
+/// in the same 1-RTT batch when identifying shared backing volumes without matching `fs_id`.
+const SHARED_VOL_FREE_JITTER_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum concurrent inode allocation jitter tolerated in the same 1-RTT probe batch.
+const SHARED_VOL_INODE_JITTER: u64 = 32;
+/// Minimum total size (`64 MiB`) eligible for non-`fs_id` shared-volume geometry fingerprinting.
+const MIN_FINGERPRINT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum used bytes (`256 MiB`) required on dynamic-inode filesystems (Btrfs/FAT/exFAT where
+/// `files == 0`) before non-`fs_id` fingerprinting activates, guarding against merging brand-new
+/// empty identical-model drives.
+const MIN_NONEMPTY_DYNAMIC_USED_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum used inodes on fixed-inode filesystems (ext4/XFS where `files > 0`) before non-`fs_id`
+/// fingerprinting activates without exceeding empty ext4 inode-table metadata overhead.
+const MIN_NONEMPTY_USED_INODES: u64 = 64;
 
 /// OS/pseudo-filesystem directories skipped when discovering storage volumes under `"/"`.
 const OS_ROOT_SKIP_DIRS: &[&str] = &[
@@ -94,7 +108,9 @@ pub(crate) fn is_mount_container_name(name: &str) -> bool {
     MOUNT_CONTAINER_NAMES.contains(&lower.as_str())
 }
 
-/// Normalized result of a single `statvfs@openssh.com` RPC.
+/// Normalized result of a single `statvfs@openssh.com` RPC, preserving all live block/inode
+/// counters for accurate 3-tier physical-volume deduplication (including Btrfs subvolumes and
+/// eCryptfs encrypted shared folders whose `fs_id` differs per share).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatvfsSample {
     /// VFS-relative path (e.g. `"/"`, `"/Media"`, `"/mnt/hdd1"`).
@@ -104,8 +120,13 @@ pub(crate) struct StatvfsSample {
     pub fsid: u64,
     pub fragment_size: u64,
     pub total_bytes: u64,
+    /// Total free bytes including root-reserved blocks (`blocks_free * fragment_size`).
+    pub free_total_bytes: u64,
+    /// Available free bytes for unprivileged users (`blocks_avail * fragment_size`).
     pub free_bytes: u64,
     pub files: u64,
+    pub files_free: u64,
+    pub files_avail: u64,
     pub read_only: bool,
 }
 
@@ -125,14 +146,35 @@ impl StatvfsSample {
             return None;
         }
         let free_bytes = vfs.blocks_avail.saturating_mul(unit).min(total_bytes);
+        let raw_free_blocks = if vfs.blocks_free > 0 || vfs.blocks_avail == 0 {
+            vfs.blocks_free
+        } else {
+            vfs.blocks_avail
+        };
+        let free_total_bytes = raw_free_blocks
+            .saturating_mul(unit)
+            .clamp(free_bytes, total_bytes);
+        let files_free = if vfs.inodes > 0 && vfs.inodes_free == 0 && vfs.inodes_avail > 0 {
+            vfs.inodes_avail
+        } else {
+            vfs.inodes_free
+        };
+        let files_avail = if vfs.inodes > 0 && vfs.inodes_avail == 0 && files_free > 0 {
+            files_free
+        } else {
+            vfs.inodes_avail
+        };
         Some(Self {
             vfs_path,
             remote_path,
             fsid: vfs.fs_id,
             fragment_size: unit,
             total_bytes,
+            free_total_bytes,
             free_bytes,
             files: vfs.inodes,
+            files_free,
+            files_avail,
             read_only: (vfs.flags & STATVFS_FLAG_RDONLY) != 0,
         })
     }
@@ -143,18 +185,100 @@ impl StatvfsSample {
             free_bytes: self.free_bytes,
         }
     }
+
+    fn geom(&self) -> VolumeGeom {
+        VolumeGeom {
+            fsid: self.fsid,
+            total_bytes: self.total_bytes,
+            free_total_bytes: self.free_total_bytes,
+            free_bytes: self.free_bytes,
+            files: self.files,
+            files_free: self.files_free,
+            files_avail: self.files_avail,
+        }
+    }
 }
 
-/// Returns `true` if two `statvfs` samples belong to the exact same underlying filesystem
-/// (matching non-zero `fsid`, or matching geometry for servers reporting `fsid == 0`).
-pub(crate) fn same_filesystem(a: &StatvfsSample, b: &StatvfsSample) -> bool {
-    if a.fsid != 0 && b.fsid != 0 {
-        a.fsid == b.fsid
-    } else {
-        a.total_bytes == b.total_bytes
-            && a.files == b.files
-            && a.fragment_size == b.fragment_size
+#[derive(Clone, Copy, Debug)]
+struct VolumeGeom {
+    fsid: u64,
+    total_bytes: u64,
+    free_total_bytes: u64,
+    free_bytes: u64,
+    files: u64,
+    files_free: u64,
+    files_avail: u64,
+}
+
+impl VolumeGeom {
+    /// Returns `true` when this volume carries real data beyond initial empty-filesystem metadata,
+    /// protecting freshly formatted identical-model HDDs from false merging when `fs_id` differs.
+    fn is_populated(self) -> bool {
+        let used_bytes = self
+            .total_bytes
+            .saturating_sub(self.free_total_bytes.min(self.total_bytes));
+        if self.files > 0 {
+            let used_inodes = self.files.saturating_sub(self.files_free.min(self.files));
+            // Either >64 files/directories exist OR real data exceeds empty ext4's ~1.6% inode-table overhead
+            used_inodes > MIN_NONEMPTY_USED_INODES
+                || (used_bytes >= MIN_NONEMPTY_DYNAMIC_USED_BYTES
+                    && used_bytes.saturating_mul(50) > self.total_bytes)
+        } else {
+            // Dynamic-inode filesystems (Btrfs / FAT / exFAT): empty chunk metadata is < 128 MiB
+            used_bytes >= MIN_NONEMPTY_DYNAMIC_USED_BYTES
+        }
     }
+}
+
+/// 2-tier same-backing-volume detector (`fs_id` match + live raw `statvfs` geometry fingerprint):
+/// - Tier 1: matching non-zero `fs_id` (authoritative POSIX/kernel match).
+/// - Tier 2: exact `total_bytes` & `files` plus live `free_bytes`, `free_total_bytes`, and
+///   `files_free`/`files_avail` matching within the 1-RTT concurrent-write jitter window
+///   (catching Synology Btrfs subvolumes, eCryptfs encrypted shared folders, bind/FUSE shares,
+///   and `fs_id == 0` servers while shielding brand-new empty or 100%-full identical drives).
+fn same_volume_geom(a: VolumeGeom, b: VolumeGeom) -> bool {
+    if a.fsid != 0 && b.fsid != 0 && a.fsid == b.fsid {
+        return true;
+    }
+
+    if a.total_bytes < MIN_FINGERPRINT_TOTAL_BYTES
+        || a.total_bytes != b.total_bytes
+        || a.files != b.files
+    {
+        return false;
+    }
+
+    // Never merge two independently 100%-full drives via heuristic when `fs_id` does not match
+    if a.free_bytes == 0 || b.free_bytes == 0 {
+        return false;
+    }
+
+    if a.free_bytes.abs_diff(b.free_bytes) > SHARED_VOL_FREE_JITTER_BYTES
+        || a.free_total_bytes.abs_diff(b.free_total_bytes) > SHARED_VOL_FREE_JITTER_BYTES
+    {
+        return false;
+    }
+
+    if a.files > 0
+        && (a.files_free.abs_diff(b.files_free) > SHARED_VOL_INODE_JITTER
+            || a.files_avail.abs_diff(b.files_avail) > SHARED_VOL_INODE_JITTER)
+    {
+        return false;
+    }
+
+    // When both report distinct non-zero `fs_id`, require real data usage so two brand-new
+    // freshly formatted identical-model drives (0 user files) stay separate.
+    if a.fsid != 0 && b.fsid != 0 {
+        return a.is_populated() && b.is_populated();
+    }
+
+    true
+}
+
+/// Returns `true` if two `statvfs` samples from the same probe batch belong to the same
+/// underlying physical filesystem (via `fs_id` or live block/inode geometry fingerprint).
+pub(crate) fn same_filesystem(a: &StatvfsSample, b: &StatvfsSample) -> bool {
+    same_volume_geom(a.geom(), b.geom())
 }
 
 /// Deduplicated physical volume tracked in `SpaceState`.
@@ -168,9 +292,12 @@ pub(crate) struct CachedVolumeSlot {
     /// VFS-relative path(s) mapped onto this physical volume (sorted).
     pub vfs_paths: Vec<String>,
     pub total_bytes: u64,
+    pub free_total_bytes: u64,
     pub free_bytes: u64,
     pub fragment_size: u64,
     pub files: u64,
+    pub files_free: u64,
+    pub files_avail: u64,
     pub read_only: bool,
     pub is_root_slot: bool,
     pub updated_at: Instant,
@@ -184,23 +311,42 @@ impl CachedVolumeSlot {
             zfs_member_paths: Vec::new(),
             vfs_paths: vec![sample.vfs_path],
             total_bytes: sample.total_bytes,
+            free_total_bytes: sample.free_total_bytes,
             free_bytes: sample.free_bytes,
             fragment_size: sample.fragment_size,
             files: sample.files,
+            files_free: sample.files_free,
+            files_avail: sample.files_avail,
             read_only: sample.read_only,
             is_root_slot,
             updated_at: now,
         }
     }
 
-    fn matches_sample_fs(&self, sample: &StatvfsSample) -> bool {
-        if self.fsid != 0 && sample.fsid != 0 {
-            self.fsid == sample.fsid
-        } else {
-            self.total_bytes == sample.total_bytes
-                && self.files == sample.files
-                && self.fragment_size == sample.fragment_size
+    fn geom(&self) -> VolumeGeom {
+        VolumeGeom {
+            fsid: self.fsid,
+            total_bytes: self.total_bytes,
+            free_total_bytes: self.free_total_bytes,
+            free_bytes: self.free_bytes,
+            files: self.files,
+            files_free: self.files_free,
+            files_avail: self.files_avail,
         }
+    }
+
+    pub(crate) fn matches_sample_fs(&self, sample: &StatvfsSample) -> bool {
+        same_volume_geom(self.geom(), sample.geom())
+    }
+
+    pub(crate) fn update_from_sample(&mut self, sample: &StatvfsSample, now: Instant) {
+        self.total_bytes = sample.total_bytes;
+        self.free_total_bytes = sample.free_total_bytes;
+        self.free_bytes = sample.free_bytes;
+        self.files = sample.files;
+        self.files_free = sample.files_free;
+        self.files_avail = sample.files_avail;
+        self.updated_at = now;
     }
 
     /// Detects sibling OpenZFS datasets sharing a single physical pool:
@@ -293,12 +439,28 @@ pub(crate) fn aggregate_statvfs_samples(
             if !existing.vfs_paths.contains(&sample.vfs_path) {
                 existing.vfs_paths.push(sample.vfs_path);
             }
-            // Prefer the unquoted/larger reported capacity when multiple shares share one volume
-            existing.total_bytes = existing.total_bytes.max(sample.total_bytes);
-            existing.free_bytes = existing
-                .free_bytes
-                .max(sample.free_bytes)
-                .min(existing.total_bytes);
+            // Prefer the unquoted/writable representative path for future fast refreshes
+            let prefer_sample = sample.total_bytes > existing.total_bytes
+                || (existing.read_only && !sample.read_only);
+            if prefer_sample {
+                existing.probe_remote_path = sample.remote_path;
+                existing.total_bytes = sample.total_bytes;
+                existing.free_total_bytes = sample.free_total_bytes;
+                existing.free_bytes = sample.free_bytes;
+                existing.files = sample.files;
+                existing.files_free = sample.files_free;
+                existing.files_avail = sample.files_avail;
+            } else {
+                existing.total_bytes = existing.total_bytes.max(sample.total_bytes);
+                existing.free_total_bytes = existing
+                    .free_total_bytes
+                    .max(sample.free_total_bytes)
+                    .min(existing.total_bytes);
+                existing.free_bytes = existing
+                    .free_bytes
+                    .max(sample.free_bytes)
+                    .min(existing.total_bytes);
+            }
             existing.read_only = existing.read_only && sample.read_only;
         } else {
             child_groups.push(CachedVolumeSlot::from_sample(sample, false, now));
@@ -545,14 +707,23 @@ mod tests {
         files: u64,
         read_only: bool,
     ) -> StatvfsSample {
+        let files_free = if files > 0 && free_bytes < total_bytes {
+            // Simulate populated inodes proportionally when data is used
+            files.saturating_sub(1_000)
+        } else {
+            files
+        };
         StatvfsSample {
             vfs_path: vfs_path.to_string(),
             remote_path: vfs_path.to_string(),
             fsid,
             fragment_size: frag,
             total_bytes,
+            free_total_bytes: free_bytes,
             free_bytes,
             files,
+            files_free,
+            files_avail: files_free,
             read_only,
         }
     }
@@ -636,6 +807,81 @@ mod tests {
         assert_eq!(rep.volumes.len(), 2);
         assert_eq!(rep.summary.total_bytes, 564 * GIB);
         assert_eq!(rep.summary.free_bytes, 310 * GIB);
+    }
+
+    #[test]
+    fn synology_btrfs_subvolumes_and_ecryptfs_shares_with_distinct_fsid_deduplicate_without_false_merging() {
+        let now = Instant::now();
+        let root = mk_sample("/", 0x100, 4096, 8_385_923_645, 6_335_076_762, 500_000, false);
+
+        // 1. Synology Btrfs volume1 (16 TiB, 7.5 TiB free, dynamic inodes = 0) with 3 separate
+        //    shared folders reporting DIFFERENT `fsid` (e.g., Btrfs subvolumes & eCryptfs encrypted
+        //    share) + 128 KiB concurrent-write jitter during the same 1-RTT probe batch.
+        let vol1_free = 7 * TIB + 512 * GIB;
+        let children = vec![
+            mk_sample("/Media", 0x201, 4096, 16 * TIB, vol1_free, 0, false),
+            mk_sample("/Backup", 0x202, 4096, 16 * TIB, vol1_free, 0, false),
+            mk_sample("/SecretVault", 0x203, 4096, 16 * TIB, vol1_free - 128 * 1024, 0, false),
+            // 2. Two independent identical-model 8 TiB drives with DIFFERENT usage must stay separate
+            mk_sample("/Bay5", 0x501, 4096, 8 * TIB, 5 * TIB, 0, false),
+            mk_sample("/Bay6", 0x502, 4096, 8 * TIB, 2 * TIB, 0, false),
+            // 3. Two independent 100%-full identical 4 TiB drives must NEVER merge
+            mk_sample("/FullA", 0x601, 4096, 4 * TIB, 0, 0, false),
+            mk_sample("/FullB", 0x602, 4096, 4 * TIB, 0, 0, false),
+            // 4. Two freshly formatted empty 10 TiB ext4 drives (~1.5% inode-table metadata, 11 used inodes) must NEVER merge
+            StatvfsSample {
+                vfs_path: String::from("/EmptyExt4A"),
+                remote_path: String::from("/EmptyExt4A"),
+                fsid: 0x701,
+                fragment_size: 4096,
+                total_bytes: 10 * TIB,
+                free_total_bytes: 10 * TIB - 150 * GIB, // ~1.5% ext4 inode-table overhead
+                free_bytes: 10 * TIB - 650 * GIB,
+                files: 300_000_000,
+                files_free: 299_999_989, // only 11 inodes used
+                files_avail: 299_999_989,
+                read_only: false,
+            },
+            StatvfsSample {
+                vfs_path: String::from("/EmptyExt4B"),
+                remote_path: String::from("/EmptyExt4B"),
+                fsid: 0x702,
+                fragment_size: 4096,
+                total_bytes: 10 * TIB,
+                free_total_bytes: 10 * TIB - 150 * GIB,
+                free_bytes: 10 * TIB - 650 * GIB,
+                files: 300_000_000,
+                files_free: 299_999_989,
+                files_avail: 299_999_989,
+                read_only: false,
+            },
+        ];
+
+        let (report, slots) = aggregate_statvfs_samples(true, root.clone(), children, now);
+        // Expected unique volumes: 1 (Media+Backup+SecretVault) + 2 (Bay5, Bay6) + 2 (FullA, FullB) + 2 (EmptyExt4A, EmptyExt4B) = 7
+        assert_eq!(slots.len(), 7, "expected 7 unique physical volumes: {:?}", report.volumes);
+        let vol1 = report
+            .volumes
+            .iter()
+            .find(|v| v.total_bytes == 16 * TIB)
+            .expect("merged 16 TiB volume1 present");
+        assert_eq!(vol1.paths, vec!["/Backup", "/Media", "/SecretVault"]);
+
+        // 5. Server reporting `fsid == 0` with two identical 8 TiB drives at different usage must NOT over-merge,
+        //    while two shares on the same 8 TiB drive DO merge cleanly.
+        let zero_fsid_children = vec![
+            mk_sample("/DriveA_Share1", 0, 4096, 8 * TIB, 5 * TIB, 0, false),
+            mk_sample("/DriveA_Share2", 0, 4096, 8 * TIB, 5 * TIB, 0, false),
+            mk_sample("/DriveB_Share1", 0, 4096, 8 * TIB, 2 * TIB, 0, false),
+        ];
+        let (zero_rep, _) = aggregate_statvfs_samples(true, root, zero_fsid_children, now);
+        assert_eq!(zero_rep.volumes.len(), 2, "fsid==0 must merge same-drive shares without collapsing different-usage drives");
+        let drive_a = zero_rep
+            .volumes
+            .iter()
+            .find(|v| v.free_bytes == 5 * TIB)
+            .expect("DriveA present");
+        assert_eq!(drive_a.paths, vec!["/DriveA_Share1", "/DriveA_Share2"]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use velomount_core::{
     discover_lan_storage_services, parse_google_client_secret_json, run_pkce_browser_login,
     ActiveUploadProgress, DiscoveredLanService, MdnsStorageProtocol, OAuthPkceRequest,
-    OAuthProvider, OAuthTokenResult,
+    OAuthProvider, OAuthTokenResult, VolumeSpaceReport,
 };
 
 use crate::about_wnd::{
@@ -49,11 +49,11 @@ use crate::fluent_ui::{
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
     clean_user_path, extract_tls_host_port, file_looks_like_private_key, format_human_bytes,
-    format_human_rate, has_saved_tls_trust, is_promptable_tls_rejection,
-    prompt_manage_profile_locks_modal, prompt_show_profile_volumes_modal,
-    prompt_tls_certificate_trust, reset_saved_tls_trust, show_tls_downgrade_blocked_alert,
-    show_tls_expired_alert, test_profile_connection_detailed, ActivityLevel, ConnectFailure,
-    ConnectionTestReport, MountManager, MountState,
+    format_human_rate, format_volume_space_tooltip, has_saved_tls_trust,
+    is_promptable_tls_rejection, prompt_manage_profile_locks_modal,
+    prompt_show_profile_volumes_modal, prompt_tls_certificate_trust, reset_saved_tls_trust,
+    show_tls_downgrade_blocked_alert, show_tls_expired_alert, test_profile_connection_detailed,
+    ActivityLevel, ConnectFailure, ConnectionTestReport, MountManager, MountState,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -261,6 +261,7 @@ enum HotSpot {
     DashRowExplore(usize),
     DashRowEdit(usize),
     DashRowDelete(usize),
+    DashRowVolumeBar(usize, Option<usize>),
     DashRowBody(usize),
     DashScrollThumb,
     DashScrollTrack,
@@ -308,6 +309,7 @@ enum HotSpot {
 struct DashRowLayout {
     idx: usize,
     card_rc: RECT,
+    vol_widget_rc: RECT,
     btn_mount: RECT,
     btn_explore: RECT,
     btn_edit: RECT,
@@ -807,6 +809,9 @@ fn create_settings_window_inner(
     });
     state.val_notifications = state.manager.notifications_enabled();
     state.last_pending_uploads = state.manager.total_pending_uploads();
+    state
+        .manager
+        .trigger_mounted_volume_space_refresh_if_stale();
     let _ = state.sample_dashboard_transfer_rates();
     state.sync_spinner_timer();
     state.sync_edit_controls();
@@ -1088,6 +1093,12 @@ impl SettingsState {
                     prev.down_bps >= 1024.0 || prev.up_bps >= 1024.0 || prev.pending_uploads > 0;
                 let now_active =
                     down_bps >= 1024.0 || up_bps >= 1024.0 || snap.pending_uploads > 0;
+                let was_writing = prev.up_bps >= 1024.0 || prev.pending_uploads > 0;
+                let now_writing = up_bps >= 1024.0 || snap.pending_uploads > 0;
+                if was_writing && !now_writing {
+                    self.manager
+                        .trigger_profile_volume_space_refresh_after_write(&pid);
+                }
                 if was_active
                     || now_active
                     || prev.pending_uploads != snap.pending_uploads
@@ -1315,6 +1326,7 @@ impl SettingsState {
         self.dash_drag = None;
         let _ = self.dismiss_tooltip();
         self.rows = self.manager.snapshot();
+        self.manager.trigger_mounted_volume_space_refresh_if_stale();
         let _ = self.sample_dashboard_transfer_rates();
         self.clamp_dash_scroll();
         self.sync_spinner_timer();
@@ -2080,6 +2092,7 @@ impl SettingsState {
             rows.push(DashRowLayout {
                 idx,
                 card_rc: rect_dpi(22, ly, 736, 72, d),
+                vol_widget_rc: rect_dpi(344, ly + 10, 144, 52, d),
                 btn_mount: rect_dpi(500, ly + 19, 112, 34, d),
                 btn_explore: rect_dpi(620, ly + 19, 36, 34, d),
                 btn_edit: rect_dpi(662, ly + 19, 36, 34, d),
@@ -2975,7 +2988,7 @@ impl SettingsState {
                         if !pt_in_rect(row.card_rc, x, y) {
                             continue;
                         }
-                        let (_, st) = &self.rows[row.idx];
+                        let (prof, st) = &self.rows[row.idx];
                         let is_mounted = matches!(st, MountState::Mounted { .. });
                         let is_busy = matches!(st, MountState::Connecting | MountState::Unmounting);
                         if !is_busy && pt_in_rect(row.btn_mount, x, y) {
@@ -2989,6 +3002,20 @@ impl SettingsState {
                         }
                         if !is_mounted && !is_busy && pt_in_rect(row.btn_delete, x, y) {
                             return Some(HotSpot::DashRowDelete(row.idx));
+                        }
+                        if is_mounted && pt_in_rect(row.vol_widget_rc, x, y) {
+                            if let Some(rep) = self.manager.profile_cached_volume_space(&prof.id) {
+                                if !rep.volumes.is_empty() {
+                                    let bar_idx = hit_test_volume_bar_index(
+                                        row.vol_widget_rc,
+                                        rep.volumes.len(),
+                                        x,
+                                        y,
+                                        self.effective_dpi(),
+                                    );
+                                    return Some(HotSpot::DashRowVolumeBar(row.idx, bar_idx));
+                                }
+                            }
                         }
                         return Some(HotSpot::DashRowBody(row.idx));
                     }
@@ -3388,6 +3415,7 @@ impl SettingsState {
                     && matches!(
                         self.hovered,
                         Some(HotSpot::DashRowBody(i))
+                            | Some(HotSpot::DashRowVolumeBar(i, _))
                             | Some(HotSpot::DashRowMount(i))
                             | Some(HotSpot::DashRowExplore(i))
                             | Some(HotSpot::DashRowEdit(i))
@@ -3498,6 +3526,13 @@ impl SettingsState {
                     );
                 }
 
+                let vol_report = is_mounted
+                    .then(|| self.manager.profile_cached_volume_space(&prof.id))
+                    .flatten()
+                    .filter(|r| !r.volumes.is_empty());
+                let title_w = if vol_report.is_some() { 192 } else { 348 };
+                let sub_w = if vol_report.is_some() { 242 } else { 400 };
+
                 let title_str = if prof.read_only {
                     format!("{}  [{}]", prof.name, t("common.read_only_tag"))
                 } else {
@@ -3507,7 +3542,7 @@ impl SettingsState {
                     rect(
                         row.card_rc.left + scale_dpi(120, d),
                         row.card_rc.top + scale_dpi(11, d),
-                        scale_dpi(348, d),
+                        scale_dpi(title_w, d),
                         scale_dpi(24, d),
                     ),
                     &title_str,
@@ -3544,7 +3579,7 @@ impl SettingsState {
                     rect(
                         row.card_rc.left + scale_dpi(70, d),
                         row.card_rc.top + scale_dpi(39, d),
-                        scale_dpi(400, d),
+                        scale_dpi(sub_w, d),
                         scale_dpi(20, d),
                     ),
                     &sub_line,
@@ -3552,6 +3587,24 @@ impl SettingsState {
                     sub_col,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
+
+                // Inline Mini Volume Capacity Meter (1-vol horizontal bar or N-vol vertical column graph)
+                if let Some(ref rep) = vol_report {
+                    let (widget_hovered, hovered_bar) = match self.hovered {
+                        Some(HotSpot::DashRowVolumeBar(i, bar)) if i == row.idx => (true, bar),
+                        _ => (false, None),
+                    };
+                    draw_inline_volume_widget(
+                        cv,
+                        row.vol_widget_rc,
+                        rep,
+                        hovered_bar,
+                        widget_hovered,
+                        &self.fonts,
+                        p,
+                        d,
+                    );
+                }
 
                 // Right 4 Action Buttons: [Connect/Disconnect] [Open] [Edit] [Delete]
                 if is_mounted {
@@ -4701,6 +4754,27 @@ impl SettingsState {
                         let (prof, st) = &self.rows[row.idx];
                         let is_mounted = matches!(st, MountState::Mounted { .. });
                         let is_busy = matches!(st, MountState::Connecting | MountState::Unmounting);
+                        if is_mounted && pt_in_rect(row.vol_widget_rc, x, y) {
+                            if let Some(rep) = self.manager.profile_cached_volume_space(&prof.id) {
+                                if !rep.volumes.is_empty() {
+                                    let bar_idx = hit_test_volume_bar_index(
+                                        row.vol_widget_rc,
+                                        rep.volumes.len(),
+                                        x,
+                                        y,
+                                        d,
+                                    );
+                                    let tip = format_volume_space_tooltip(&rep, bar_idx);
+                                    return Some((
+                                        TooltipKey::Hot(HotSpot::DashRowVolumeBar(
+                                            row.idx, bar_idx,
+                                        )),
+                                        row.vol_widget_rc,
+                                        tip,
+                                    ));
+                                }
+                            }
+                        }
                         if !is_busy && pt_in_rect(row.btn_mount, x, y) {
                             let tip = if let Some(drv) = st.mounted_drive() {
                                 tf("tip.dash.disconnect", &[("drive", drv)])
@@ -5178,6 +5252,20 @@ impl SettingsState {
             }
             HotSpot::DashRowBody(idx) => {
                 self.selected_row = Some(idx);
+            }
+            HotSpot::DashRowVolumeBar(idx, _) => {
+                self.selected_row = Some(idx);
+                if let Some((prof, st)) = self.rows.get(idx).cloned() {
+                    if let Some(drv) = st.mounted_drive() {
+                        prompt_show_profile_volumes_modal(
+                            hwnd,
+                            &self.manager,
+                            &prof.id,
+                            &prof.name,
+                            drv,
+                        );
+                    }
+                }
             }
             HotSpot::DashScrollThumb | HotSpot::DashScrollTrack => {}
             HotSpot::DashRowMount(idx) => {
@@ -6901,7 +6989,14 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     let hit = st.hit_test(x, y);
                     let was = st.pressed.take();
-                    if let Some(spot) = hit.filter(|_| hit == was) {
+                    let same_target = match (hit, was) {
+                        (
+                            Some(HotSpot::DashRowVolumeBar(a, _)),
+                            Some(HotSpot::DashRowVolumeBar(b, _)),
+                        ) => a == b,
+                        _ => hit == was,
+                    };
+                    if let Some(spot) = hit.filter(|_| same_target) {
                         if !matches!(spot, HotSpot::InputBox(_)) {
                             st.handle_hotspot_click(hwnd, spot);
                         }
@@ -7521,6 +7616,353 @@ unsafe extern "system" fn secret_modal_proc(
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
         }
     })
+}
+
+/// Maximum number of individual vertical volume bars rendered inline inside a Dashboard card.
+const MAX_INLINE_VOL_BARS: usize = 10;
+
+fn compute_volume_chart_rect(widget_rc: RECT, d: u32) -> RECT {
+    let pad_x = scale_dpi(6, d);
+    let top_off = scale_dpi(22, d);
+    let bot_pad = scale_dpi(5, d);
+    RECT {
+        left: widget_rc.left + pad_x,
+        top: widget_rc.top + top_off,
+        right: (widget_rc.right - pad_x).max(widget_rc.left + pad_x + 1),
+        bottom: (widget_rc.bottom - bot_pad).max(widget_rc.top + top_off + 1),
+    }
+}
+
+/// Computes `(bar_rects, gap_px)` for up to `MAX_INLINE_VOL_BARS` evenly spaced vertical slots.
+fn compute_volume_bar_slots(chart_rc: RECT, volume_count: usize, d: u32) -> (Vec<RECT>, i32) {
+    let slots = volume_count.min(MAX_INLINE_VOL_BARS);
+    if slots == 0 {
+        return (Vec::new(), 0);
+    }
+    let avail_w = (chart_rc.right - chart_rc.left).max(1);
+    let gap = if slots >= 7 {
+        scale_dpi(3, d).max(2)
+    } else {
+        scale_dpi(5, d).max(3)
+    };
+    let total_gaps = gap * (slots as i32 - 1);
+    let usable = (avail_w - total_gaps).max(slots as i32);
+    let raw_w = usable / slots as i32;
+    let max_bar_w = scale_dpi(22, d);
+    let min_bar_w = scale_dpi(7, d).max(4);
+    let bar_w = raw_w.clamp(min_bar_w, max_bar_w);
+    // When bars fill the full width (`raw_w < max_bar_w`), distribute the few remainder pixels
+    // across the leading slots so the rightmost bar aligns flush with the right header label.
+    let extra_px = if raw_w >= min_bar_w && raw_w < max_bar_w {
+        (usable - bar_w * slots as i32).max(0) as usize
+    } else {
+        0
+    };
+
+    let mut rects = Vec::with_capacity(slots);
+    let mut x = chart_rc.left;
+    for i in 0..slots {
+        let w = bar_w + i32::from(i < extra_px);
+        let right = (x + w).min(chart_rc.right);
+        rects.push(RECT {
+            left: x,
+            top: chart_rc.top,
+            right,
+            bottom: chart_rc.bottom,
+        });
+        x = right + gap;
+    }
+    (rects, gap)
+}
+
+/// Resolves which individual volume bar index (if any) lies beneath `(x, y)` inside `widget_rc`.
+fn hit_test_volume_bar_index(
+    widget_rc: RECT,
+    volume_count: usize,
+    x: i32,
+    y: i32,
+    d: u32,
+) -> Option<usize> {
+    if !pt_in_rect(widget_rc, x, y) || volume_count == 0 {
+        return None;
+    }
+    if volume_count == 1 {
+        return Some(0);
+    }
+    let chart_rc = compute_volume_chart_rect(widget_rc, d);
+    if y < chart_rc.top - scale_dpi(2, d) {
+        return None;
+    }
+    let (slots, gap) = compute_volume_bar_slots(chart_rc, volume_count, d);
+    let bar_count = if volume_count > MAX_INLINE_VOL_BARS {
+        MAX_INLINE_VOL_BARS - 1
+    } else {
+        slots.len()
+    };
+    let half_gap = (gap + 1) / 2;
+    for (idx, rc) in slots.iter().take(bar_count).enumerate() {
+        if x >= rc.left - half_gap && x <= rc.right + half_gap {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn volume_usage_fill_color(used_pct: f32, is_dark: bool, hovered: bool) -> Color {
+    if used_pct >= 90.0 {
+        if is_dark {
+            if hovered {
+                Color::rgb(255, 134, 134)
+            } else {
+                Color::rgb(255, 107, 107)
+            }
+        } else if hovered {
+            Color::rgb(228, 72, 76)
+        } else {
+            Color::rgb(209, 52, 56)
+        }
+    } else if used_pct >= 80.0 {
+        if is_dark {
+            if hovered {
+                Color::rgb(255, 214, 102)
+            } else {
+                Color::rgb(246, 195, 67)
+            }
+        } else if hovered {
+            Color::rgb(224, 102, 32)
+        } else {
+            Color::rgb(202, 80, 16)
+        }
+    } else if is_dark {
+        if hovered {
+            Color::rgb(138, 222, 255)
+        } else {
+            Color::rgb(96, 205, 255)
+        }
+    } else if hovered {
+        Color::rgb(24, 128, 218)
+    } else {
+        Color::rgb(0, 103, 192)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_volume_widget(
+    cv: &FluentCanvas,
+    widget_rc: RECT,
+    report: &VolumeSpaceReport,
+    hovered_bar: Option<usize>,
+    is_widget_hovered: bool,
+    fonts: &FluentFonts,
+    p: &FluentPalette,
+    d: u32,
+) {
+    if report.volumes.is_empty() {
+        return;
+    }
+
+    if is_widget_hovered {
+        let bg = if p.is_dark {
+            Color::rgba(255, 255, 255, 11)
+        } else {
+            Color::rgba(0, 0, 0, 8)
+        };
+        let bd = if p.is_dark {
+            Color::rgba(255, 255, 255, 22)
+        } else {
+            Color::rgba(0, 0, 0, 18)
+        };
+        cv.draw_card(widget_rc, scale_dpi(6, d) as f32, bg, bd);
+    }
+
+    let pad_x = scale_dpi(6, d);
+    let inner_left = widget_rc.left + pad_x;
+    let inner_w = (widget_rc.right - widget_rc.left - pad_x * 2).max(16);
+    let free_s = format_human_bytes(report.summary.free_bytes);
+    let free_label = tf("vol.inline_free", &[("free", free_s.as_str())]);
+
+    if report.volumes.len() == 1 {
+        let vol = &report.volumes[0];
+        let used = vol.total_bytes.saturating_sub(vol.free_bytes.min(vol.total_bytes));
+        let pct = if vol.total_bytes > 0 {
+            ((used as f64 / vol.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let pct_s = format!("{}%", pct.round() as u32);
+        let pct_w = (cv.measure_text_width(&pct_s, fonts.caption) + scale_dpi(4, d))
+            .clamp(scale_dpi(26, d), inner_w / 2);
+        let free_w = (inner_w - pct_w - scale_dpi(4, d)).max(20);
+
+        cv.draw_text(
+            rect(
+                inner_left,
+                widget_rc.top + scale_dpi(3, d),
+                free_w,
+                scale_dpi(15, d),
+            ),
+            &free_label,
+            fonts.caption_bold,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        cv.draw_text(
+            rect(
+                inner_left + (inner_w - pct_w).max(0),
+                widget_rc.top + scale_dpi(3, d),
+                pct_w,
+                scale_dpi(15, d),
+            ),
+            &pct_s,
+            fonts.caption,
+            p.text_muted,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Sleek horizontal Fluent progress bar
+        let bar_y = (widget_rc.top + scale_dpi(23, d)) as f32;
+        let bar_h = scale_dpi(6, d).max(4) as f32;
+        let bar_r = bar_h * 0.5;
+        let track_col = if p.is_dark {
+            Color::rgba(255, 255, 255, 26)
+        } else {
+            Color::rgba(0, 0, 0, 22)
+        };
+        cv.fill_round_rect_f(
+            inner_left as f32,
+            bar_y,
+            inner_w as f32,
+            bar_h,
+            bar_r,
+            track_col,
+        );
+        if used > 0 {
+            let min_fill = scale_dpi(4, d).max(3) as f32;
+            let fill_w = ((inner_w as f32) * (pct / 100.0))
+                .round()
+                .clamp(min_fill, inner_w as f32);
+            cv.fill_round_rect_f(
+                inner_left as f32,
+                bar_y,
+                fill_w,
+                bar_h,
+                bar_r,
+                volume_usage_fill_color(pct, p.is_dark, is_widget_hovered),
+            );
+        }
+
+        let total_s = format_human_bytes(vol.total_bytes);
+        let total_label = tf("vol.inline_total", &[("total", total_s.as_str())]);
+        cv.draw_text(
+            rect(
+                inner_left,
+                widget_rc.top + scale_dpi(33, d),
+                inner_w,
+                scale_dpi(14, d),
+            ),
+            &total_label,
+            fonts.caption,
+            p.text_muted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        return;
+    }
+
+    // Multi-volume mode (2..=N volumes): top summary + vertical capsule column chart
+    let cnt_s = report.volumes.len().to_string();
+    let cnt_label = tf("vol.inline_count", &[("count", cnt_s.as_str())]);
+    let cnt_w = (cv.measure_text_width(&cnt_label, fonts.caption) + scale_dpi(4, d))
+        .clamp(scale_dpi(28, d), inner_w / 2);
+    let free_w = (inner_w - cnt_w - scale_dpi(4, d)).max(24);
+    cv.draw_text(
+        rect(
+            inner_left,
+            widget_rc.top + scale_dpi(3, d),
+            free_w,
+            scale_dpi(15, d),
+        ),
+        &free_label,
+        fonts.caption_bold,
+        p.text_primary,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    cv.draw_text(
+        rect(
+            inner_left + (inner_w - cnt_w).max(0),
+            widget_rc.top + scale_dpi(3, d),
+            cnt_w,
+            scale_dpi(15, d),
+        ),
+        &cnt_label,
+        fonts.caption,
+        p.text_muted,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let chart_rc = compute_volume_chart_rect(widget_rc, d);
+    let (slots, _) = compute_volume_bar_slots(chart_rc, report.volumes.len(), d);
+    let overflow = report.volumes.len() > MAX_INLINE_VOL_BARS;
+    let bar_count = if overflow {
+        MAX_INLINE_VOL_BARS - 1
+    } else {
+        slots.len()
+    };
+    let bar_r = scale_dpi(3, d).max(2) as f32;
+
+    for (idx, &bar_rc) in slots.iter().take(bar_count).enumerate() {
+        let vol = &report.volumes[idx];
+        let used = vol.total_bytes.saturating_sub(vol.free_bytes.min(vol.total_bytes));
+        let pct = if vol.total_bytes > 0 {
+            ((used as f64 / vol.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let is_bar_hov = hovered_bar == Some(idx);
+        let bx = bar_rc.left as f32;
+        let by = bar_rc.top as f32;
+        let bw = (bar_rc.right - bar_rc.left) as f32;
+        let bh = (bar_rc.bottom - bar_rc.top) as f32;
+
+        let track_col = if p.is_dark {
+            Color::rgba(255, 255, 255, if is_bar_hov { 38 } else { 22 })
+        } else {
+            Color::rgba(0, 0, 0, if is_bar_hov { 30 } else { 18 })
+        };
+        cv.fill_round_rect_f(bx, by, bw, bh, bar_r, track_col);
+
+        let min_fill = if used > 0 {
+            scale_dpi(4, d).max(3) as f32
+        } else {
+            scale_dpi(2, d).max(2) as f32
+        };
+        let fill_h = (bh * (pct / 100.0)).round().clamp(min_fill, bh);
+        let fill_y = (bar_rc.bottom as f32) - fill_h;
+        let fill_col = volume_usage_fill_color(pct, p.is_dark, is_bar_hov);
+        cv.fill_round_rect_f(bx, fill_y, bw, fill_h, bar_r.min(fill_h * 0.5), fill_col);
+
+        if is_bar_hov {
+            let outline = if p.is_dark {
+                Color::rgba(255, 255, 255, 115)
+            } else {
+                Color::rgba(0, 0, 0, 75)
+            };
+            cv.stroke_round_rect_f(bx, by, bw, bh, bar_r, outline, 1.0);
+        }
+    }
+
+    if overflow {
+        if let Some(&last_rc) = slots.last() {
+            let extra = report.volumes.len() - bar_count;
+            let more_s = format!("+{extra}");
+            cv.draw_text(
+                last_rc,
+                &more_s,
+                fonts.caption,
+                p.text_muted,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9118,5 +9560,166 @@ mod tests {
             DestroyWindow(hwnd);
         }
         assert_eq!(settings_window_hwnd(), 0);
+    }
+
+    #[test]
+    fn inline_volume_bar_geometry_hittest_tooltip_and_offscreen_render() {
+        use velomount_core::{BackendSpace, VolumeSpaceEntry};
+
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+        let d = 96u32;
+        let widget_rc = rect_dpi(344, 10, 144, 52, d);
+        let chart_rc = compute_volume_chart_rect(widget_rc, d);
+
+        // 1. Verify slot geometry for 1, 4, 8, and 12 volumes never overflows `chart_rc`
+        for count in [1usize, 4, 8, 12] {
+            let (slots, _) = compute_volume_bar_slots(chart_rc, count, d);
+            assert_eq!(slots.len(), count.min(MAX_INLINE_VOL_BARS));
+            for w in slots.windows(2) {
+                assert!(w[0].right < w[1].left, "bars must not overlap for count={count}");
+            }
+            if let Some(last) = slots.last() {
+                assert!(last.right <= chart_rc.right, "bars must fit inside widget for count={count}");
+            }
+        }
+
+        // 2. Verify individual bar hit-testing on an 8-bay NAS layout
+        let (slots8, _) = compute_volume_bar_slots(chart_rc, 8, d);
+        for (idx, rc) in slots8.iter().enumerate() {
+            let cx = (rc.left + rc.right) / 2;
+            let cy = (rc.top + rc.bottom) / 2;
+            assert_eq!(
+                hit_test_volume_bar_index(widget_rc, 8, cx, cy, d),
+                Some(idx),
+                "center of bar {idx} must hit-test to Some({idx})"
+            );
+        }
+        // Hovering top header area returns None (shows full multi-volume summary tooltip)
+        assert_eq!(
+            hit_test_volume_bar_index(widget_rc, 8, widget_rc.left + 20, widget_rc.top + 6, d),
+            None
+        );
+
+        // 3. Verify multi-line tooltip highlights the exact hovered bar in both Korean and English
+        let nas_report = VolumeSpaceReport {
+            summary: BackendSpace {
+                total_bytes: 30 * TIB,
+                free_bytes: 12 * TIB,
+            },
+            volumes: vec![
+                VolumeSpaceEntry {
+                    paths: vec![String::from("/Media"), String::from("/Backup")],
+                    total_bytes: 16 * TIB,
+                    free_bytes: 8 * TIB, // 50% (blue)
+                },
+                VolumeSpaceEntry {
+                    paths: vec![String::from("/Archive")],
+                    total_bytes: 12 * TIB,
+                    free_bytes: 2 * TIB, // 83% (amber)
+                },
+                VolumeSpaceEntry {
+                    paths: vec![String::from("/Fast")],
+                    total_bytes: 2 * TIB,
+                    free_bytes: 100 * 1024 * 1024 * 1024, // 95% (coral/red)
+                },
+            ],
+        };
+        crate::i18n::set_language_preference("ko");
+        let tip_ko = format_volume_space_tooltip(&nas_report, Some(1));
+        assert!(tip_ko.contains("▸ /Archive"), "hovered bar 1 must be highlighted: {tip_ko}");
+        assert!(tip_ko.contains("• /Media, /Backup"));
+
+        crate::i18n::set_language_preference("en");
+        let tip_en = format_volume_space_tooltip(&nas_report, Some(2));
+        assert!(tip_en.contains("▸ /Fast"), "hovered bar 2 must be highlighted: {tip_en}");
+
+        // 4. Verify localized header text fits cleanly inside `inner_w` without truncation
+        let fonts = FluentFonts::new(d);
+        let probe_cv = FluentCanvas::new(0, 520, 120).expect("create probe canvas");
+        let inner_w = (widget_rc.right - widget_rc.left) - scale_dpi(12, d);
+        for lang_code in ["ko", "en"] {
+            crate::i18n::set_language_preference(lang_code);
+            let free_lbl = tf("vol.inline_free", &[("free", "12.70 TB")]);
+            let cnt_lbl = tf("vol.inline_count", &[("count", "8")]);
+            let free_w = probe_cv.measure_text_width(&free_lbl, fonts.caption_bold);
+            let cnt_w = probe_cv.measure_text_width(&cnt_lbl, fonts.caption);
+            assert!(
+                free_w + cnt_w + scale_dpi(8, d) <= inner_w,
+                "[{lang_code}] inline header '{free_lbl}' ({free_w}px) + '{cnt_lbl}' ({cnt_w}px) exceeded inner_w {inner_w}px"
+            );
+        }
+
+        // 5. Verify offscreen GDI+ rendering succeeds cleanly in both dark & light themes for 1-vol and 8-vol
+        let single_report = VolumeSpaceReport {
+            summary: BackendSpace {
+                total_bytes: 16 * TIB,
+                free_bytes: 8 * TIB,
+            },
+            volumes: vec![nas_report.volumes[0].clone()],
+        };
+        let eight_bay_report = VolumeSpaceReport {
+            summary: BackendSpace {
+                total_bytes: 64 * TIB,
+                free_bytes: 18 * TIB,
+            },
+            volumes: vec![
+                VolumeSpaceEntry { paths: vec![String::from("/Movies")], total_bytes: 12 * TIB, free_bytes: 5 * TIB },
+                VolumeSpaceEntry { paths: vec![String::from("/Photo")], total_bytes: 8 * TIB, free_bytes: 3 * TIB },
+                VolumeSpaceEntry { paths: vec![String::from("/Backup")], total_bytes: 10 * TIB, free_bytes: 1500 * 1024 * 1024 * 1024 },
+                VolumeSpaceEntry { paths: vec![String::from("/Work")], total_bytes: 4 * TIB, free_bytes: 200 * 1024 * 1024 * 1024 },
+                VolumeSpaceEntry { paths: vec![String::from("/Music")], total_bytes: 6 * TIB, free_bytes: 4 * TIB },
+                VolumeSpaceEntry { paths: vec![String::from("/Archive")], total_bytes: 12 * TIB, free_bytes: 2 * TIB },
+                VolumeSpaceEntry { paths: vec![String::from("/Docker")], total_bytes: 4 * TIB, free_bytes: 2500 * 1024 * 1024 * 1024 },
+                VolumeSpaceEntry { paths: vec![String::from("/Download")], total_bytes: 8 * TIB, free_bytes: TIB },
+            ],
+        };
+        for p in [FluentPalette::dark(), FluentPalette::light()] {
+            let cv = FluentCanvas::new(0, 520, 120).expect("create offscreen canvas");
+            cv.fill_rect(rect(0, 0, 520, 120), p.bg_card);
+            draw_inline_volume_widget(&cv, widget_rc, &single_report, Some(0), true, &fonts, &p, d);
+            draw_inline_volume_widget(&cv, widget_rc, &eight_bay_report, Some(3), true, &fonts, &p, d);
+        }
+
+        // Optional visual preview dump for pixel inspection (`VELOMOUNT_UI_VERIFY_DIR`)
+        if let Ok(dir_str) = std::env::var("VELOMOUNT_UI_VERIFY_DIR") {
+            let dir = std::path::PathBuf::from(dir_str);
+            let _ = std::fs::create_dir_all(&dir);
+            crate::i18n::set_language_preference("ko");
+            let samples: [(&str, &VolumeSpaceReport, Option<usize>, bool); 3] = [
+                ("8-Bay Synology DS1815+ (hover bar 4)", &eight_bay_report, Some(3), true),
+                ("3-Volume NAS (idle)", &nas_report, None, false),
+                ("1-Volume SFTP / Cloud (idle)", &single_report, None, false),
+            ];
+            for (tag, p) in [("dark", FluentPalette::dark()), ("light", FluentPalette::light())] {
+                let cv = FluentCanvas::new(0, 780, 290).expect("create preview canvas");
+                cv.fill_rect(rect(0, 0, 780, 290), p.bg_window);
+                for (row_i, (label, rep, hov_bar, hov_w)) in samples.iter().enumerate() {
+                    let ly = 20 + (row_i as i32) * 86;
+                    let card_rc = rect(22, ly, 736, 72);
+                    cv.draw_card(card_rc, 8.0, p.bg_card, p.border_card);
+                    let (_, glyph, tbg, tfg) = backend_visual_spec(ProfileBackendKind::Sftp, p.is_dark);
+                    cv.fill_round_rect_f((card_rc.left + 14) as f32, (card_rc.top + 14) as f32, 44.0, 44.0, 8.0, tbg);
+                    cv.draw_text(rect(card_rc.left + 14, card_rc.top + 14, 44, 44), glyph, fonts.icon_lg, tfg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    cv.draw_pill_badge(rect(card_rc.left + 70, card_rc.top + 13, 42, 20), "Z:", p.success_soft_bg, p.success_text, fonts.caption_bold);
+                    cv.draw_text(rect(card_rc.left + 120, card_rc.top + 11, 192, 24), label, fonts.section, p.text_primary, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    cv.draw_text(rect(card_rc.left + 70, card_rc.top + 39, 242, 20), "● 연결됨  ·  nana41na@192.168.219.102  ·  /", fonts.caption, p.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    let wrc = rect(344, ly + 10, 144, 52);
+                    draw_inline_volume_widget(&cv, wrc, rep, *hov_bar, *hov_w, &fonts, &p, d);
+                    cv.draw_icon_text_button(rect(500, ly + 19, 112, 34), ICON_STOP, t("dash.btn_disconnect"), ButtonStyle::DangerOutline, false, false, true, &fonts, true, &p, d);
+                    cv.draw_icon_only_button(rect(620, ly + 19, 36, 34), ICON_FOLDER_OPEN, "O", ButtonStyle::Secondary, false, false, true, &fonts, &p, d);
+                    cv.draw_icon_only_button(rect(662, ly + 19, 36, 34), ICON_SETTINGS, "E", ButtonStyle::Secondary, false, false, true, &fonts, &p, d);
+                    cv.draw_icon_only_button(rect(704, ly + 19, 36, 34), ICON_DELETE, "X", ButtonStyle::Secondary, false, false, true, &fonts, &p, d);
+                }
+                let _ = cv.save_rounded_window_png(
+                    &dir.join(format!("inline_vol_preview_{tag}.png")),
+                    8.0,
+                    Color::rgb(64, 64, 64),
+                );
+            }
+        }
+
+        crate::i18n::set_language_preference(&prev_lang);
     }
 }

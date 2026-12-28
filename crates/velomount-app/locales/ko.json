@@ -612,5 +612,11 @@
   "vol.multi_hint": "새 볼륨(외장 드라이브 등)을 연결한 경우 '캐시 새로고침'을 누르면 다시 탐지합니다.",
   "vol.conn_single_line": "\n• 인식된 용량: {free} 여유 / 전체 {total} ({pct}% 사용)",
   "vol.conn_multi_header": "\n• 인식된 볼륨 {count}개 (합계 {free} 여유 / 전체 {total}):",
-  "vol.query_failed": "볼륨 용량 정보를 조회하지 못했습니다: {error}"
+  "vol.query_failed": "볼륨 용량 정보를 조회하지 못했습니다: {error}",
+  "vol.inline_free": "{free} 여유",
+  "vol.inline_total": "전체 {total}",
+  "vol.inline_count": "{count}볼륨",
+  "vol.tip_entry_active": "▸ {paths}  —  {free} 여유 / {total} ({pct}%)",
+  "vol.tip_entry": "• {paths}  —  {free} 여유 / {total} ({pct}%)",
+  "vol.tip_click_hint": "(클릭하여 전체 상세 보기)"
 }

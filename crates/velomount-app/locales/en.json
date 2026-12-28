@@ -612,5 +612,11 @@
   "vol.multi_hint": "After plugging in a new drive/volume on the NAS, click 'Refresh Cache' to re-scan.",
   "vol.conn_single_line": "\n• Detected capacity: {free} free / {total} total ({pct}% used)",
   "vol.conn_multi_header": "\n• Detected {count} volumes (Total {free} free / {total}):",
-  "vol.query_failed": "Failed to query volume capacity: {error}"
+  "vol.query_failed": "Failed to query volume capacity: {error}",
+  "vol.inline_free": "{free} free",
+  "vol.inline_total": "{total} total",
+  "vol.inline_count": "{count} vols",
+  "vol.tip_entry_active": "▸ {paths}  —  {free} free / {total} ({pct}%)",
+  "vol.tip_entry": "• {paths}  —  {free} free / {total} ({pct}%)",
+  "vol.tip_click_hint": "(Click for full breakdown)"
 }

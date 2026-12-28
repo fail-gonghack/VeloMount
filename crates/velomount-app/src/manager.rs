@@ -8,8 +8,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use velomount_core::{
     format_sha256_colon_hex, has_known_tls_entry, is_app_lock_rel_path, is_velolock_filename,
@@ -47,6 +48,8 @@ use crate::win32_ui::{
 };
 
 const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
+const UI_SPACE_CACHE_TTL: Duration = Duration::from_secs(30);
+const UI_SPACE_POST_WRITE_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// Severity level for in-memory session activity & diagnostic log entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +114,15 @@ fn format_volume_paths_label(paths: &[String]) -> String {
     }
 }
 
+/// Formats all shared folders residing on a single physical volume for the full detail modal.
+fn format_volume_paths_full(paths: &[String]) -> String {
+    if paths.is_empty() {
+        String::from("/")
+    } else {
+        paths.join(", ")
+    }
+}
+
 /// Formats a `VolumeSpaceReport` as an appendable suffix for the Connection Test result dialog.
 pub fn format_volume_space_for_conn_dialog(report: &VolumeSpaceReport) -> String {
     if report.volumes.is_empty() {
@@ -167,7 +179,7 @@ pub fn format_volume_space_modal_body(report: &VolumeSpaceReport) -> String {
     let free_s = format_human_bytes(report.summary.free_bytes);
     let pct_s = used_percent(report.summary.total_bytes, report.summary.free_bytes).to_string();
     if report.volumes.len() == 1 {
-        return tf(
+        let summary = tf(
             "vol.single_summary",
             &[
                 ("free", free_s.as_str()),
@@ -175,6 +187,23 @@ pub fn format_volume_space_modal_body(report: &VolumeSpaceReport) -> String {
                 ("pct", pct_s.as_str()),
             ],
         );
+        let vol = &report.volumes[0];
+        let has_named_shares =
+            vol.paths.len() > 1 || (vol.paths.len() == 1 && vol.paths[0] != "/");
+        if has_named_shares {
+            let paths_s = format_volume_paths_full(&vol.paths);
+            let entry = tf(
+                "vol.entry_line",
+                &[
+                    ("paths", paths_s.as_str()),
+                    ("free", free_s.as_str()),
+                    ("total", total_s.as_str()),
+                    ("pct", pct_s.as_str()),
+                ],
+            );
+            return format!("{summary}\n\n{entry}");
+        }
+        return summary;
     }
 
     let count_s = report.volumes.len().to_string();
@@ -190,7 +219,7 @@ pub fn format_volume_space_modal_body(report: &VolumeSpaceReport) -> String {
     ));
     lines.push(String::new());
     for vol in &report.volumes {
-        let paths_s = format_volume_paths_label(&vol.paths);
+        let paths_s = format_volume_paths_full(&vol.paths);
         let vf = format_human_bytes(vol.free_bytes);
         let vt = format_human_bytes(vol.total_bytes);
         let vp = used_percent(vol.total_bytes, vol.free_bytes).to_string();
@@ -206,6 +235,87 @@ pub fn format_volume_space_modal_body(report: &VolumeSpaceReport) -> String {
     }
     lines.push(String::new());
     lines.push(String::from(t("vol.multi_hint")));
+    lines.join("\n")
+}
+
+/// Formats a compact multi-line Fluent hover tooltip for the inline Dashboard volume bar widget,
+/// highlighting `hovered_bar` (when hovering a specific column bar) with `▸`.
+pub fn format_volume_space_tooltip(
+    report: &VolumeSpaceReport,
+    hovered_bar: Option<usize>,
+) -> String {
+    if report.volumes.is_empty() {
+        return String::new();
+    }
+    let total_s = format_human_bytes(report.summary.total_bytes);
+    let free_s = format_human_bytes(report.summary.free_bytes);
+    let pct_s = used_percent(report.summary.total_bytes, report.summary.free_bytes).to_string();
+    if report.volumes.len() == 1 {
+        let vol = &report.volumes[0];
+        let has_named_shares =
+            vol.paths.len() > 1 || (vol.paths.len() == 1 && vol.paths[0] != "/");
+        if has_named_shares {
+            let paths_s = format_volume_paths_label(&vol.paths);
+            return format!(
+                "{}\n{}",
+                tf(
+                    "vol.tip_entry_active",
+                    &[
+                        ("paths", paths_s.as_str()),
+                        ("free", free_s.as_str()),
+                        ("total", total_s.as_str()),
+                        ("pct", pct_s.as_str()),
+                    ],
+                ),
+                t("vol.tip_click_hint")
+            );
+        }
+        return format!(
+            "{}\n{}",
+            tf(
+                "vol.single_summary",
+                &[
+                    ("free", free_s.as_str()),
+                    ("total", total_s.as_str()),
+                    ("pct", pct_s.as_str()),
+                ],
+            ),
+            t("vol.tip_click_hint")
+        );
+    }
+
+    let count_s = report.volumes.len().to_string();
+    let mut lines = Vec::with_capacity(report.volumes.len().min(10) + 3);
+    lines.push(tf(
+        "vol.multi_header",
+        &[
+            ("count", count_s.as_str()),
+            ("free", free_s.as_str()),
+            ("total", total_s.as_str()),
+            ("pct", pct_s.as_str()),
+        ],
+    ));
+    for (idx, vol) in report.volumes.iter().enumerate() {
+        let paths_s = format_volume_paths_label(&vol.paths);
+        let vf = format_human_bytes(vol.free_bytes);
+        let vt = format_human_bytes(vol.total_bytes);
+        let vp = used_percent(vol.total_bytes, vol.free_bytes).to_string();
+        let key = if hovered_bar == Some(idx) {
+            "vol.tip_entry_active"
+        } else {
+            "vol.tip_entry"
+        };
+        lines.push(tf(
+            key,
+            &[
+                ("paths", paths_s.as_str()),
+                ("free", vf.as_str()),
+                ("total", vt.as_str()),
+                ("pct", vp.as_str()),
+            ],
+        ));
+    }
+    lines.push(String::from(t("vol.tip_click_hint")));
     lines.join("\n")
 }
 
@@ -658,12 +768,21 @@ trait ActiveMountHandle: Send {
     fn pending_uploads(&self) -> usize;
     fn transfer_snapshot(&self) -> VfsTransferSnapshot;
     fn volume_space_report(&self, force_refresh: bool) -> Result<VolumeSpaceReport, String>;
+    /// Non-blocking pure-RAM lookup of the most recently cached volume capacity report.
+    /// Returns `Some((report, age))` if already populated, or `None` if not yet fetched.
+    fn cached_volume_space_report(&self) -> Option<(VolumeSpaceReport, Duration)>;
+    /// Spawns a deduplicated single-shot background thread to refresh the cached volume report
+    /// and posts `WM_APP_MOUNT_UPDATED` to `notify_hwnd` upon completion (never blocks UI thread).
+    /// When `force_backend` is `true`, invalidates the backend's internal TTL space cache first.
+    fn trigger_volume_space_refresh_async(&self, notify_hwnd: isize, force_backend: bool);
     fn force_unlock_all(&self) -> usize;
     fn flush_and_unmount(&mut self);
 }
 
 struct HostedVfs<B: StorageBackend> {
     host: FileSystemHost<VeloVfs<B>>,
+    space_cache: Arc<Mutex<Option<(Instant, VolumeSpaceReport)>>>,
+    space_refreshing: Arc<AtomicBool>,
     /// Kept AFTER `host` so Rust's declaration-order drop always unmounts WinFsp first
     /// and cleans up the per-drive Explorer icon registration immediately afterward.
     drive_icon: Option<DriveIconGuard>,
@@ -672,6 +791,7 @@ struct HostedVfs<B: StorageBackend> {
 impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     fn refresh_caches(&self) {
         self.host.fs().clear_caches();
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn active_locks(&self) -> Vec<LockSnapshotEntry> {
@@ -687,10 +807,48 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     }
 
     fn volume_space_report(&self, force_refresh: bool) -> Result<VolumeSpaceReport, String> {
-        self.host
+        let report = self
+            .host
             .fs()
             .volume_space_report(force_refresh)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), report.clone()));
+        Ok(report)
+    }
+
+    fn cached_volume_space_report(&self) -> Option<(VolumeSpaceReport, Duration)> {
+        let guard = self.space_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|(ts, rep)| (rep.clone(), ts.elapsed()))
+    }
+
+    fn trigger_volume_space_refresh_async(&self, notify_hwnd: isize, force_backend: bool) {
+        if self.space_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let backend = self.host.fs().backend().clone();
+        let cache = self.space_cache.clone();
+        let refreshing = self.space_refreshing.clone();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("velomount-space-probe"))
+            .spawn(move || {
+                if force_backend {
+                    backend.invalidate_space_cache();
+                }
+                if let Ok(report) = backend.volume_space_report() {
+                    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((Instant::now(), report));
+                    if notify_hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(notify_hwnd, WM_APP_MOUNT_UPDATED, 0, 0);
+                        }
+                    }
+                }
+                refreshing.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.space_refreshing.store(false, Ordering::Release);
+        }
     }
 
     fn force_unlock_all(&self) -> usize {
@@ -757,7 +915,15 @@ fn mount_vfs_host<B: StorageBackend + 'static>(
         None
     };
 
-    Ok((actual_mp, Box::new(HostedVfs { host, drive_icon })))
+    Ok((
+        actual_mp,
+        Box::new(HostedVfs {
+            host,
+            space_cache: Arc::new(Mutex::new(None)),
+            space_refreshing: Arc::new(AtomicBool::new(false)),
+            drive_icon,
+        }),
+    ))
 }
 
 struct ManagerInner {
@@ -1507,6 +1673,8 @@ impl MountManager {
                 let mut pending_tls_prompt: Option<PendingTlsPrompt> = None;
                 let (notice, log_ev) = match res {
                     Ok((drive, handle)) => {
+                        let nh = guard.notify_hwnd;
+                        handle.trigger_volume_space_refresh_async(nh, false);
                         guard.active_hosts.insert(profile.id.clone(), handle);
                         guard.states.insert(
                             profile.id.clone(),
@@ -1971,8 +2139,10 @@ impl MountManager {
     /// for an actively mounted profile without disturbing background staged uploads.
     pub fn refresh_profile_caches(&self, profile_id: &str) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let nh = guard.notify_hwnd;
         if let Some(handle) = guard.active_hosts.get(profile_id) {
             handle.refresh_caches();
+            handle.trigger_volume_space_refresh_async(nh, false);
             true
         } else {
             false
@@ -1983,10 +2153,55 @@ impl MountManager {
     /// (called automatically after Windows system sleep/resume).
     pub fn refresh_all_mounted_caches(&self) -> usize {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let nh = guard.notify_hwnd;
         for handle in guard.active_hosts.values() {
             handle.refresh_caches();
+            handle.trigger_volume_space_refresh_async(nh, false);
         }
         guard.active_hosts.len()
+    }
+
+    /// Non-blocking pure-RAM lookup of the latest cached volume space report for `profile_id`
+    /// (safe to call inside Win32 `WM_PAINT` and mouse-hover tooltip resolution with 0 network I/O).
+    pub fn profile_cached_volume_space(&self, profile_id: &str) -> Option<VolumeSpaceReport> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_hosts
+            .get(profile_id)
+            .and_then(|h| h.cached_volume_space_report().map(|(rep, _)| rep))
+    }
+
+    /// Triggers non-blocking background volume-space probes for any mounted drive whose cached
+    /// report is missing or stale (`>= 30s`). Deduplicated atomically per drive.
+    pub fn trigger_mounted_volume_space_refresh_if_stale(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let nh = guard.notify_hwnd;
+        for handle in guard.active_hosts.values() {
+            let need = match handle.cached_volume_space_report() {
+                None => true,
+                Some((_, age)) => age >= UI_SPACE_CACHE_TTL,
+            };
+            if need {
+                handle.trigger_volume_space_refresh_async(nh, false);
+            }
+        }
+    }
+
+    /// Triggers a debounced (`>= 5s`) background volume-space refresh for `profile_id` right after
+    /// an active write/upload finishes, invalidating the backend's space cache so the inline bar
+    /// graph reflects updated free space promptly without spamming during rapid small writes.
+    pub fn trigger_profile_volume_space_refresh_after_write(&self, profile_id: &str) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let nh = guard.notify_hwnd;
+        if let Some(handle) = guard.active_hosts.get(profile_id) {
+            let need = match handle.cached_volume_space_report() {
+                None => true,
+                Some((_, age)) => age >= UI_SPACE_POST_WRITE_DEBOUNCE,
+            };
+            if need {
+                handle.trigger_volume_space_refresh_async(nh, true);
+            }
+        }
     }
 
     /// Returns the number of background staged uploads currently queued/in-flight for `profile_id`.
@@ -3860,14 +4075,19 @@ mod tests {
         assert!(ko_modal.contains("탐지된 볼륨 2개"));
         assert!(ko_modal.contains("12.00 TB"));
         assert!(ko_modal.contains("30.00 TB"));
-        assert!(ko_modal.contains("/Backup, /Media 외 2개 폴더"));
+        assert!(ko_modal.contains("/Backup, /Media, /Photo, /homes"));
         let ko_conn = format_volume_space_for_conn_dialog(&report);
         assert!(ko_conn.contains("인식된 볼륨 2개"));
+        assert!(ko_conn.contains("/Backup, /Media 외 2개 폴더"));
+        let ko_tip = format_volume_space_tooltip(&report, Some(0));
+        assert!(ko_tip.contains("▸ /Backup, /Media 외 2개 폴더"));
 
         crate::i18n::set_language_preference("en");
         let en_modal = format_volume_space_modal_body(&report);
         assert!(en_modal.contains("Detected 2 volumes"));
-        assert!(en_modal.contains("/Backup, /Media (+2 more)"));
+        assert!(en_modal.contains("/Backup, /Media, /Photo, /homes"));
+        let en_tip = format_volume_space_tooltip(&report, Some(0));
+        assert!(en_tip.contains("▸ /Backup, /Media (+2 more)"));
 
         crate::i18n::set_language_preference(&prev);
     }

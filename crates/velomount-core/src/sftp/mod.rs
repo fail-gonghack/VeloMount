@@ -2110,10 +2110,12 @@ impl SftpBackend {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let known_vol = guard.volumes.iter().any(|slot| {
-                            (slot.fsid != 0 && sample.fsid != 0 && slot.fsid == sample.fsid)
-                                || (slot.total_bytes == sample.total_bytes
-                                    && slot.files == sample.files
-                                    && slot.fragment_size == sample.fragment_size)
+                            by_remote
+                                .get(&slot.probe_remote_path)
+                                .map_or_else(
+                                    || slot.matches_sample_fs(sample),
+                                    |live_slot| same_filesystem(sample, live_slot),
+                                )
                         });
                         let same_as_root = by_remote
                             .get(&base_root)
@@ -2156,9 +2158,7 @@ impl SftpBackend {
                                 slot.updated_at = refresh_ts;
                             }
                         } else if let Some(s) = by_remote.get(&slot.probe_remote_path) {
-                            slot.total_bytes = s.total_bytes;
-                            slot.free_bytes = s.free_bytes;
-                            slot.updated_at = refresh_ts;
+                            slot.update_from_sample(s, refresh_ts);
                         }
                         total_sum = total_sum.saturating_add(slot.total_bytes);
                         free_sum = free_sum.saturating_add(slot.free_bytes);
