@@ -34,6 +34,12 @@ pub fn build_policy_reqwest_client(
     let client = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .user_agent(concat!("VeloMount/", env!("CARGO_PKG_VERSION")))
+        // Emit canonical Title-Case HTTP/1.1 header names (`Range:`, `Depth:`, `Destination:`,
+        // `Content-Length:`, etc.). Standard RFC 9110 servers treat names case-insensitively,
+        // while embedded servers such as MEGAcmd's `MegaHTTPServer` perform case-sensitive
+        // `"Range"` lookups and ignore hyper's default lowercase `range:` header (returning
+        // `200 OK` full bodies instead of `206 Partial Content`, breaking ranged reads > 256 KiB).
+        .http1_title_case_headers()
         .tls_backend_preconfigured(rustls_cfg)
         .build()
         .map_err(|e| BackendError::Io(format!("failed building HTTP client: {e}")))?;

@@ -20,6 +20,14 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 - **3단계 알림 토글, 12종 브랜드 드라이브 아이콘 통합 및 탐색기 드라이브 이름 설정 (`MountPoints2`):**
   - 트레이 알림 3단계(`전체` / `오류만` / `끄기`), 대시보드·프로토콜 팝업·탐색기 전반의 12종 브랜드 아이콘 통합(MEGA 자동 감지 포함), 탐색기 표시 이름(볼륨 레이블) 입력칸 및 편집/서브 창 타이틀바 UI 정돈을 적용했습니다.
 
+### Bug Fixes / 버그 수정
+- **Fixed Opening Files Larger Than `256 KiB` on `MEGAcmd` and Other Case-Sensitive HTTP/1.1 WebDAV Servers:**
+  - Enabled canonical Title-Case HTTP/1.1 request headers (`http1_title_case_headers()`) so servers that perform case-sensitive header lookups (such as `MEGAcmd`'s `MegaHTTPServer`, which ignored lowercase `range:` and returned `200 OK` full files) properly honor `Range:` partial reads (`206 Partial Content`) across all file sizes and random seeks.
+  - Replaced loose substring checks for `"423"`/`"412"`/`"locked"` in `map_opendal_err` with strict HTTP status-code matching so files whose byte size contains `423`/`412` (or whose name contains `locked`) are never misreported as `SHARING_VIOLATION` ("file in use by another process").
+- **`MEGAcmd` 등 대소문자 구분 HTTP/1.1 WebDAV 서버에서 `256 KiB` 초과 파일 열기 실패 및 상태코드 오탐 수정:**
+  - HTTP/1.1 요청 헤더를 표준 Title-Case(`Range:`, `Depth:`, `Destination:`, `Content-Length:` 등)로 전송(`http1_title_case_headers()`)하도록 수정하여, 소문자 `range:` 헤더를 무시하고 `200 OK` 전체 파일을 반환하던 `MEGAcmd` 내장 WebDAV 서버에서도 모든 크기의 파일 열기와 대용량 랜덤 시크가 정상 동작하도록 해결했습니다.
+  - OpenDAL 오류 매핑(`map_opendal_err`)에서 `"423"`/`"412"`/`"locked"` 단순 부분 문자열 검사를 엄격한 HTTP 상태코드 매칭으로 교체해, 파일 크기나 이름에 해당 문자열이 포함된 경우 일반 읽기 오류가 `"다른 프로세스가 사용 중"`(`SHARING_VIOLATION`)으로 오표시되던 버그를 수정했습니다.
+
 ---
 
 ## [v0.1.7] - 2026-12-28

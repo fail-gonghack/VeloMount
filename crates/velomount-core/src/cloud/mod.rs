@@ -1451,6 +1451,25 @@ fn metadata_to_remote(md: &Metadata) -> RemoteMetadata {
     }
 }
 
+fn contains_http_status_code(lower_msg: &str, code: &str) -> bool {
+    for prefix in ["status: ", "status=", "http ", "http/1.1 ", "http/1.0 ", "http/2 "] {
+        let needle = format!("{prefix}{code}");
+        let mut start = 0usize;
+        while let Some(rel) = lower_msg[start..].find(&needle) {
+            let after = start + rel + needle.len();
+            let next_is_digit = lower_msg
+                .as_bytes()
+                .get(after)
+                .is_some_and(u8::is_ascii_digit);
+            if !next_is_digit {
+                return true;
+            }
+            start = after;
+        }
+    }
+    false
+}
+
 fn map_opendal_err(err: opendal::Error) -> BackendError {
     match err.kind() {
         ErrorKind::NotFound => BackendError::NotFound,
@@ -1467,9 +1486,11 @@ fn map_opendal_err(err: opendal::Error) -> BackendError {
         _ => {
             let msg = err.to_string();
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("423") || lower.contains("locked") {
+            if contains_http_status_code(&lower, "423") || lower.contains("423 locked") {
                 BackendError::Locked { owner: None }
-            } else if lower.contains("412") || lower.contains("precondition failed") {
+            } else if contains_http_status_code(&lower, "412")
+                || lower.contains("412 precondition failed")
+            {
                 BackendError::Conflict(msg)
             } else if lower.contains("timeout") || lower.contains("timed out") {
                 BackendError::Timeout
@@ -2838,5 +2859,203 @@ mod tests {
         );
 
         pipe_srv.abort();
+    }
+
+    #[test]
+    fn webdav_sends_title_case_range_header_for_case_sensitive_servers() {
+        // Reproduces MEGAcmd's `MegaHTTPServer` quirk: it checks `"Range:"` case-sensitively
+        // and returns `200 OK` with the entire file if a client sends lowercase `range:`.
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let payload_srv = Arc::new(payload.clone());
+        let saw_title_case_range = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_lowercase_range = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_tc_bg = Arc::clone(&saw_title_case_range);
+        let saw_lc_bg = Arc::clone(&saw_lowercase_range);
+
+        let endpoint = server_rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let data = Arc::clone(&payload_srv);
+                    let tc = Arc::clone(&saw_tc_bg);
+                    let lc = Arc::clone(&saw_lc_bg);
+                    tokio::spawn(async move {
+                        loop {
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            let header_end;
+                            loop {
+                                let Ok(n) = sock.read(&mut buf).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = pos + 4;
+                                    break;
+                                }
+                            }
+                            let header_text = String::from_utf8_lossy(&raw[..header_end - 4]);
+                            let mut lines = header_text.lines();
+                            let Some(req_line) = lines.next() else {
+                                return;
+                            };
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let target = parts.next().unwrap_or("/");
+
+                            let mut exact_range: Option<String> = None;
+                            let mut content_len: usize = 0;
+                            for line in lines {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k == "Range" {
+                                        tc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        exact_range = Some(v.trim().to_string());
+                                    } else if k.eq_ignore_ascii_case("range") {
+                                        lc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            let mut body_len = raw.len() - header_end;
+                            while body_len < content_len {
+                                let Ok(n) = sock.read(&mut buf).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                body_len += n;
+                            }
+
+                            match method {
+                                "PROPFIND" => {
+                                    let xml = format!(
+                                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">\
+                                         <D:response><D:href>/tok/Cloud%20Drive/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+                                         <D:response><D:href>/tok/Cloud%20Drive/sample.bin</D:href><D:propstat><D:prop><D:getcontentlength>{}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+                                         </D:multistatus>",
+                                        data.len()
+                                    );
+                                    let _ = write_http_response(
+                                        &mut sock,
+                                        207,
+                                        "Multi-Status",
+                                        &[("Content-Type", "application/xml; charset=utf-8")],
+                                        xml.as_bytes(),
+                                    )
+                                    .await;
+                                }
+                                "GET" if target.ends_with("/sample.bin") => {
+                                    if let Some(rng) = exact_range {
+                                        if let Some((s, e)) = parse_byte_range(&rng, data.len()) {
+                                            let cr = format!("bytes {s}-{e}/{}", data.len());
+                                            let _ = write_http_response(
+                                                &mut sock,
+                                                206,
+                                                "Partial Content",
+                                                &[("Content-Range", cr.as_str())],
+                                                &data[s..=e],
+                                            )
+                                            .await;
+                                            continue;
+                                        }
+                                    }
+                                    // Case-sensitive server falls back to 200 OK full body!
+                                    let _ = write_http_response(&mut sock, 200, "OK", &[], &data)
+                                        .await;
+                                }
+                                _ => {
+                                    let _ = write_http_response(
+                                        &mut sock,
+                                        404,
+                                        "Not Found",
+                                        &[],
+                                        b"",
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{port}/tok/Cloud%20Drive")
+        });
+
+        let cfg = CloudConfig::new(CloudProvider::WebDav {
+            endpoint,
+            username: None,
+            password: None,
+            token: None,
+            disable_depth_infinity: true,
+        });
+        let backend = CloudBackend::connect(cfg).unwrap();
+
+        // Read first 256 KiB sub-chunk and a mid-file slice; both must receive 206 Partial Content
+        let mut head = vec![0u8; 256 * 1024];
+        assert_eq!(backend.read_at("/sample.bin", 0, &mut head).unwrap(), 256 * 1024);
+        assert_eq!(&head[..], &payload[..256 * 1024]);
+
+        let mut mid = vec![0u8; 8192];
+        assert_eq!(backend.read_at("/sample.bin", 300_000, &mut mid).unwrap(), 8192);
+        assert_eq!(&mid[..], &payload[300_000..300_000 + 8192]);
+
+        assert_eq!(
+            saw_lowercase_range.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "HTTP/1.1 client must send Title-Case `Range:` rather than lowercase `range:`"
+        );
+        assert!(
+            saw_title_case_range.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected at least 2 Title-Case `Range:` requests"
+        );
+    }
+
+    #[test]
+    fn map_opendal_err_avoids_false_locked_or_conflict_on_file_sizes_and_names() {
+        // File sizes containing `423` or `412` and filenames containing `locked` MUST NOT be
+        // misclassified as `BackendError::Locked` or `BackendError::Conflict`.
+        let err_423_size = opendal::Error::new(
+            ErrorKind::Unexpected,
+            "webdav read error, content-length: 423091, path: /unlocked.txt",
+        );
+        assert!(matches!(map_opendal_err(err_423_size), BackendError::Io(_)));
+
+        let err_412_size = opendal::Error::new(
+            ErrorKind::Unexpected,
+            "webdav read error, content-length: 1412105",
+        );
+        assert!(matches!(map_opendal_err(err_412_size), BackendError::Io(_)));
+
+        // Genuine HTTP 423 Locked and HTTP 412 Precondition Failed MUST still map accurately.
+        let err_locked = opendal::Error::new(
+            ErrorKind::Unexpected,
+            "Unexpected => status: 423 Locked, service: webdav",
+        );
+        assert!(matches!(
+            map_opendal_err(err_locked),
+            BackendError::Locked { .. }
+        ));
+
+        let err_conflict = opendal::Error::new(
+            ErrorKind::Unexpected,
+            "Unexpected => status: 412 Precondition Failed, service: webdav",
+        );
+        assert!(matches!(
+            map_opendal_err(err_conflict),
+            BackendError::Conflict(_)
+        ));
     }
 }
