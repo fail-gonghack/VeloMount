@@ -757,6 +757,7 @@ impl DiskCacheWndState {
         let r_card = scale_dpi(8, d) as f32;
 
         cv.fill_rect(rc_client, p.bg_window);
+        cv.draw_hline(0, w, 0, p.border_divider);
 
         // ─── Top Segmented 2-Tab Bar (`Settings` | `Efficiency Report`) ──
         cv.draw_card(self.rc_tab_bar(), scale_dpi(6, d) as f32, p.bg_card, p.border_card);

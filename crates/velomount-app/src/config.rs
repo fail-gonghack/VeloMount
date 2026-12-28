@@ -355,7 +355,7 @@ impl Default for DriveProfile {
             name: String::from(crate::i18n::t("common.default_drive_name")),
             backend_kind: ProfileBackendKind::Sftp,
             drive_letter: String::from("*"),
-            volume_label: String::from("VeloDrive"),
+            volume_label: String::new(),
             auto_mount: false,
             read_only: false,
             file_lock_enabled: false,

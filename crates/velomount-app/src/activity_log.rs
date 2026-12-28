@@ -434,6 +434,7 @@ impl ActivityLogState {
         let p = &self.palette;
         let d = self.dpi;
         cv.fill_rect(rect(0, 0, cv.width, cv.height), p.bg_window);
+        cv.draw_hline(0, cv.width, 0, p.border_divider);
 
         // 1. Top Filter Bar & Privacy Guarantee Note
         let all_lbl = tf(

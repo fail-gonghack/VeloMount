@@ -2468,13 +2468,10 @@ fn build_and_mount_profile(
     } else {
         lock_owner_override.trim().to_string()
     };
+    let clean_label = preferred_explorer_label(prof);
     let default_cc = ChunkCacheConfig::default();
     let vfs_cfg = VeloVfsConfig {
-        volume_label: if prof.volume_label.trim().is_empty() {
-            String::from("VeloDrive")
-        } else {
-            prof.volume_label.trim().to_string()
-        },
+        volume_label: clean_label.clone(),
         read_only: effective_read_only,
         max_concurrent_reads: effective_concurrent_reads,
         chunk_cache: ChunkCacheConfig {
@@ -2523,7 +2520,6 @@ fn build_and_mount_profile(
         prof.remote_root.trim()
     };
     let drive_icon_index = apply_drive_icon.then(|| icon_index_for_profile(prof));
-    let clean_label = preferred_explorer_label(prof);
     let explorer_label = apply_drive_icon.then_some((share_tag_override, clean_label.as_str()));
 
     match prof.backend_kind {

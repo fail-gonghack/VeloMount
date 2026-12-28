@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fluent_ui::{
     apply_win11_popup_menu_theme, compute_scrollbar_thumb_rect, measure_singleline_text_px,
-    monitor_work_area_for_window, pt_in_rect, rect, Color, FluentCanvas, FluentFonts,
-    FluentPalette, ICON_CHECK,
+    monitor_work_area_for_window, pt_in_rect, rect, FluentCanvas, FluentFonts, FluentPalette,
+    ICON_CHECK,
 };
 use crate::win32_ui::{
     catch_wndproc, scale_dpi, to_wide, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -44,8 +44,8 @@ pub enum PopupMenuEntry {
         id: usize,
         label: String,
         icon: &'static str,
-        /// Optional `(tile_bg, tile_fg)` rounded protocol badge.
-        badge: Option<(Color, Color)>,
+        /// Optional unified vector protocol tile (`drive_icon::ICON_IDX_*`, 1:1 with Explorer & Dashboard).
+        protocol_icon_idx: Option<i32>,
         checked: bool,
         enabled: bool,
         danger: bool,
@@ -58,7 +58,7 @@ impl PopupMenuEntry {
             id,
             label: label.into(),
             icon: "",
-            badge: None,
+            protocol_icon_idx: None,
             checked: false,
             enabled: true,
             danger: false,
@@ -72,9 +72,13 @@ impl PopupMenuEntry {
         self
     }
 
-    pub fn with_badge(mut self, bg: Color, fg: Color) -> Self {
-        if let Self::Item { ref mut badge, .. } = self {
-            *badge = Some((bg, fg));
+    pub fn with_protocol_icon(mut self, icon_idx: i32) -> Self {
+        if let Self::Item {
+            ref mut protocol_icon_idx,
+            ..
+        } = self
+        {
+            *protocol_icon_idx = Some(icon_idx);
         }
         self
     }
@@ -150,15 +154,15 @@ pub fn compute_popup_menu_metrics(
     for e in entries {
         if let PopupMenuEntry::Item {
             icon,
-            badge,
+            protocol_icon_idx,
             checked,
             ..
         } = e
         {
-            if !icon.is_empty() || badge.is_some() {
+            if !icon.is_empty() || protocol_icon_idx.is_some() {
                 has_any_icon_or_badge = true;
             }
-            if badge.is_some() {
+            if protocol_icon_idx.is_some() {
                 has_any_badge = true;
             }
             if *checked {
@@ -195,14 +199,14 @@ pub fn compute_popup_menu_metrics(
             }
             PopupMenuEntry::Item {
                 label,
-                badge,
+                protocol_icon_idx,
                 checked,
                 ..
             } => {
                 let f = if *checked { fonts.body_bold } else { fonts.body };
                 let w = measure_singleline_text_px(label, f);
                 max_text_w = max_text_w.max(w);
-                let rh = if badge.is_some() {
+                let rh = if protocol_icon_idx.is_some() {
                     scale_dpi(34, dpi)
                 } else {
                     scale_dpi(31, dpi)
@@ -315,10 +319,15 @@ pub fn paint_popup_menu_canvas(cv: &FluentCanvas, st: &PopupPaintState<'_>) {
         1.0,
     );
 
-    let has_badge = st
-        .entries
-        .iter()
-        .any(|e| matches!(e, PopupMenuEntry::Item { badge: Some(_), .. }));
+    let has_badge = st.entries.iter().any(|e| {
+        matches!(
+            e,
+            PopupMenuEntry::Item {
+                protocol_icon_idx: Some(_),
+                ..
+            }
+        )
+    });
     let left_gutter = if has_badge {
         scale_dpi(34, d)
     } else if st.metrics.has_any_icon_or_badge {
@@ -381,7 +390,7 @@ pub fn paint_popup_menu_canvas(cv: &FluentCanvas, st: &PopupPaintState<'_>) {
             PopupMenuEntry::Item {
                 label,
                 icon,
-                badge,
+                protocol_icon_idx,
                 checked,
                 enabled,
                 danger,
@@ -434,27 +443,11 @@ pub fn paint_popup_menu_canvas(cv: &FluentCanvas, st: &PopupPaintState<'_>) {
                     p.text_primary
                 };
 
-                if let Some((tile_bg, tile_fg)) = badge {
+                if let Some(proto_idx) = protocol_icon_idx {
                     let ts = scale_dpi(22, d);
                     let tx = item_rc.left + scale_dpi(8, d);
                     let ty = ry + (rh - ts) / 2;
-                    cv.fill_round_rect_f(
-                        tx as f32,
-                        ty as f32,
-                        ts as f32,
-                        ts as f32,
-                        scale_dpi(5, d) as f32,
-                        *tile_bg,
-                    );
-                    if !icon.is_empty() && st.fonts.icon_sm != 0 {
-                        cv.draw_text(
-                            rect(tx, ty, ts, ts),
-                            icon,
-                            st.fonts.icon_sm,
-                            *tile_fg,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
+                    cv.draw_protocol_tile(rect(tx, ty, ts, ts), *proto_idx, p.is_dark);
                 } else if !icon.is_empty() && st.fonts.icon_sm != 0 {
                     let icon_rc = rect(
                         item_rc.left + scale_dpi(7, d),
@@ -1086,6 +1079,7 @@ unsafe extern "system" fn popup_menu_wnd_proc(
 mod tests {
     use super::*;
     use crate::config::ProfileBackendKind;
+    use crate::drive_icon::{icon_index_for_backend_kind, ICON_IDX_MEGA};
     use crate::fluent_ui::backend_visual_spec;
 
     #[test]
@@ -1102,20 +1096,24 @@ mod tests {
             ProfileBackendKind::HttpDir,
             ProfileBackendKind::S3,
             ProfileBackendKind::OneDrive,
+            ProfileBackendKind::Dropbox,
             ProfileBackendKind::GoogleDrive,
             ProfileBackendKind::LocalFolder,
         ]
         .into_iter()
         .enumerate()
         {
-            let (tag, glyph, bg, fg) = backend_visual_spec(kind, true);
+            let (tag, _, _, _) = backend_visual_spec(kind, true);
             entries.push(
                 PopupMenuEntry::item(100 + i, format!("{tag} — Protocol #{i}"))
-                    .with_icon(glyph)
-                    .with_badge(bg, fg)
+                    .with_protocol_icon(icon_index_for_backend_kind(kind))
                     .with_checked(i == 2),
             );
         }
+        entries.push(
+            PopupMenuEntry::item(200, "MEGA — WebDAV")
+                .with_protocol_icon(ICON_IDX_MEGA),
+        );
 
         let work = rect(0, 0, 1280, 720);
         let metrics = compute_popup_menu_metrics(

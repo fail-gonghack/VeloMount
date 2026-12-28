@@ -11,9 +11,10 @@ use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBAC
 use crate::activity_log::{close_activity_log_if_open, show_activity_log_window};
 use crate::config::NotificationMode;
 use crate::disk_cache_wnd::{close_disk_cache_wnd_if_open, show_disk_cache_window};
+use crate::drive_icon::icon_index_for_profile;
 use crate::fluent_ui::{
-    backend_visual_spec, is_system_dark_mode, ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN,
-    ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS, ICON_STOP, ICON_SYNC,
+    ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN, ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK,
+    ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{t, tf};
 use crate::manager::{
@@ -314,13 +315,12 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
         tf("tray.menu.header", &[("count", &active_cnt.to_string())])
     };
 
-    let is_dark = is_system_dark_mode();
     let mut entries = Vec::with_capacity(snap.len() * 3 + 12);
     entries.push(PopupMenuEntry::Header { label: header_text });
     entries.push(PopupMenuEntry::Separator);
 
     for (idx, (prof, state)) in snap.iter().enumerate().take(50) {
-        let (_, glyph, bg, fg) = backend_visual_spec(prof.backend_kind, is_dark);
+        let proto_icon = icon_index_for_profile(prof);
         match state {
             MountState::Mounted { drive } => {
                 let ro_tag = if prof.read_only {
@@ -336,8 +336,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                             &[("name", &prof.name), ("drive", drive), ("ro", &ro_tag)],
                         ),
                     )
-                    .with_icon(glyph)
-                    .with_badge(bg, fg)
+                    .with_protocol_icon(proto_icon)
                     .with_checked(true),
                 );
                 entries.push(
@@ -391,8 +390,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
             MountState::Connecting | MountState::Unmounting => {
                 entries.push(
                     PopupMenuEntry::item(0, format!("{} ({})", prof.name, state.display_label()))
-                        .with_icon(glyph)
-                        .with_badge(bg, fg)
+                        .with_protocol_icon(proto_icon)
                         .with_enabled(false),
                 );
             }
@@ -402,8 +400,7 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                         IDM_PROFILE_TOGGLE_BASE + idx,
                         tf("tray.menu.mount_item", &[("name", &prof.name)]),
                     )
-                    .with_icon(ICON_PLAY)
-                    .with_badge(bg, fg),
+                    .with_protocol_icon(proto_icon),
                 );
             }
         }

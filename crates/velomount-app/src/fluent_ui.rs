@@ -577,8 +577,11 @@ fn apply_win11_theme_inner(hwnd: isize, palette: &FluentPalette, caption_bg: Col
     }
 }
 
+/// Applies Windows 11 rounded corners, immersive dark/light mode, and unified titlebar caption tone
+/// (`bg_titlebar`) so sub-windows (`About`, `SSD Cache`, `Activity Log`, `Remote Folder`) match the
+/// main window's custom header seamlessly.
 pub fn apply_win11_window_theme(hwnd: isize, palette: &FluentPalette) {
-    apply_win11_theme_inner(hwnd, palette, palette.bg_window);
+    apply_win11_theme_inner(hwnd, palette, palette.bg_titlebar);
 }
 
 /// Applies Windows 11 `8px` rounded corners, DWM drop shadow, and `1px` border to a custom popup menu.
@@ -1564,7 +1567,7 @@ impl FluentCanvas {
         self.fill_round_rect_f(x, y, w, h, r, bg);
         if icon_idx == ICON_IDX_GDRIVE {
             // Iconic Google 4-color quadrant border drawn as 4 direct open paths (never mutates clip!)
-            let bw = (u * 1.65).max(1.8);
+            let bw = (u * 1.65).max(1.45);
             let x0 = x + bw * 0.5;
             let y0 = y + bw * 0.5;
             let w0 = (w - bw).max(2.0);
@@ -1628,7 +1631,7 @@ impl FluentCanvas {
         }
 
         // Draw matching 1:1 vector symbol inside tile
-        let sw = (u * 2.15).max(1.8);
+        let sw = (u * 2.15).max(1.45);
         match icon_idx {
             ICON_IDX_GDRIVE => {
                 // Crisp 'V' inside Google 4-color rim

@@ -349,6 +349,7 @@ impl AboutState {
         let r_card = scale_dpi(8, d) as f32;
 
         cv.fill_rect(rect(0, 0, cv.width, cv.height), p.bg_window);
+        cv.draw_hline(0, cv.width, 0, p.border_divider);
 
         // 1. Hero App Identity Card
         cv.draw_card(rect_dpi(18, 16, 484, 72, d), r_card, p.bg_card, p.border_card);

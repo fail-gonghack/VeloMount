@@ -754,6 +754,7 @@ impl RemoteBrowseState {
         let p = &self.palette;
         let d = self.dpi;
         cv.fill_rect(rect(0, 0, cv.width, cv.height), p.bg_window);
+        cv.draw_hline(0, cv.width, 0, p.border_divider);
 
         // 1. Top Navigation Bar: [<- Up] [ /current/path ] [Refresh]
         cv.draw_icon_text_button(

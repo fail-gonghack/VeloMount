@@ -38,7 +38,7 @@ use crate::config::{
     default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
     ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
-use crate::drive_icon::icon_index_for_profile;
+use crate::drive_icon::{icon_index_for_backend_kind, icon_index_for_profile};
 use crate::fluent_ui::{
     apply_win11_window_theme, backend_visual_spec, compute_scrollbar_thumb_rect,
     enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
@@ -1390,7 +1390,12 @@ impl SettingsState {
     fn load_profile_into_form(&mut self, prof: DriveProfile) {
         self.set_secret_revealed(false);
         set_control_text(self.ed_name, &prof.name);
-        set_control_text(self.ed_label, &prof.volume_label);
+        let display_vol_label = if prof.volume_label.trim().eq_ignore_ascii_case("VeloDrive") {
+            ""
+        } else {
+            prof.volume_label.trim()
+        };
+        set_control_text(self.ed_label, display_vol_label);
         self.sel_backend_idx = backend_kind_to_index(prof.backend_kind);
 
         self.drive_choices = available_drive_letters(Some(&prof.drive_letter));
@@ -1535,7 +1540,7 @@ impl SettingsState {
         let kind = self.current_backend();
         let has_sec = self.editing_profile.has_saved_secret();
         set_edit_cue_banner(self.ed_name, t("hint.drive_name_auto"));
-        set_edit_cue_banner(self.ed_label, "VeloDrive");
+        set_edit_cue_banner(self.ed_label, t("hint.explorer_label"));
         set_edit_cue_banner(self.ed_path_or_root, "/");
 
         match kind {
@@ -2170,7 +2175,7 @@ impl SettingsState {
         let rc_caption_close = rect_dpi(734, 0, 46, TITLEBAR_H, d);
         let rc_back = rect_dpi(44, 7, 94, 28, d);
         let rc_test_conn = rect_dpi(
-            if is_new { 526 } else { 422 },
+            if is_new { 526 } else { 428 },
             7,
             144,
             28,
@@ -2179,7 +2184,7 @@ impl SettingsState {
         let rc_duplicate = if is_new {
             None
         } else {
-            Some(rect_dpi(572, 7, 98, 28, d))
+            Some(rect_dpi(576, 7, 96, 28, d))
         };
 
         let (rc_banner, mut cur_y) = if self.banner.is_some() {
@@ -2698,9 +2703,8 @@ impl SettingsState {
                 _ => {}
             }
 
-            // Volume Label & Backend Optimization Toggle Row
+            // Explorer Override Label & Backend Optimization Toggle Row
             let cy = add_row(t("edit.adv.row.vol_and_opt"), false, &mut cur_y);
-            set_edit(self.ed_label, 200, cy, 152, 28, false);
             let opt_title = match kind {
                 ProfileBackendKind::Sftp => Some(t("opt.sftp_low_spec")),
                 ProfileBackendKind::Ftp => Some(t("opt.ftp_cp949")),
@@ -2714,6 +2718,8 @@ impl SettingsState {
                 | ProfileBackendKind::OneDrive
                 | ProfileBackendKind::Dropbox => None,
             };
+            let label_box_w = if opt_title.is_some() { 226 } else { 540 };
+            set_edit(self.ed_label, 200, cy, label_box_w, 28, false);
             if let Some(title) = opt_title {
                 adv_opt_switch = Some((
                     title,
@@ -3482,12 +3488,18 @@ impl SettingsState {
                     scale_dpi(20, d),
                 );
                 if is_mounted {
-                    cv.draw_pill_badge(
+                    let (badge_bg, badge_bd) = if p.is_dark {
+                        (Color::rgb(52, 52, 52), Color::rgba(255, 255, 255, 38))
+                    } else {
+                        (Color::rgb(238, 240, 244), Color::rgba(0, 0, 0, 34))
+                    };
+                    cv.draw_card(badge_rc, scale_dpi(4, d) as f32, badge_bg, badge_bd);
+                    cv.draw_text(
                         badge_rc,
                         &drv_text,
-                        p.success_soft_bg,
-                        p.success_text,
                         self.fonts.caption_bold,
+                        p.text_primary,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 } else {
                     cv.draw_card(
@@ -3554,18 +3566,54 @@ impl SettingsState {
                     ),
                     MountState::Stopped => (ep_summary, p.text_muted),
                 };
-                cv.draw_text(
-                    rect(
-                        row.card_rc.left + scale_dpi(70, d),
-                        row.card_rc.top + scale_dpi(39, d),
-                        scale_dpi(sub_w, d),
-                        scale_dpi(20, d),
-                    ),
-                    &sub_line,
-                    self.fonts.caption,
-                    sub_col,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
+                let sub_left = row.card_rc.left + scale_dpi(70, d);
+                let sub_top = row.card_rc.top + scale_dpi(39, d);
+                let sub_h = scale_dpi(20, d);
+                let sub_w_px = scale_dpi(sub_w, d);
+                if let Some(rest_text) = sub_line.strip_prefix("● ") {
+                    let dot_col = match st {
+                        MountState::Mounted { .. } => {
+                            if sub_col == p.warning_text {
+                                p.warning
+                            } else if sub_col == p.accent_indicator {
+                                p.accent_indicator
+                            } else {
+                                p.success
+                            }
+                        }
+                        MountState::Connecting | MountState::Unmounting => p.warning,
+                        MountState::Error(_) => p.danger,
+                        MountState::Stopped => p.text_muted,
+                    };
+                    let dot_r = (scale_dpi(3, d).max(3) as f32) * 1.05;
+                    cv.fill_circle(
+                        (sub_left + scale_dpi(4, d)) as f32,
+                        (sub_top + sub_h / 2) as f32,
+                        dot_r,
+                        dot_col,
+                    );
+                    let txt_off = scale_dpi(12, d);
+                    cv.draw_text(
+                        rect(
+                            sub_left + txt_off,
+                            sub_top,
+                            (sub_w_px - txt_off).max(20),
+                            sub_h,
+                        ),
+                        rest_text,
+                        self.fonts.caption,
+                        sub_col,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    cv.draw_text(
+                        rect(sub_left, sub_top, sub_w_px, sub_h),
+                        &sub_line,
+                        self.fonts.caption,
+                        sub_col,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
 
                 // Inline Mini Volume Capacity Meter (1-vol horizontal bar or N-vol vertical column graph)
                 if let Some(ref rep) = vol_report {
@@ -3830,7 +3878,7 @@ impl SettingsState {
             plan.rc_back,
             ICON_BACK,
             t("common.back"),
-            ButtonStyle::Secondary,
+            ButtonStyle::Ghost,
             self.hovered == Some(HotSpot::EditBack),
             self.pressed == Some(HotSpot::EditBack),
             true,
@@ -3856,9 +3904,15 @@ impl SettingsState {
             title_fg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
+        let edit_icon_idx = if self.editing_profile.backend_kind == cur_kind {
+            icon_index_for_profile(&self.editing_profile)
+        } else {
+            icon_index_for_backend_kind(cur_kind)
+        };
+        cv.draw_protocol_tile(rect_dpi(304, 11, 20, 20, d), edit_icon_idx, p.is_dark);
         let (ptag, _, pbg, pfg) = backend_visual_spec(cur_kind, p.is_dark);
         cv.draw_pill_badge(
-            rect_dpi(306, 10, 92, 22, d),
+            rect_dpi(330, 10, 92, 22, d),
             ptag,
             pbg,
             pfg,
@@ -3923,7 +3977,7 @@ impl SettingsState {
                 dup_rc,
                 ICON_COPY,
                 t("common.duplicate"),
-                ButtonStyle::Secondary,
+                ButtonStyle::Ghost,
                 self.hovered == Some(HotSpot::EditDuplicate),
                 self.pressed == Some(HotSpot::EditDuplicate),
                 true,
@@ -4224,9 +4278,9 @@ impl SettingsState {
             if let Some((opt_title, toggle_rc, help_rc)) = plan.adv_opt_switch {
                 cv.draw_text(
                     rect(
-                        scale_dpi(368, d),
+                        scale_dpi(434, d),
                         toggle_rc.top - scale_dpi(4, d),
-                        scale_dpi(290, d),
+                        scale_dpi(224, d),
                         scale_dpi(28, d),
                     ),
                     opt_title,
@@ -5102,16 +5156,15 @@ impl SettingsState {
         current: usize,
         with_backend_badges: bool,
     ) -> Option<usize> {
-        let is_dark = self.palette.is_dark;
         let entries: Vec<PopupMenuEntry> = items
             .iter()
             .enumerate()
             .map(|(i, &label)| {
                 let mut item = PopupMenuEntry::item(100 + i, label).with_checked(i == current);
                 if with_backend_badges {
-                    let (_, glyph, bg, fg) =
-                        backend_visual_spec(index_to_backend_kind(i), is_dark);
-                    item = item.with_icon(glyph).with_badge(bg, fg);
+                    item = item.with_protocol_icon(icon_index_for_backend_kind(
+                        index_to_backend_kind(i),
+                    ));
                 }
                 item
             })
@@ -5861,7 +5914,6 @@ impl SettingsState {
         }
 
         let d = self.effective_dpi();
-        let is_dark = self.palette.is_dark;
         let plan = self.compute_edit_layout(is_new);
         let anchor_rc = plan
             .buttons
@@ -5878,7 +5930,6 @@ impl SettingsState {
 
         for (idx, svc) in found.iter().enumerate() {
             let target_kind = mdns_protocol_to_backend(svc.protocol);
-            let (_, glyph, bg, fg) = backend_visual_spec(target_kind, is_dark);
             let addr = format_mdns_addr_display(svc);
             let label = format!(
                 "{}   —   {} ({})",
@@ -5888,8 +5939,7 @@ impl SettingsState {
             );
             entries.push(
                 PopupMenuEntry::item(200 + idx, label)
-                    .with_icon(glyph)
-                    .with_badge(bg, fg),
+                    .with_protocol_icon(icon_index_for_backend_kind(target_kind)),
             );
         }
 
@@ -7455,6 +7505,7 @@ unsafe extern "system" fn secret_modal_proc(
                             let p = &st.palette;
                             let d = st.dpi;
                             cv.fill_rect(crc, p.bg_window);
+                            cv.draw_hline(0, crc.right, 0, p.border_divider);
                             cv.draw_text(
                                 rect_dpi(20, 14, 500, 44, d),
                                 &st.description,
@@ -7722,14 +7773,14 @@ fn volume_usage_fill_color(used_pct: f32, is_dark: bool, hovered: bool) -> Color
     if used_pct >= 90.0 {
         if is_dark {
             if hovered {
-                Color::rgb(255, 134, 134)
+                Color::rgb(238, 132, 140)
             } else {
-                Color::rgb(255, 107, 107)
+                Color::rgb(224, 108, 117)
             }
         } else if hovered {
-            Color::rgb(228, 72, 76)
+            Color::rgb(220, 96, 106)
         } else {
-            Color::rgb(209, 52, 56)
+            Color::rgb(204, 78, 88)
         }
     } else if used_pct >= 80.0 {
         if is_dark {
@@ -7833,10 +7884,10 @@ fn draw_inline_volume_widget(
         let bar_y = (widget_rc.top + scale_dpi(23, d)) as f32;
         let bar_h = scale_dpi(6, d).max(4) as f32;
         let bar_r = bar_h * 0.5;
-        let track_col = if p.is_dark {
-            Color::rgba(255, 255, 255, 26)
+        let (track_col, track_bd) = if p.is_dark {
+            (Color::rgba(255, 255, 255, 48), Color::rgba(255, 255, 255, 28))
         } else {
-            Color::rgba(0, 0, 0, 22)
+            (Color::rgba(0, 0, 0, 36), Color::rgba(0, 0, 0, 22))
         };
         cv.fill_round_rect_f(
             inner_left as f32,
@@ -7845,6 +7896,15 @@ fn draw_inline_volume_widget(
             bar_h,
             bar_r,
             track_col,
+        );
+        cv.stroke_round_rect_f(
+            inner_left as f32 + 0.5,
+            bar_y + 0.5,
+            (inner_w as f32 - 1.0).max(1.0),
+            (bar_h - 1.0).max(1.0),
+            (bar_r - 0.5).max(0.5),
+            track_bd,
+            1.0,
         );
         if used > 0 {
             let min_fill = scale_dpi(4, d).max(3) as f32;
@@ -7934,9 +7994,9 @@ fn draw_inline_volume_widget(
         let bh = (bar_rc.bottom - bar_rc.top) as f32;
 
         let track_col = if p.is_dark {
-            Color::rgba(255, 255, 255, if is_bar_hov { 38 } else { 22 })
+            Color::rgba(255, 255, 255, if is_bar_hov { 48 } else { 32 })
         } else {
-            Color::rgba(0, 0, 0, if is_bar_hov { 30 } else { 18 })
+            Color::rgba(0, 0, 0, if is_bar_hov { 38 } else { 26 })
         };
         cv.fill_round_rect_f(bx, by, bw, bh, bar_r, track_col);
 
@@ -8225,7 +8285,7 @@ mod tests {
                 check_text_fits(&tag, rect_dpi(146, 0, 156, TITLEBAR_H, d), t("edit.title_new"), st.fonts.section, 2);
                 check_text_fits(&tag, rect_dpi(146, 0, 156, TITLEBAR_H, d), t("edit.title_existing"), st.fonts.section, 2);
                 let (ptag, _, _, _) = backend_visual_spec(kind, false);
-                check_text_fits(&tag, rect_dpi(306, 10, 92, 22, d), ptag, st.fonts.caption_bold, 6);
+                check_text_fits(&tag, rect_dpi(330, 10, 92, 22, d), ptag, st.fonts.caption_bold, 6);
 
                 for lbl in &plan.row_labels {
                     check_text_fits(&tag, lbl.rc, lbl.text, st.fonts.body, 4);
@@ -8239,7 +8299,8 @@ mod tests {
                     }
                 }
                 if let Some((opt_title, _, _)) = plan.adv_opt_switch {
-                    check_text_fits(&tag, rect_dpi(368, 0, 290, 28, d), opt_title, st.fonts.body, 4);
+                    check_text_fits(&tag, rect_dpi(434, 0, 224, 28, d), opt_title, st.fonts.body, 4);
+                    check_text_fits(&tag, rect_dpi(200, 0, 226, 28, d), t("hint.explorer_label"), st.fonts.body, 18);
                 }
                 for &(inline_tag, tag_rc) in &plan.adv_inline_tags {
                     check_text_fits(&tag, tag_rc, inline_tag, st.fonts.caption, 2);
@@ -8384,7 +8445,7 @@ mod tests {
                     "Home Synology NAS"
                 }),
                 drive_letter: String::from("Z:"),
-                volume_label: String::from("HomeNAS"),
+                volume_label: String::new(),
                 backend_kind: ProfileBackendKind::Sftp,
                 sftp_host: String::from("192.168.1.10"),
                 sftp_port: 22,
@@ -8515,6 +8576,11 @@ mod tests {
                         } else {
                             st.palette.text_primary
                         },
+                    )
+                } else if ep.hwnd == st.ed_label {
+                    (
+                        String::from(t("hint.explorer_label")),
+                        st.palette.text_muted,
                     )
                 } else if ep.hwnd == st.ed_hostkey_val {
                     (
@@ -9361,11 +9427,8 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &lbl)| {
-                    let (_, glyph, bg, fg) =
-                        backend_visual_spec(index_to_backend_kind(i), true);
                     PopupMenuEntry::item(100 + i, lbl)
-                        .with_icon(glyph)
-                        .with_badge(bg, fg)
+                        .with_protocol_icon(icon_index_for_backend_kind(index_to_backend_kind(i)))
                         .with_checked(i == 0)
                 })
                 .collect();

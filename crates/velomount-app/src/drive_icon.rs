@@ -88,34 +88,33 @@ fn profile_looks_like_mega(prof: &DriveProfile) -> bool {
     }
 }
 
-/// Resolves the 0-based embedded `.ico` resource index for `prof` (`1..=12`, matching `build.rs`).
-/// Automatically applies the MEGA Crimson Red drive icon when a WebDAV (`MEGAcmd`) or S3 (`MEGA S4`)
-/// profile targets MEGA.
-pub fn icon_index_for_profile(prof: &DriveProfile) -> i32 {
-    match prof.backend_kind {
+/// Resolves the default 0-based embedded `.ico` resource index for a backend protocol kind
+/// (`1..=12`, matching `build.rs` and `FluentCanvas::draw_protocol_tile`).
+pub fn icon_index_for_backend_kind(kind: ProfileBackendKind) -> i32 {
+    match kind {
         ProfileBackendKind::GoogleDrive => ICON_IDX_GDRIVE,
         ProfileBackendKind::OneDrive => ICON_IDX_ONEDRIVE,
         ProfileBackendKind::Dropbox => ICON_IDX_DROPBOX,
-        ProfileBackendKind::WebDav => {
-            if profile_looks_like_mega(prof) {
-                ICON_IDX_MEGA
-            } else {
-                ICON_IDX_WEBDAV
-            }
-        }
-        ProfileBackendKind::S3 => {
-            if profile_looks_like_mega(prof) {
-                ICON_IDX_MEGA
-            } else {
-                ICON_IDX_S3
-            }
-        }
+        ProfileBackendKind::WebDav => ICON_IDX_WEBDAV,
+        ProfileBackendKind::S3 => ICON_IDX_S3,
         ProfileBackendKind::Sftp => ICON_IDX_SFTP,
         ProfileBackendKind::Smb => ICON_IDX_SMB,
         ProfileBackendKind::Nfs => ICON_IDX_NFS,
         ProfileBackendKind::Ftp => ICON_IDX_FTP,
         ProfileBackendKind::HttpDir => ICON_IDX_HTTP,
         ProfileBackendKind::LocalFolder => ICON_IDX_LOCAL,
+    }
+}
+
+/// Resolves the 0-based embedded `.ico` resource index for `prof` (`1..=12`, matching `build.rs`).
+/// Automatically applies the MEGA Crimson Red drive icon when a WebDAV (`MEGAcmd`) or S3 (`MEGA S4`)
+/// profile targets MEGA.
+pub fn icon_index_for_profile(prof: &DriveProfile) -> i32 {
+    match prof.backend_kind {
+        ProfileBackendKind::WebDav | ProfileBackendKind::S3 if profile_looks_like_mega(prof) => {
+            ICON_IDX_MEGA
+        }
+        kind => icon_index_for_backend_kind(kind),
     }
 }
 
