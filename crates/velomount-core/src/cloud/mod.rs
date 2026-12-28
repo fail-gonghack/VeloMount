@@ -16,6 +16,8 @@
 
 pub mod dropbox;
 pub mod http_transport;
+#[cfg(windows)]
+pub(crate) mod megacmd_quota;
 pub mod oauth;
 pub mod onedrive;
 pub(crate) mod webdav_lock;
@@ -334,7 +336,10 @@ pub struct CloudBackend {
     webdav_client: Option<Arc<WebDavDavClient>>,
     /// Companion Google Drive API v3 `storageQuota` client (omitted for Shared Drives).
     gdrive_quota: Option<Arc<GoogleDriveQuotaClient>>,
-    space_cache: Mutex<Option<(Instant, VolumeSpaceReport)>>,
+    /// Windows-only fail-closed local MEGAcmd Named Pipe quota fallback for loopback WebDAV mounts.
+    #[cfg(windows)]
+    megacmd_quota: Option<Arc<megacmd_quota::MegaCmdQuotaClient>>,
+    space_cache: Mutex<Option<(Instant, Duration, VolumeSpaceReport)>>,
 }
 
 impl CloudBackend {
@@ -345,16 +350,16 @@ impl CloudBackend {
 
         let root = normalize_base_root(&config.root)?;
         let root_is_slash = root == "/";
-        let (base_op, is_object_store, scheme_name, tls_peer_slot, webdav_client, gdrive_quota) =
-            build_operator(
-                &config.provider,
-                &root,
-                &config.tls_policy,
-                config.operation_timeout,
-                config.io_timeout,
-            )?;
+        let built = build_operator(
+            &config.provider,
+            &root,
+            &config.tls_policy,
+            config.operation_timeout,
+            config.io_timeout,
+        )?;
 
-        let op = base_op
+        let op = built
+            .op
             .layer(
                 TimeoutLayer::new()
                     .with_timeout(config.operation_timeout)
@@ -376,12 +381,14 @@ impl CloudBackend {
         let backend = Self {
             op,
             rt,
-            is_object_store,
+            is_object_store: built.is_object_store,
             root_is_slash,
-            scheme_name,
-            tls_peer_slot,
-            webdav_client,
-            gdrive_quota,
+            scheme_name: built.scheme_name,
+            tls_peer_slot: built.tls_peer_slot,
+            webdav_client: built.webdav_client,
+            gdrive_quota: built.gdrive_quota,
+            #[cfg(windows)]
+            megacmd_quota: built.megacmd_quota,
             space_cache: Mutex::new(None),
         };
 
@@ -423,8 +430,19 @@ impl CloudBackend {
             tls_peer_slot: None,
             webdav_client: None,
             gdrive_quota: None,
+            #[cfg(windows)]
+            megacmd_quota: None,
             space_cache: Mutex::new(None),
         })
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn set_megacmd_quota_for_test(
+        &mut self,
+        client: Option<Arc<megacmd_quota::MegaCmdQuotaClient>>,
+    ) {
+        self.megacmd_quota = client;
+        self.invalidate_space_cache();
     }
 
     pub fn scheme(&self) -> &'static str {
@@ -702,63 +720,100 @@ impl StorageBackend for CloudBackend {
     }
 
     fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
-        let ttl = if self.gdrive_quota.is_some() {
-            GDRIVE_SPACE_CACHE_TTL
-        } else {
-            SPACE_CACHE_TTL
-        };
-
         {
             let guard = self.space_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ts, ref report)) = *guard {
+            if let Some((ts, ttl, ref report)) = *guard {
                 if ts.elapsed() < ttl {
                     return Ok(report.clone());
                 }
             }
         }
 
-        let report = if let Some(ref dav) = self.webdav_client {
-            self.rt
-                .block_on(dav.query_volume_space_report(self.root_is_slash))
-                .unwrap_or_else(|_| VolumeSpaceReport {
-                    summary: BackendSpace::default(),
-                    volumes: Vec::new(),
-                })
-        } else if let Some(ref gq) = self.gdrive_quota {
-            let sp = self
-                .rt
-                .block_on(gq.query_space())
-                .unwrap_or_else(|_| BackendSpace::default());
-            let default_sp = BackendSpace::default();
-            if sp == default_sp {
-                VolumeSpaceReport {
-                    summary: default_sp,
-                    volumes: Vec::new(),
-                }
-            } else {
-                VolumeSpaceReport {
-                    summary: sp,
-                    volumes: vec![VolumeSpaceEntry {
-                        paths: vec![String::from("/")],
-                        total_bytes: sp.total_bytes,
-                        free_bytes: sp.free_bytes,
-                    }],
-                }
-            }
-        } else {
-            VolumeSpaceReport {
-                summary: BackendSpace::default(),
-                volumes: Vec::new(),
-            }
-        };
+        let (report, cache_ttl): (VolumeSpaceReport, Option<Duration>) =
+            if let Some(ref dav) = self.webdav_client {
+                let dav_report = self
+                    .rt
+                    .block_on(dav.query_volume_space_report(self.root_is_slash))
+                    .unwrap_or_else(|_| VolumeSpaceReport {
+                        summary: BackendSpace::default(),
+                        volumes: Vec::new(),
+                    });
 
-        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((Instant::now(), report.clone()));
+                #[cfg(windows)]
+                {
+                    if dav_report.volumes.is_empty() {
+                        if let Some(ref mq) = self.megacmd_quota {
+                            match mq.query_volume_space_report(self.rt.handle()) {
+                                megacmd_quota::MegaQuotaLookup::Fresh(mega_report) => {
+                                    (mega_report, Some(mq.fresh_ttl()))
+                                }
+                                megacmd_quota::MegaQuotaLookup::StaleRefreshing(stale_report) => {
+                                    // Return stale report immediately without caching it in
+                                    // `space_cache` so the next caller picks up the refreshed
+                                    // entry as soon as the background SWR task completes.
+                                    (stale_report, None)
+                                }
+                                megacmd_quota::MegaQuotaLookup::Unavailable => {
+                                    (dav_report, Some(SPACE_CACHE_TTL))
+                                }
+                            }
+                        } else {
+                            (dav_report, Some(SPACE_CACHE_TTL))
+                        }
+                    } else {
+                        (dav_report, Some(SPACE_CACHE_TTL))
+                    }
+                }
+
+                #[cfg(not(windows))]
+                {
+                    (dav_report, Some(SPACE_CACHE_TTL))
+                }
+            } else if let Some(ref gq) = self.gdrive_quota {
+                let sp = self
+                    .rt
+                    .block_on(gq.query_space())
+                    .unwrap_or_else(|_| BackendSpace::default());
+                let default_sp = BackendSpace::default();
+                let rep = if sp == default_sp {
+                    VolumeSpaceReport {
+                        summary: default_sp,
+                        volumes: Vec::new(),
+                    }
+                } else {
+                    VolumeSpaceReport {
+                        summary: sp,
+                        volumes: vec![VolumeSpaceEntry {
+                            paths: vec![String::from("/")],
+                            total_bytes: sp.total_bytes,
+                            free_bytes: sp.free_bytes,
+                        }],
+                    }
+                };
+                (rep, Some(GDRIVE_SPACE_CACHE_TTL))
+            } else {
+                (
+                    VolumeSpaceReport {
+                        summary: BackendSpace::default(),
+                        volumes: Vec::new(),
+                    },
+                    Some(SPACE_CACHE_TTL),
+                )
+            };
+
+        if let Some(ttl) = cache_ttl {
+            *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), ttl, report.clone()));
+        }
         Ok(report)
     }
 
     fn invalidate_space_cache(&self) {
         *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(windows)]
+        if let Some(ref mq) = self.megacmd_quota {
+            mq.invalidate();
+        }
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
@@ -1150,21 +1205,24 @@ impl StorageBackend for CloudBackend {
     }
 }
 
-#[allow(clippy::type_complexity)]
+struct BuiltOperator {
+    op: Operator,
+    is_object_store: bool,
+    scheme_name: &'static str,
+    tls_peer_slot: Option<Arc<TlsPeerFingerprintSlot>>,
+    webdav_client: Option<Arc<WebDavDavClient>>,
+    gdrive_quota: Option<Arc<GoogleDriveQuotaClient>>,
+    #[cfg(windows)]
+    megacmd_quota: Option<Arc<megacmd_quota::MegaCmdQuotaClient>>,
+}
+
 fn build_operator(
     provider: &CloudProvider,
     root: &str,
     tls_policy: &TlsCertPolicy,
     op_timeout: Duration,
     io_timeout: Duration,
-) -> BackendResult<(
-    Operator,
-    bool,
-    &'static str,
-    Option<Arc<TlsPeerFingerprintSlot>>,
-    Option<Arc<WebDavDavClient>>,
-    Option<Arc<GoogleDriveQuotaClient>>,
-)> {
+) -> BackendResult<BuiltOperator> {
     match provider {
         CloudProvider::WebDav {
             endpoint,
@@ -1206,14 +1264,18 @@ fn build_operator(
                 op_timeout,
                 io_timeout,
             )?;
-            Ok((
-                op.with_context(ctx),
-                false,
-                "webdav",
-                Some(slot),
-                Some(Arc::new(dav_client)),
-                None,
-            ))
+            #[cfg(windows)]
+            let megacmd_quota = megacmd_quota::MegaCmdQuotaClient::new_for_endpoint(&ep);
+            Ok(BuiltOperator {
+                op: op.with_context(ctx),
+                is_object_store: false,
+                scheme_name: "webdav",
+                tls_peer_slot: Some(slot),
+                webdav_client: Some(Arc::new(dav_client)),
+                gdrive_quota: None,
+                #[cfg(windows)]
+                megacmd_quota,
+            })
         }
         CloudProvider::S3 {
             endpoint,
@@ -1274,9 +1336,27 @@ fn build_operator(
             if let Some(ep) = custom_ep_for_tls {
                 let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, None)?;
                 let ctx = op.base_context().clone().with_http_transport(transporter);
-                Ok((op.with_context(ctx), true, "s3", Some(slot), None, None))
+                Ok(BuiltOperator {
+                    op: op.with_context(ctx),
+                    is_object_store: true,
+                    scheme_name: "s3",
+                    tls_peer_slot: Some(slot),
+                    webdav_client: None,
+                    gdrive_quota: None,
+                    #[cfg(windows)]
+                    megacmd_quota: None,
+                })
             } else {
-                Ok((op, true, "s3", None, None, None))
+                Ok(BuiltOperator {
+                    op,
+                    is_object_store: true,
+                    scheme_name: "s3",
+                    tls_peer_slot: None,
+                    webdav_client: None,
+                    gdrive_quota: None,
+                    #[cfg(windows)]
+                    megacmd_quota: None,
+                })
             }
         }
         CloudProvider::GoogleDrive {
@@ -1333,7 +1413,16 @@ fn build_operator(
                 .ok()
                 .map(Arc::new)
             };
-            Ok((op, false, "gdrive", None, None, gdrive_quota))
+            Ok(BuiltOperator {
+                op,
+                is_object_store: false,
+                scheme_name: "gdrive",
+                tls_peer_slot: None,
+                webdav_client: None,
+                gdrive_quota,
+                #[cfg(windows)]
+                megacmd_quota: None,
+            })
         }
     }
 }
@@ -1464,6 +1553,8 @@ mod tests {
         dirs: std::collections::BTreeSet<String>,
         range_requests: usize,
         auth_failures: usize,
+        /// Optional RFC 4331 `(quota_used_bytes, quota_available_bytes)` returned on root PROPFIND.
+        rfc4331_quota: Option<(u64, u64)>,
     }
 
     async fn spawn_mock_webdav_server(
@@ -1709,9 +1800,21 @@ mod tests {
                 bytes.len()
             ));
         } else if st.dirs.contains(&dir_key) {
+            let quota_xml = if dir_key == "/" {
+                if let Some((used, avail)) = st.rfc4331_quota {
+                    format!(
+                        "<D:quota-used-bytes>{used}</D:quota-used-bytes>\
+                         <D:quota-available-bytes>{avail}</D:quota-available-bytes>"
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             items.push_str(&format!(
                 "<D:response><D:href>{dir_key}</D:href><D:propstat><D:prop>\
-                 <D:resourcetype><D:collection/></D:resourcetype>\
+                 <D:resourcetype><D:collection/></D:resourcetype>{quota_xml}\
                  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
             ));
             if depth != "0" {
@@ -1960,7 +2063,7 @@ mod tests {
         ensure_cloud_runtime_initialized();
 
         // S3 builds cleanly with explicit credentials & R2/MinIO endpoint
-        let (s3_op, is_obj, scheme, _, _, s3_quota) = build_operator(
+        let s3_built = build_operator(
             &CloudProvider::S3 {
                 endpoint: Some("http://127.0.0.1:9000".into()),
                 bucket: "media-bucket".into(),
@@ -1975,13 +2078,15 @@ mod tests {
             Duration::from_secs(60),
         )
         .unwrap();
-        assert!(is_obj);
-        assert_eq!(scheme, "s3");
-        assert_eq!(s3_op.info().name(), "media-bucket");
-        assert!(s3_quota.is_none());
+        assert!(s3_built.is_object_store);
+        assert_eq!(s3_built.scheme_name, "s3");
+        assert_eq!(s3_built.op.info().name(), "media-bucket");
+        assert!(s3_built.gdrive_quota.is_none());
+        #[cfg(windows)]
+        assert!(s3_built.megacmd_quota.is_none());
 
         // Google Drive builds cleanly with either access_token or refresh_token (never failing mutual-exclusion)
-        let (_, _, gd_scheme, _, _, gd_quota) = build_operator(
+        let gd_built = build_operator(
             &CloudProvider::GoogleDrive {
                 access_token: Some(SecretString::new("ya29.dummy")),
                 refresh_token: Some(SecretString::new("1//refresh-wins")),
@@ -1995,8 +2100,47 @@ mod tests {
             Duration::from_secs(60),
         )
         .unwrap();
-        assert_eq!(gd_scheme, "gdrive");
-        assert!(gd_quota.is_some());
+        assert_eq!(gd_built.scheme_name, "gdrive");
+        assert!(gd_built.gdrive_quota.is_some());
+        #[cfg(windows)]
+        assert!(gd_built.megacmd_quota.is_none());
+
+        // Non-loopback WebDAV MUST NOT enable MEGAcmd quota client; loopback WebDAV enables it
+        let remote_dav = build_operator(
+            &CloudProvider::WebDav {
+                endpoint: "https://dav.example.com/remote.php/dav".into(),
+                username: None,
+                password: None,
+                token: None,
+                disable_depth_infinity: true,
+            },
+            "/",
+            &TlsCertPolicy::SystemRoots,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        assert!(remote_dav.megacmd_quota.is_none());
+
+        let local_dav = build_operator(
+            &CloudProvider::WebDav {
+                endpoint: "http://127.0.0.1:4443/AbCdEf12/Cloud%20Drive".into(),
+                username: None,
+                password: None,
+                token: None,
+                disable_depth_infinity: true,
+            },
+            "/",
+            &TlsCertPolicy::SystemRoots,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        if std::env::var("USERNAME").is_ok_and(|u| !u.is_empty()) {
+            assert!(local_dav.megacmd_quota.is_some());
+        }
 
         // Empty bucket rejected for S3
         assert!(matches!(
@@ -2477,5 +2621,222 @@ mod tests {
             assert_eq!(sp.total_bytes, 100 * 1024 * 1024 * 1024);
             assert_eq!(sp.free_bytes, 80 * 1024 * 1024 * 1024);
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn webdav_rfc4331_quota_takes_strict_precedence_over_megacmd_pipe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::cloud::megacmd_quota::test_helpers::{
+            encode_mock_pipe_response, spawn_mock_megacmd_pipe_server, unique_test_pipe_name,
+            MockPipeAction,
+        };
+        use crate::cloud::megacmd_quota::MegaCmdQuotaClient;
+
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (endpoint, store) = server_rt.block_on(spawn_mock_webdav_server(
+            "Basic YWxpY2U6c2VjcmV0MTIz".to_string(),
+        ));
+        let rfc_used = 100u64 * 1024 * 1024 * 1024;
+        let rfc_avail = 400u64 * 1024 * 1024 * 1024;
+        store.lock().unwrap().rfc4331_quota = Some((rfc_used, rfc_avail));
+
+        let pipe_name = unique_test_pipe_name("rfc4331_wins");
+        let pipe_connects = Arc::new(AtomicUsize::new(0));
+        let connects_bg = Arc::clone(&pipe_connects);
+        let ep_for_pipe = endpoint.clone();
+        let pipe_srv =
+            spawn_mock_megacmd_pipe_server(server_rt.handle(), pipe_name.clone(), move |cmd| {
+                connects_bg.fetch_add(1, Ordering::SeqCst);
+                match cmd.as_str() {
+                    "webdav" => {
+                        let out = format!("WEBDAV SERVED LOCATIONS:\n/: {ep_for_pipe}\n");
+                        MockPipeAction::RespondRaw(encode_mock_pipe_response(
+                            &[out.as_bytes()],
+                            &[],
+                            0,
+                            b"\0",
+                        ))
+                    }
+                    "df" => MockPipeAction::RespondRaw(encode_mock_pipe_response(
+                        &[b"USED STORAGE: 10737418240 20.00% of 53687091200\n"],
+                        &[],
+                        0,
+                        b"\0",
+                    )),
+                    _ => MockPipeAction::RespondRaw(encode_mock_pipe_response(&[], &[], -51, b"\0")),
+                }
+            });
+
+        let cfg = CloudConfig::new(CloudProvider::WebDav {
+            endpoint: endpoint.clone(),
+            username: Some("alice".into()),
+            password: Some(SecretString::new("secret123")),
+            token: None,
+            disable_depth_infinity: true,
+        });
+        let mut backend = CloudBackend::connect(cfg).unwrap();
+        let test_mq = MegaCmdQuotaClient::with_test_config(
+            pipe_name.clone(),
+            &endpoint,
+            Duration::from_secs(180),
+            Duration::from_secs(45),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        backend.set_megacmd_quota_for_test(Some(test_mq));
+
+        let report = backend.volume_space_report().unwrap();
+        assert_eq!(report.summary.total_bytes, rfc_used + rfc_avail);
+        assert_eq!(report.summary.free_bytes, rfc_avail);
+        assert_eq!(report.volumes.len(), 1);
+        assert_eq!(
+            pipe_connects.load(Ordering::SeqCst),
+            0,
+            "MEGAcmd named pipe MUST NOT be contacted when RFC 4331 WebDAV quota succeeds"
+        );
+
+        pipe_srv.abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn webdav_without_rfc4331_falls_back_to_megacmd_pipe_and_invalidate_refreshes() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use crate::cloud::megacmd_quota::test_helpers::{
+            encode_mock_pipe_response, spawn_mock_megacmd_pipe_server, unique_test_pipe_name,
+            MockPipeAction,
+        };
+        use crate::cloud::megacmd_quota::MegaCmdQuotaClient;
+
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (endpoint, _store) = server_rt.block_on(spawn_mock_webdav_server(
+            "Basic YWxpY2U6c2VjcmV0MTIz".to_string(),
+        ));
+
+        let pipe_name = unique_test_pipe_name("fallback_refresh");
+        let mega_total = 50u64 * 1024 * 1024 * 1024;
+        let used_v1 = 10u64 * 1024 * 1024 * 1024;
+        let used_v2 = 22u64 * 1024 * 1024 * 1024;
+        let current_used = Arc::new(AtomicU64::new(used_v1));
+        let df_calls = Arc::new(AtomicUsize::new(0));
+
+        let used_bg = Arc::clone(&current_used);
+        let calls_bg = Arc::clone(&df_calls);
+        let ep_for_pipe = endpoint.clone();
+        let pipe_srv =
+            spawn_mock_megacmd_pipe_server(server_rt.handle(), pipe_name.clone(), move |cmd| {
+                match cmd.as_str() {
+                    "webdav" => {
+                        let out = format!("WEBDAV SERVED LOCATIONS:\n/: {ep_for_pipe}/\n");
+                        MockPipeAction::RespondRaw(encode_mock_pipe_response(
+                            &[out.as_bytes()],
+                            &[],
+                            0,
+                            b"\0",
+                        ))
+                    }
+                    "df" => {
+                        calls_bg.fetch_add(1, Ordering::SeqCst);
+                        let u = used_bg.load(Ordering::SeqCst);
+                        let out = format!("USED STORAGE: {u} 20.00% of {mega_total}\n");
+                        MockPipeAction::RespondRaw(encode_mock_pipe_response(
+                            &[out.as_bytes()],
+                            &[],
+                            0,
+                            b"\0",
+                        ))
+                    }
+                    _ => MockPipeAction::RespondRaw(encode_mock_pipe_response(&[], &[], -51, b"\0")),
+                }
+            });
+
+        let cfg = CloudConfig::new(CloudProvider::WebDav {
+            endpoint: endpoint.clone(),
+            username: Some("alice".into()),
+            password: Some(SecretString::new("secret123")),
+            token: None,
+            disable_depth_infinity: true,
+        });
+        let mut backend = CloudBackend::connect(cfg).unwrap();
+        let test_mq = MegaCmdQuotaClient::with_test_config(
+            pipe_name.clone(),
+            &endpoint,
+            Duration::from_secs(180),
+            Duration::from_secs(45),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        backend.set_megacmd_quota_for_test(Some(test_mq));
+
+        // Initial query falls back to MEGAcmd pipe and returns V1 capacity
+        let rep1 = backend.volume_space_report().unwrap();
+        assert_eq!(rep1.summary.total_bytes, mega_total);
+        assert_eq!(rep1.summary.free_bytes, mega_total - used_v1);
+        assert_eq!(rep1.volumes.len(), 1);
+        assert_eq!(rep1.volumes[0].paths, vec!["/"]);
+        assert_eq!(df_calls.load(Ordering::SeqCst), 1);
+
+        // Update mock quota to V2; cached call still returns V1 with 0 extra pipe calls
+        current_used.store(used_v2, Ordering::SeqCst);
+        let rep_cached = backend.volume_space_report().unwrap();
+        assert_eq!(rep_cached.summary.free_bytes, mega_total - used_v1);
+        assert_eq!(df_calls.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation clears both CloudBackend space_cache and MegaCmdQuotaClient cache
+        backend.invalidate_space_cache();
+        let rep2 = backend.volume_space_report().unwrap();
+        assert_eq!(rep2.summary.total_bytes, mega_total);
+        assert_eq!(rep2.summary.free_bytes, mega_total - used_v2);
+        assert_eq!(rep2.volumes.len(), 1);
+        assert_eq!(df_calls.load(Ordering::SeqCst), 2);
+
+        // Verify StaleRefreshing is NOT re-cached in CloudBackend::space_cache:
+        // once background SWR finishes, the next call immediately observes V3.
+        let used_v3 = 31u64 * 1024 * 1024 * 1024;
+        let short_mq = MegaCmdQuotaClient::with_test_config(
+            pipe_name,
+            &endpoint,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        backend.set_megacmd_quota_for_test(Some(short_mq));
+        let rep_v2_fresh = backend.volume_space_report().unwrap();
+        assert_eq!(rep_v2_fresh.summary.free_bytes, mega_total - used_v2);
+
+        current_used.store(used_v3, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(130));
+        // Triggers StaleRefreshing (returns V2 immediately without caching for 100ms)
+        let rep_stale = backend.volume_space_report().unwrap();
+        assert_eq!(rep_stale.summary.free_bytes, mega_total - used_v2);
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_v3 = false;
+        while Instant::now() < wait_deadline {
+            let r = backend.volume_space_report().unwrap();
+            if r.summary.free_bytes == mega_total - used_v3 {
+                saw_v3 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_v3,
+            "CloudBackend::space_cache must not suppress post-SWR fresh quota update"
+        );
+
+        pipe_srv.abort();
     }
 }

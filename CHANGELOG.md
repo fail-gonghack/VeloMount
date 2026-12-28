@@ -5,6 +5,23 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [Unreleased]
+
+### Added / 주요 기능 추가
+- **Local `MEGAcmd` Real Capacity Reporting for Loopback WebDAV Mounts ([#6](https://github.com/fail-gonghack/VeloMount/issues/6)):**
+  - Automatically reports exact MEGA total and free space in both Windows File Explorer ("This PC") and the VeloMount Dashboard when mounting a local `MEGAcmd` WebDAV endpoint (`127.0.0.1` / `localhost` / `[::1]`) — with zero child-process spawning, zero credential re-entry, zero `unsafe` code, and zero added external crates.
+  - Preserves strict RFC 4331 WebDAV quota precedence, verifies exact normalized URL matching against active `MEGAcmd` WebDAV locations over the local Windows Named Pipe before querying byte-exact `df` usage, uses 180s caching + 45s negative caching + Singleflight Stale-While-Revalidate (`2.3 MiB` resident tray RAM unchanged), and cleanly falls back to `1.00 PB` when `MEGAcmd` is stopped or accessed remotely.
+  - Also displays detected volume capacity inside the pre-mount **Test Connection** dialog for WebDAV (including local MEGA) and Google Drive profiles, and documents the behavior in `docs/cloud-drive-setup*.md`.
+- **Tri-State Notification Toggle, Unified 12 Brand Drive Icons & Custom Explorer Drive Labels (`MountPoints2`):**
+  - Added a 3-state notification toggle (`All` / `Errors Only` / `Off`), unified 12 crisp brand drive icons (including automatic MEGA icon detection) across Dashboard, protocol popup menus, and File Explorer, plus a custom Explorer drive label field (`MountPoints2`) and unified sub-window captions/titlebar polish.
+- **로컬 `MEGAcmd` WebDAV 실제 MEGA 용량 자동 표시 ([#6](https://github.com/fail-gonghack/VeloMount/issues/6)):**
+  - 로컬 `MEGAcmd` WebDAV(`127.0.0.1` / `localhost` / `[::1]`) 마운트 시 외부 프로그램 실행·비밀번호 재입력·`unsafe`·외부 크레이트 추가 없이 로컬 Windows Named Pipe로 현재 서비스 중인 URL 일치 여부를 검증한 뒤 바이트 단위 실제 MEGA 총 용량·여유 공간을 Windows 탐색기('내 PC')와 VeloMount 대시보드, 그리고 `[연결 테스트]` 창에 자동 표시합니다.
+  - 표준 RFC 4331 WebDAV 용량 속성을 항상 최우선 채택하며, 180초 캐시 + 45초 네거티브 캐시 + Singleflight Stale-While-Revalidate로 탐색기 지연과 상주 메모리 증가를 차단(`2.3 MiB` 유지)하고 원격 호스트 `MEGAcmd` 또는 미실행 시 `1.00 PB`로 안전 폴백합니다.
+- **3단계 알림 토글, 12종 브랜드 드라이브 아이콘 통합 및 탐색기 드라이브 이름 설정 (`MountPoints2`):**
+  - 트레이 알림 3단계(`전체` / `오류만` / `끄기`), 대시보드·프로토콜 팝업·탐색기 전반의 12종 브랜드 아이콘 통합(MEGA 자동 감지 포함), 탐색기 표시 이름(볼륨 레이블) 입력칸 및 편집/서브 창 타이틀바 UI 정돈을 적용했습니다.
+
+---
+
 ## [v0.1.7] - 2026-12-28
 
 ### Added / 주요 기능 추가

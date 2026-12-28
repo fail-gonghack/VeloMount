@@ -3336,7 +3336,11 @@ pub fn test_profile_connection_detailed(
                     &[("root", remote_root)],
                 )));
             }
-            let _ = backend.space_info();
+            let space_detail = backend
+                .volume_space_report()
+                .ok()
+                .map(|r| format_volume_space_for_conn_dialog(&r))
+                .unwrap_or_default();
             let tls_fp = backend
                 .peer_tls_sha256()
                 .map(|fp| format!(", TLS: {fp}"))
@@ -3353,14 +3357,18 @@ pub fn test_profile_connection_detailed(
                         ("tls", tls_fp.as_str()),
                     ],
                 ),
-                dialog_body: tf(
-                    "conn.cloud_dialog",
-                    &[
-                        ("proto", spec.display_name),
-                        ("target", spec.target_desc.as_str()),
-                        ("root", remote_root),
-                        ("ms", ms.as_str()),
-                    ],
+                dialog_body: format!(
+                    "{}{}",
+                    tf(
+                        "conn.cloud_dialog",
+                        &[
+                            ("proto", spec.display_name),
+                            ("target", spec.target_desc.as_str()),
+                            ("root", remote_root),
+                            ("ms", ms.as_str()),
+                        ],
+                    ),
+                    space_detail
                 ),
             })
         }

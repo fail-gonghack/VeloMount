@@ -101,6 +101,8 @@ Because MEGA uses client-side end-to-end encryption (E2EE), VeloMount connects c
    ```
 2. Copy the local WebDAV URL printed by MEGAcmd *(e.g. `http://127.0.0.1:4443/...`)*.
 3. In VeloMount, click **`+ Add Drive`** → select **`WebDAV`**, paste that URL into **`WebDAV URL`** (leave username/password blank), and click **`[Save & Connect]`**.
+   - **Automatic Real Storage Capacity Display:** Even though `MEGAcmd`'s built-in WebDAV server does not expose RFC 4331 quota properties, when running `MEGAcmd` locally on Windows (`127.0.0.1` / `localhost` / `[::1]`), VeloMount verifies the exact served URL over the local `MEGAcmd` Named Pipe IPC — without spawning child processes or asking for your MEGA password — and automatically displays your **real MEGA total and free space in both File Explorer ("This PC") and the VeloMount Dashboard**.
+   - *(Limitation: Mounting a **remote-host `MEGAcmd`** WebDAV server over LAN/WAN, or when local `MEGAcmd` is stopped, cleanly falls back to the virtual `1.00 PB` capacity without affecting browsing.)*
 
 ### Option B. MEGA S4 Object Storage (via `S3-Compatible Storage`)
 1. In your MEGA web dashboard under **`Object Storage → Keys`**, generate an **Access Key** and **Secret Key** and note your regional S4 endpoint *(e.g. `https://s3.g.s4.mega.io`)*.
