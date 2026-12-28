@@ -15,8 +15,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::RwLock;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,9 +27,15 @@ use winfsp_dl::now_filetime;
 
 use crate::backend::{
     system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind, RemoteEntry,
-    RemoteMetadata, StorageBackend, WriteStrategy,
+    RemoteMetadata, StorageBackend, VolumeSpaceEntry, VolumeSpaceReport, WriteStrategy,
 };
 use crate::security::{check_remote_entry_name, normalize_base_root, EntryNameCheck};
+use crate::volume_space::{
+    aggregate_statvfs_samples, is_mount_container_name, is_skippable_discovery_dir,
+    same_filesystem, vfs_parent_dir, SpaceState, StatvfsSample, MAX_DEPTH1_DIRS,
+    MAX_DEPTH2_PER_CONTAINER, MAX_DISCOVERY_PROBES, PRECHECK_HEADROOM_BYTES,
+    PRECHECK_UNMATCHED_MIN_BYTES, SPACE_CACHE_TTL,
+};
 
 const RPC_CALL: u32 = 0;
 const RPC_REPLY: u32 = 1;
@@ -131,6 +137,7 @@ pub struct NfsBackend {
     supports_readdirplus: AtomicU32, // 1 = yes, 0 = fallback to READDIR
     read_chunk_max: usize,
     write_chunk_max: usize,
+    space_state: Mutex<SpaceState>,
 }
 
 impl NfsBackend {
@@ -212,6 +219,7 @@ impl NfsBackend {
             supports_readdirplus: AtomicU32::new(1),
             read_chunk_max: rtmax,
             write_chunk_max: wtmax,
+            space_state: Mutex::new(SpaceState::default()),
         })
     }
 
@@ -516,6 +524,437 @@ impl NfsBackend {
 
         Ok(entries)
     }
+
+    async fn fsstat_fh_async(
+        &self,
+        vfs_path: String,
+        fh: &[u8],
+    ) -> BackendResult<Option<StatvfsSample>> {
+        let mut w = XdrWriter::with_capacity(80);
+        w.write_opaque(fh);
+        let rep = self.nfs_rpc(false, NFSPROC3_FSSTAT, w.as_slice()).await?;
+        parse_nfs3_fsstat_reply(vfs_path, &rep)
+    }
+
+    /// Lists immediate non-skippable child directories under `dir_rel` along with their `nfs_fh3`
+    /// and `fattr3.fsid` (when returned by `READDIRPLUS`/`LOOKUP`) for one-time `crossmnt`
+    /// sub-mount volume discovery.
+    async fn list_discovery_child_dirs_async(
+        &self,
+        dir_rel: &str,
+        dir_fh: &[u8],
+        base_root_is_slash: bool,
+        max_entries: usize,
+    ) -> Vec<(String, Vec<u8>, Option<u64>)> {
+        let mut out: Vec<(String, Vec<u8>, Option<u64>)> = Vec::new();
+
+        if self.supports_readdirplus.load(Ordering::Relaxed) != 0 {
+            let mut cookie = 0u64;
+            let mut cookieverf = [0u8; 8];
+            let mut plus_ok = true;
+            loop {
+                let mut w = XdrWriter::with_capacity(128);
+                w.write_opaque(dir_fh);
+                w.write_u64(cookie);
+                w.write_fixed(&cookieverf);
+                w.write_u32(32 * 1024);
+                w.write_u32(128 * 1024);
+
+                let Ok(rep) = self.nfs_rpc(false, NFSPROC3_READDIRPLUS, w.as_slice()).await else {
+                    plus_ok = false;
+                    break;
+                };
+                let mut r = XdrReader::new(&rep);
+                match r.read_u32() {
+                    Ok(0) => {}
+                    Ok(10004) => {
+                        self.supports_readdirplus.store(0, Ordering::Relaxed);
+                        plus_ok = false;
+                        break;
+                    }
+                    _ => {
+                        plus_ok = false;
+                        break;
+                    }
+                }
+                if read_post_op_attr(&mut r).is_err() {
+                    plus_ok = false;
+                    break;
+                }
+                let Ok(cv) = r.read_fixed_8() else {
+                    plus_ok = false;
+                    break;
+                };
+                cookieverf = cv;
+
+                while r.read_u32().unwrap_or(0) != 0 {
+                    let _ = r.read_u64();
+                    let Ok(name) = r.read_string(1024) else {
+                        plus_ok = false;
+                        break;
+                    };
+                    let Ok(next_cookie) = r.read_u64() else {
+                        plus_ok = false;
+                        break;
+                    };
+                    cookie = next_cookie;
+                    let Ok(attr_fsid) = read_post_op_attr_with_fsid(&mut r) else {
+                        plus_ok = false;
+                        break;
+                    };
+                    let Ok(fh_opt) = read_post_op_fh3(&mut r) else {
+                        plus_ok = false;
+                        break;
+                    };
+                    if check_remote_entry_name(&name) != EntryNameCheck::Valid
+                        || is_skippable_discovery_dir(&name, base_root_is_slash)
+                    {
+                        continue;
+                    }
+                    let is_dir = attr_fsid
+                        .as_ref()
+                        .is_some_and(|(md, _)| md.is_dir());
+                    if !is_dir {
+                        continue;
+                    }
+                    let child_path = if dir_rel == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{}/{name}", dir_rel.trim_end_matches('/'))
+                    };
+                    let fsid_opt = attr_fsid.map(|(_, fsid)| fsid);
+                    if let Some(fh) = fh_opt {
+                        self.cache_put_fh(child_path.clone(), fh.clone());
+                        out.push((child_path, fh, fsid_opt));
+                    } else if let Ok((fh, _)) = self.resolve_fh_async(&child_path).await {
+                        out.push((child_path, fh, fsid_opt));
+                    }
+                }
+                if !plus_ok || r.read_u32().unwrap_or(1) != 0 {
+                    break;
+                }
+            }
+            if plus_ok {
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                out.dedup_by(|a, b| a.0 == b.0);
+                out.truncate(max_entries);
+                return out;
+            }
+            out.clear();
+        }
+
+        // Fallback for `READDIR`-only servers (e.g. `unfs3`)
+        let mut cookie = 0u64;
+        let mut cookieverf = [0u8; 8];
+        let mut names = Vec::new();
+        loop {
+            let mut w = XdrWriter::with_capacity(120);
+            w.write_opaque(dir_fh);
+            w.write_u64(cookie);
+            w.write_fixed(&cookieverf);
+            w.write_u32(64 * 1024);
+            let Ok(rep) = self.nfs_rpc(false, NFSPROC3_READDIR, w.as_slice()).await else {
+                break;
+            };
+            let mut r = XdrReader::new(&rep);
+            if r.read_u32().unwrap_or(1) != 0 {
+                break;
+            }
+            if read_post_op_attr(&mut r).is_err() {
+                break;
+            }
+            let Ok(cv) = r.read_fixed_8() else {
+                break;
+            };
+            cookieverf = cv;
+            while r.read_u32().unwrap_or(0) != 0 {
+                let _ = r.read_u64();
+                let Ok(name) = r.read_string(1024) else {
+                    break;
+                };
+                let Ok(next_cookie) = r.read_u64() else {
+                    break;
+                };
+                cookie = next_cookie;
+                if check_remote_entry_name(&name) == EntryNameCheck::Valid
+                    && !is_skippable_discovery_dir(&name, base_root_is_slash)
+                {
+                    names.push(name);
+                }
+            }
+            if r.read_u32().unwrap_or(1) != 0 {
+                break;
+            }
+        }
+        names.sort();
+        names.dedup();
+        for name in names.into_iter().take(max_entries) {
+            let mut w = XdrWriter::with_capacity(128);
+            w.write_opaque(dir_fh);
+            w.write_str(&name);
+            let Ok(rep) = self.nfs_rpc(false, NFSPROC3_LOOKUP, w.as_slice()).await else {
+                continue;
+            };
+            let mut r = XdrReader::new(&rep);
+            if r.read_u32().unwrap_or(1) != 0 {
+                continue;
+            }
+            let Ok(child_fh) = r.read_opaque(64) else {
+                continue;
+            };
+            let attr_fsid = read_post_op_attr_with_fsid(&mut r).ok().flatten();
+            if !attr_fsid.as_ref().is_some_and(|(md, _)| md.is_dir()) {
+                continue;
+            }
+            let child_path = if dir_rel == "/" {
+                format!("/{name}")
+            } else {
+                format!("{}/{name}", dir_rel.trim_end_matches('/'))
+            };
+            self.cache_put_fh(child_path.clone(), child_fh.clone());
+            out.push((child_path, child_fh, attr_fsid.map(|(_, fsid)| fsid)));
+        }
+        out
+    }
+
+    fn query_volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        let now = Instant::now();
+        let (is_discovered, fast_targets, observed_deep) = {
+            let guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref report)) = guard.cached_report {
+                if now.duration_since(cached_at) < SPACE_CACHE_TTL {
+                    return Ok(report.clone());
+                }
+            }
+            let targets = if guard.discovered && !guard.volumes.is_empty() {
+                guard.fast_refresh_targets()
+            } else {
+                Vec::new()
+            };
+            let deep: Vec<String> = guard.observed_deep_dirs.iter().cloned().collect();
+            (guard.discovered, targets, deep)
+        };
+
+        let base_root_is_slash = self.export_path == "/";
+
+        // Fast steady-state 30s refresh: probe ONLY cached unique volume handles (0 READDIR calls!)
+        if is_discovered && !fast_targets.is_empty() {
+            let mut probe_paths: Vec<String> = fast_targets.iter().map(|(vp, _)| vp.clone()).collect();
+            if !probe_paths.iter().any(|p| p == "/") {
+                probe_paths.push(String::from("/"));
+            }
+            let mut extra_deep = Vec::new();
+            for d in &observed_deep {
+                if !probe_paths.iter().any(|p| p == d) {
+                    extra_deep.push(d.clone());
+                    probe_paths.push(d.clone());
+                }
+            }
+
+            let fast_samples: HashMap<String, StatvfsSample> = self.rt.block_on(async {
+                let mut map = HashMap::new();
+                for vp in probe_paths {
+                    let fh_opt = if vp == "/" {
+                        Some(self.root_fh.clone())
+                    } else if let Some(cached) = self.cache_get_fh(&vp) {
+                        Some(cached)
+                    } else {
+                        self.resolve_fh_async(&vp).await.ok().map(|(fh, _)| fh)
+                    };
+                    if let Some(fh) = fh_opt {
+                        if let Ok(Some(sample)) = self.fsstat_fh_async(vp.clone(), &fh).await {
+                            map.insert(vp, sample);
+                        }
+                    }
+                }
+                map
+            });
+
+            let all_known_alive = fast_targets
+                .iter()
+                .all(|(vp, _)| fast_samples.contains_key(vp));
+
+            let new_deep_fs_found = extra_deep.iter().any(|vp| {
+                fast_samples.get(vp).is_some_and(|sample| {
+                    let guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let known_vol = guard.volumes.iter().any(|slot| {
+                        fast_samples
+                            .get(&slot.probe_remote_path)
+                            .map_or_else(
+                                || slot.matches_sample_fs(sample),
+                                |live_slot| same_filesystem(sample, live_slot),
+                            )
+                    });
+                    let same_as_root = fast_samples
+                        .get("/")
+                        .is_some_and(|r| same_filesystem(sample, r));
+                    !known_vol && !same_as_root
+                })
+            });
+
+            if all_known_alive && !new_deep_fs_found {
+                let refresh_ts = Instant::now();
+                let mut guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+                for checked in &extra_deep {
+                    guard.observed_deep_dirs.retain(|d| d != checked);
+                }
+                if let Some(root_s) = fast_samples.get("/") {
+                    guard.root_space = Some((refresh_ts, root_s.space()));
+                }
+                let mut total_sum = 0u64;
+                let mut free_sum = 0u64;
+                let mut report_entries = Vec::with_capacity(guard.volumes.len());
+                for slot in &mut guard.volumes {
+                    if !slot.zfs_member_paths.is_empty() {
+                        let mut used_sum = 0u64;
+                        let mut min_free = u64::MAX;
+                        for (vp, _) in &slot.zfs_member_paths {
+                            if let Some(s) = fast_samples.get(vp) {
+                                used_sum = used_sum
+                                    .saturating_add(s.total_bytes.saturating_sub(s.free_bytes));
+                                min_free = min_free.min(s.free_bytes);
+                            }
+                        }
+                        if min_free != u64::MAX {
+                            slot.total_bytes = used_sum.saturating_add(min_free);
+                            slot.free_bytes = min_free;
+                            slot.updated_at = refresh_ts;
+                        }
+                    } else if let Some(s) = fast_samples.get(&slot.probe_remote_path) {
+                        slot.update_from_sample(s, refresh_ts);
+                    }
+                    total_sum = total_sum.saturating_add(slot.total_bytes);
+                    free_sum = free_sum.saturating_add(slot.free_bytes);
+                    report_entries.push(VolumeSpaceEntry {
+                        paths: slot.vfs_paths.clone(),
+                        total_bytes: slot.total_bytes,
+                        free_bytes: slot.free_bytes.min(slot.total_bytes),
+                    });
+                }
+                let report = VolumeSpaceReport {
+                    summary: BackendSpace {
+                        total_bytes: total_sum,
+                        free_bytes: free_sum.min(total_sum),
+                    },
+                    volumes: report_entries,
+                };
+                guard.cached_report = Some((refresh_ts, report.clone()));
+                return Ok(report);
+            }
+        }
+
+        // One-time `crossmnt` sub-mount discovery (zero extra `FSSTAT` RPCs on single-fsid exports!)
+        let discovery = self.rt.block_on(async {
+            let Some(root_sample) = self
+                .fsstat_fh_async(String::from("/"), &self.root_fh)
+                .await?
+            else {
+                return Ok::<_, BackendError>(None);
+            };
+
+            let d1_dirs = self
+                .list_discovery_child_dirs_async("/", &self.root_fh, base_root_is_slash, MAX_DEPTH1_DIRS)
+                .await;
+
+            let mut child_samples = Vec::new();
+            let mut containers: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut used_probes = 1usize;
+
+            for (vfs_p, fh, fsid_opt) in d1_dirs {
+                let leaf = vfs_p.trim_start_matches('/');
+                let same_as_root_fsid =
+                    root_sample.fsid != 0 && fsid_opt.is_some_and(|f| f == root_sample.fsid);
+                if same_as_root_fsid {
+                    if base_root_is_slash && is_mount_container_name(leaf) {
+                        containers.push((vfs_p, fh));
+                    }
+                    continue;
+                }
+                if used_probes >= MAX_DISCOVERY_PROBES {
+                    break;
+                }
+                used_probes += 1;
+                if let Ok(Some(sample)) = self.fsstat_fh_async(vfs_p.clone(), &fh).await {
+                    if base_root_is_slash
+                        && is_mount_container_name(leaf)
+                        && same_filesystem(&sample, &root_sample)
+                    {
+                        containers.push((vfs_p, fh));
+                    }
+                    child_samples.push(sample);
+                }
+            }
+
+            if base_root_is_slash && used_probes < MAX_DISCOVERY_PROBES {
+                for (c_vfs, c_fh) in containers {
+                    let budget = MAX_DISCOVERY_PROBES.saturating_sub(used_probes);
+                    if budget == 0 {
+                        break;
+                    }
+                    let d2_dirs = self
+                        .list_discovery_child_dirs_async(
+                            &c_vfs,
+                            &c_fh,
+                            false,
+                            budget.min(MAX_DEPTH2_PER_CONTAINER),
+                        )
+                        .await;
+                    for (sub_vfs, sub_fh, sub_fsid) in d2_dirs {
+                        if root_sample.fsid != 0
+                            && sub_fsid.is_some_and(|f| f == root_sample.fsid)
+                        {
+                            continue;
+                        }
+                        if used_probes >= MAX_DISCOVERY_PROBES {
+                            break;
+                        }
+                        used_probes += 1;
+                        if let Ok(Some(sample)) = self.fsstat_fh_async(sub_vfs, &sub_fh).await {
+                            child_samples.push(sample);
+                        }
+                    }
+                }
+            }
+
+            for deep_dir in &observed_deep {
+                if child_samples.iter().any(|s| &s.vfs_path == deep_dir) {
+                    continue;
+                }
+                if let Ok((fh, _)) = self.resolve_fh_async(deep_dir).await {
+                    if let Ok(Some(sample)) = self.fsstat_fh_async(deep_dir.clone(), &fh).await {
+                        child_samples.push(sample);
+                    }
+                }
+            }
+
+            Ok(Some((root_sample, child_samples)))
+        });
+
+        let ts = Instant::now();
+        match discovery {
+            Ok(Some((root_sample, child_samples))) => {
+                let root_sp = root_sample.space();
+                let (report, slots) =
+                    aggregate_statvfs_samples(base_root_is_slash, root_sample, child_samples, ts);
+                let mut guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.discovered = true;
+                guard.root_space = Some((ts, root_sp));
+                guard.volumes = slots;
+                guard.cached_report = Some((ts, report.clone()));
+                Ok(report)
+            }
+            _ => {
+                let fallback = VolumeSpaceReport {
+                    summary: BackendSpace::default(),
+                    volumes: Vec::new(),
+                };
+                let mut guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.discovered = true;
+                guard.cached_report = Some((ts, fallback.clone()));
+                Ok(fallback)
+            }
+        }
+    }
 }
 
 impl StorageBackend for NfsBackend {
@@ -524,28 +963,62 @@ impl StorageBackend for NfsBackend {
     }
 
     fn space_info(&self) -> BackendResult<BackendSpace> {
-        self.rt.block_on(async {
-            let mut w = XdrWriter::with_capacity(80);
-            w.write_opaque(&self.root_fh);
-            let rep = self.nfs_rpc(false, NFSPROC3_FSSTAT, w.as_slice()).await?;
-            let mut r = XdrReader::new(&rep);
-            let status = r.read_u32()?;
-            if status != 0 {
-                return Ok(BackendSpace::default());
+        Ok(self.query_volume_space_report()?.summary)
+    }
+
+    fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        self.query_volume_space_report()
+    }
+
+    fn check_write_space_for_path(
+        &self,
+        rel_path: &str,
+        additional_bytes: u64,
+    ) -> BackendResult<()> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let parent = vfs_parent_dir(rel_path);
+        let now = Instant::now();
+
+        let cached_opt = {
+            let guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.lookup_cached_space_for_dir(parent, now)
+        };
+
+        if let Some(sp) = cached_opt {
+            if sp.free_bytes >= additional_bytes.saturating_add(PRECHECK_HEADROOM_BYTES) {
+                return Ok(());
             }
-            let _ = read_post_op_attr(&mut r)?;
-            let tbytes = r.read_u64()?;
-            let _fbytes = r.read_u64()?;
-            let abytes = r.read_u64()?;
-            if tbytes == 0 {
-                Ok(BackendSpace::default())
-            } else {
-                Ok(BackendSpace {
-                    total_bytes: tbytes,
-                    free_bytes: abytes.min(tbytes),
-                })
+        } else if additional_bytes < PRECHECK_UNMATCHED_MIN_BYTES {
+            return Ok(());
+        }
+
+        // Live NFSv3 `FSSTAT` confirmation on `parent` when near headroom or unmatched large write
+        let live_opt = self.rt.block_on(async {
+            let (fh, _) = self.resolve_fh_async(parent).await.ok()?;
+            self.fsstat_fh_async(parent.to_string(), &fh).await.ok()?
+        });
+        if let Some(sample) = live_opt {
+            let sp = sample.space();
+            {
+                let mut guard = self.space_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .dir_space_cache
+                    .insert(parent.to_string(), (Instant::now(), sp));
             }
-        })
+            if sp.free_bytes < additional_bytes {
+                return Err(BackendError::DiskFull);
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_space_cache(&self) {
+        self.space_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_all();
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
@@ -570,6 +1043,12 @@ impl StorageBackend for NfsBackend {
     }
 
     fn list_dir(&self, rel_path: &str) -> BackendResult<Vec<RemoteEntry>> {
+        if rel_path != "/" {
+            self.space_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_browsed_dir(rel_path);
+        }
         self.rt.block_on(async {
             let (dir_fh, _) = self.resolve_fh_async(rel_path).await?;
             if self.supports_readdirplus.load(Ordering::Relaxed) != 0 {
@@ -1223,7 +1702,7 @@ fn nfstime3_to_filetime(secs: u32, nsecs: u32) -> u64 {
     system_time_to_filetime(UNIX_EPOCH + dur)
 }
 
-fn read_fattr3(r: &mut XdrReader<'_>) -> BackendResult<RemoteMetadata> {
+fn read_fattr3_with_fsid(r: &mut XdrReader<'_>) -> BackendResult<(RemoteMetadata, u64)> {
     let ftype = r.read_u32()?;
     let _mode = r.read_u32()?;
     let _nlink = r.read_u32()?;
@@ -1233,7 +1712,7 @@ fn read_fattr3(r: &mut XdrReader<'_>) -> BackendResult<RemoteMetadata> {
     let _used = r.read_u64()?;
     let _rdev1 = r.read_u32()?;
     let _rdev2 = r.read_u32()?;
-    let _fsid = r.read_u64()?;
+    let fsid = r.read_u64()?;
     let _fileid = r.read_u64()?;
     let (asec, ansec) = (r.read_u32()?, r.read_u32()?);
     let (msec, mnsec) = (r.read_u32()?, r.read_u32()?);
@@ -1246,23 +1725,64 @@ fn read_fattr3(r: &mut XdrReader<'_>) -> BackendResult<RemoteMetadata> {
         EntryKind::File
     };
 
-    Ok(RemoteMetadata {
-        kind,
-        size: if kind == EntryKind::Directory { 0 } else { size },
-        read_only: false,
-        creation_time: nfstime3_to_filetime(csec, cnsec),
-        last_access_time: nfstime3_to_filetime(asec, ansec),
-        last_write_time: nfstime3_to_filetime(msec, mnsec),
-        etag: None,
-    })
+    Ok((
+        RemoteMetadata {
+            kind,
+            size: if kind == EntryKind::Directory { 0 } else { size },
+            read_only: false,
+            creation_time: nfstime3_to_filetime(csec, cnsec),
+            last_access_time: nfstime3_to_filetime(asec, ansec),
+            last_write_time: nfstime3_to_filetime(msec, mnsec),
+            etag: None,
+        },
+        fsid,
+    ))
 }
 
-fn read_post_op_attr(r: &mut XdrReader<'_>) -> BackendResult<Option<RemoteMetadata>> {
+fn read_fattr3(r: &mut XdrReader<'_>) -> BackendResult<RemoteMetadata> {
+    Ok(read_fattr3_with_fsid(r)?.0)
+}
+
+fn read_post_op_attr_with_fsid(
+    r: &mut XdrReader<'_>,
+) -> BackendResult<Option<(RemoteMetadata, u64)>> {
     if r.read_u32()? != 0 {
-        Ok(Some(read_fattr3(r)?))
+        Ok(Some(read_fattr3_with_fsid(r)?))
     } else {
         Ok(None)
     }
+}
+
+fn read_post_op_attr(r: &mut XdrReader<'_>) -> BackendResult<Option<RemoteMetadata>> {
+    Ok(read_post_op_attr_with_fsid(r)?.map(|(md, _)| md))
+}
+
+fn parse_nfs3_fsstat_reply(vfs_path: String, rep: &[u8]) -> BackendResult<Option<StatvfsSample>> {
+    let mut r = XdrReader::new(rep);
+    let status = r.read_u32()?;
+    if status != 0 {
+        return Ok(None);
+    }
+    let fsid = read_post_op_attr_with_fsid(&mut r)?
+        .map(|(_, f)| f)
+        .unwrap_or(0);
+    let tbytes = r.read_u64()?;
+    let fbytes = r.read_u64()?;
+    let abytes = r.read_u64()?;
+    let tfiles = r.read_u64().unwrap_or(0);
+    let ffiles = r.read_u64().unwrap_or(0);
+    let afiles = r.read_u64().unwrap_or(0);
+    Ok(StatvfsSample::from_nfs_fsstat(
+        vfs_path.clone(),
+        vfs_path,
+        fsid,
+        tbytes,
+        fbytes,
+        abytes,
+        tfiles,
+        ffiles,
+        afiles,
+    ))
 }
 
 fn read_wcc_data(r: &mut XdrReader<'_>) -> BackendResult<(Option<u64>, Option<RemoteMetadata>)> {
@@ -1339,5 +1859,75 @@ mod tests {
         assert_eq!(r.read_string(64).unwrap(), "한글_NFS.mkv");
         assert_eq!(r.read_u64().unwrap(), 0x0102_0304_0506_0708);
         assert!(r.remaining().is_empty());
+    }
+
+    #[test]
+    fn nfs3_fsstat_xdr_reply_extracts_fsid_counters_and_deduplicates_crossmnt_volumes() {
+        const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let build_fsstat_rep = |fsid: u64, tbytes: u64, fbytes: u64, abytes: u64, tfiles: u64, ffiles: u64| {
+            let mut w = XdrWriter::with_capacity(192);
+            w.write_u32(0); // NFS3_OK
+            w.write_u32(1); // post_op_attr present
+            w.write_u32(NF3DIR); // ftype
+            w.write_u32(0o755); // mode
+            w.write_u32(2); // nlink
+            w.write_u32(0); // uid
+            w.write_u32(0); // gid
+            w.write_u64(4096); // size
+            w.write_u64(4096); // used
+            w.write_u32(0); // rdev1
+            w.write_u32(0); // rdev2
+            w.write_u64(fsid);
+            w.write_u64(2); // fileid
+            w.write_u32(1_700_000_000);
+            w.write_u32(0);
+            w.write_u32(1_700_000_000);
+            w.write_u32(0);
+            w.write_u32(1_700_000_000);
+            w.write_u32(0);
+            w.write_u64(tbytes);
+            w.write_u64(fbytes);
+            w.write_u64(abytes);
+            w.write_u64(tfiles);
+            w.write_u64(ffiles);
+            w.write_u64(ffiles);
+            w.write_u32(0); // invarsec
+            w.as_slice().to_vec()
+        };
+
+        let root_rep = build_fsstat_rep(0x10, 8 * GIB, 6 * GIB, 6 * GIB, 500_000, 400_000);
+        let vol1_a = build_fsstat_rep(0x20, 16 * TIB, 7 * TIB, 7 * TIB, 0, 0);
+        let vol1_b = build_fsstat_rep(0x21, 16 * TIB, 7 * TIB, 7 * TIB, 0, 0); // distinct subvolume fsid
+        let vol2 = build_fsstat_rep(0x30, 12 * TIB, 4 * TIB, 4 * TIB, 0, 0);
+
+        let root_s = parse_nfs3_fsstat_reply(String::from("/"), &root_rep)
+            .unwrap()
+            .unwrap();
+        let s1 = parse_nfs3_fsstat_reply(String::from("/Media"), &vol1_a)
+            .unwrap()
+            .unwrap();
+        let s2 = parse_nfs3_fsstat_reply(String::from("/Backup"), &vol1_b)
+            .unwrap()
+            .unwrap();
+        let s3 = parse_nfs3_fsstat_reply(String::from("/Archive"), &vol2)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(root_s.fsid, 0x10);
+        assert_eq!(s1.fsid, 0x20);
+        assert_eq!(s2.fsid, 0x21);
+
+        let (report, _) = aggregate_statvfs_samples(true, root_s, vec![s1, s2, s3], Instant::now());
+        assert_eq!(report.volumes.len(), 2, "crossmnt shared volume must deduplicate cleanly");
+        assert_eq!(report.summary.total_bytes, 28 * TIB);
+        assert_eq!(report.summary.free_bytes, 11 * TIB);
+        let merged = report
+            .volumes
+            .iter()
+            .find(|v| v.total_bytes == 16 * TIB)
+            .unwrap();
+        assert_eq!(merged.paths, vec!["/Backup", "/Media"]);
     }
 }

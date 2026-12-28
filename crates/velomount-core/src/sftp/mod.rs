@@ -29,7 +29,6 @@
 
 mod pipeline;
 pub mod security;
-mod space;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -59,7 +58,7 @@ use self::security::{
     check_remote_entry_name, normalize_base_root, normalize_sha256_pin, resolve_jailed_sftp_path,
     verify_host_key_material, EntryNameCheck, HostKeyPolicy, HostKeyVerdict, SecretString,
 };
-use self::space::{
+use crate::volume_space::{
     aggregate_statvfs_samples, is_mount_container_name, is_skippable_discovery_dir,
     same_filesystem, vfs_parent_dir, SpaceState, StatvfsSample, MAX_DEPTH1_DIRS,
     MAX_DEPTH2_PER_CONTAINER, MAX_DISCOVERY_PROBES, PRECHECK_HEADROOM_BYTES,

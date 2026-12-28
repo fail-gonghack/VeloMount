@@ -5,6 +5,34 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [Unreleased]
+
+### Added / 주요 기능 추가
+- **Inline Dashboard Volume Capacity Bar Graph & Volume Detail Modal:**
+  - Displays live volume usage directly inside mounted Dashboard drive cards (sleek horizontal progress bar for single-volume drives; up to 10 vertical color-coded capsule bars for multi-volume NAS setups) with zero UI-thread network I/O and no idle polling that would wake sleeping NAS disks (`2.3 MiB` resident tray memory after window close).
+  - Hovering individual bars highlights the exact volume in real time with a multi-line Fluent tooltip; clicking opens the full per-volume detail dialog listing every shared folder residing on each physical volume.
+- **Multi-Protocol Volume Capacity Engine (`SFTP`, `WebDAV`, `NFSv3`, `Google Drive`, `OneDrive`, `Dropbox`, `SMB 2/3`):**
+  - **Multi-Volume Discovery & 3-Tier Deduplication (`SFTP`, `WebDAV` RFC 4331, `NFSv3` `crossmnt`):** Automatically discovers sub-mounted NAS storage volumes under `/` (excluding small OS root partitions such as `/dev/md0` and read-only mounts) and collapses separate shared folders sharing the same physical volume (including Btrfs subvolumes and `eCryptfs` encrypted shared folders whose `fs_id` differs per share, plus OpenZFS shared pools) using `fs_id` + live raw block/inode fingerprint matching without double-counting capacity or falsely merging empty/full identical-model drives.
+  - **0-Byte Pre-Allocation `STATUS_DISK_FULL` Blocking (`SFTP`, `NFSv3`):** Checks per-target-volume free space on `set_file_size` before transmitting payload bytes so copying oversized files into a full volume fails immediately.
+  - **WebDAV RFC 4331 & Google Drive Quotas + Cache Refresh Wiring:** Added single-round-trip WebDAV `PROPFIND Depth: 1` (`DAV:quota-available-bytes` / `DAV:quota-used-bytes`, with automatic `Depth: 0` fallback and unlimited `-3` handling), Google Drive `about?fields=storageQuota` (auto-refreshing OAuth2 token, skipping Shared Drives and unlimited accounts), SMB 2/3 30s space caching, and `invalidate_space_cache()` across all 7 quota-aware protocols for instant post-write and `F5` refresh updates.
+- **대시보드 인라인 미니 볼륨 용량 그래프 및 멀티 프로토콜 용량 엔진 통합 (`SFTP`, `WebDAV`, `NFSv3`, `Google Drive`, `OneDrive`, `Dropbox`, `SMB 2/3`):**
+  - 연결된 대시보드 드라이브 카드에 **인라인 용량 그래프**(단일 볼륨 가로 프로그레스 바 / 다중 볼륨 최대 10개 세로 막대, 색상 경고 표시)를 추가했습니다. UI 스레드 네트워크 호출 0회·유휴 폴링 없음(NAS HDD 절전 유지)으로 창을 닫은 뒤 상주 메모리는 `2.3 MiB`를 유지합니다.
+  - 개별 막대 호버 시 해당 볼륨을 실시간 멀티라인 툴팁(`▸`)으로 강조 표시하고, 클릭 시 각 물리 볼륨을 공유하는 전체 공유 폴더 목록을 상세 창에서 확인할 수 있습니다.
+  - **다중 볼륨 NAS 탐지 및 3단계 중복 제거 (`SFTP`, `WebDAV` RFC 4331, `NFSv3` `crossmnt`):** `/` 루트 마운트 시 소용량 OS 루트 파티션(`/dev/md0` 등) 때문에 대용량 파일 복사가 차단되던 문제를 해결하고, `fs_id` + 원시 블록·아이노드 지문 매칭 + OpenZFS 공유 풀 보호를 통해 같은 물리 볼륨을 공유하는 별도 공유 폴더(Btrfs 서브볼륨, `eCryptfs` 암호화 공유 폴더 포함)가 중복 합산·중복 표시되지 않도록 통합했습니다.
+  - **쓰기 전 0바이트 `STATUS_DISK_FULL` 선차단(`SFTP`, `NFSv3`)** 및 **WebDAV RFC 4331 단일·다중 볼륨 용량 조회**, **Google Drive `storageQuota` 조회**, **SMB 30초 캐시**, **OneDrive·Dropbox·SMB·WebDAV·Google Drive·NFS·SFTP 전역 캐시 무효화(`F5`/업로드 직후 즉시 갱신)**를 적용했습니다.
+
+### Security, Performance & Reliability / 보안 · 성능 · 안정성 개선
+- **Interactive TLS TOFU Hardening, Expired-Cert vs MITM Downgrade Detection & Trust Reset (`SECURITY.md`, `SECURITY.ko.md`):**
+  Distinguishes expired WebPKI certificates from MITM self-signed downgrades, adds 1-click saved TLS trust reset, enforces current-user SID SDDL permissions on WinFsp mounts, blocks recursive directory deletion when hidden Windows-unsafe children exist remotely, adds Windows shutdown upload protection, and quarantines interrupted staging files safely on crash recovery.
+- **Zero-Copy COW Staging & Streaming WebDAV `PUT`:**
+  Eliminates redundant temporary copies during staged uploads with copy-on-write handoff, dynamically guards host free disk space during large staging writes, and streams large WebDAV `PUT` payloads directly from disk with fixed `Content-Length` (`~8 KiB` RAM) and RFC 7616 Digest retry support.
+- **Dropbox Explicit Individual OAuth Scopes:**
+  Requests only the 5 required individual Dropbox scopes on `/oauth2/authorize` so enabling `Team Scopes` in the Dropbox App Console no longer triggers a business-account login loop.
+- **TLS 인증서 만료/다운그레이드 정밀 구분, 스테이징 제로카피·스트리밍 WebDAV `PUT` 및 Dropbox 개인 스코프 명시:**
+  WebPKI 인증서 만료와 자체 서명 MITM 다운그레이드 구분·신뢰 초기화, 사용자 SID 격리 권한, 숨김 원격 파일 존재 시 폴더 삭제 차단, 종료 시 업로드 보호 및 비정상 종료 격리 복구, 제로카피 COW 스테이징 + 동적 여유 공간 가드 + 고정 `Content-Length` 스트리밍 WebDAV `PUT`(~8 KiB RAM), Dropbox 개인용 스코프 명시 전송을 적용했습니다.
+
+---
+
 ## [v0.1.6] - 2026-12-27
 
 ### Added / 주요 기능 추가

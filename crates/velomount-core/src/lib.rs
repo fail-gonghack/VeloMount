@@ -33,6 +33,8 @@ pub mod tls;
 #[cfg(feature = "cloud")]
 pub mod update;
 pub mod vfs;
+#[cfg(any(feature = "sftp", feature = "cloud", feature = "lan"))]
+pub(crate) mod volume_space;
 
 #[cfg(feature = "cloud")]
 pub use cloud::{

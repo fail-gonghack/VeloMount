@@ -1450,6 +1450,13 @@ impl StorageBackend for OneDriveBackend {
         self.rt.block_on(self.fetch_drive_quota_async())
     }
 
+    fn invalidate_space_cache(&self) {
+        *self
+            .cached_space
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
         self.rt.block_on(self.stat_async(rel_path))
     }

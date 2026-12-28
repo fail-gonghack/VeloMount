@@ -22,29 +22,35 @@ pub(crate) mod webdav_lock;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::{ErrorKind, Metadata, Operator};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
+use tokio::sync::Mutex as AsyncMutex;
 
 use winfsp_dl::now_filetime;
 
 use crate::backend::{
-    system_time_to_filetime, BackendError, BackendResult, EntryKind, NativeLockOutcome,
-    RemoteEntry, RemoteLockInfo, RemoteMetadata, StorageBackend, WriteStrategy,
+    system_time_to_filetime, BackendError, BackendResult, BackendSpace, EntryKind,
+    NativeLockOutcome, RemoteEntry, RemoteLockInfo, RemoteMetadata, StorageBackend,
+    VolumeSpaceEntry, VolumeSpaceReport, WriteStrategy,
 };
-use crate::cloud::http_transport::build_opendal_http_transporter;
+use crate::cloud::http_transport::{build_opendal_http_transporter, build_policy_reqwest_client};
 use crate::cloud::webdav_lock::WebDavDavClient;
 use crate::security::{
     check_remote_entry_name, normalize_base_root, validate_http_endpoint, EntryNameCheck,
     SecretString,
 };
 use crate::tls::{TlsCertPolicy, TlsPeerFingerprintSlot};
+use crate::volume_space::SPACE_CACHE_TTL;
 
 const MULTIPART_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (>= S3 5 MiB minimum part size)
+const GDRIVE_SPACE_CACHE_TTL: Duration = Duration::from_secs(300);
+const GDRIVE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+const GDRIVE_ABOUT_QUOTA_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=storageQuota";
 
 static CLOUD_RUNTIME_INIT: OnceLock<()> = OnceLock::new();
 
@@ -138,17 +144,197 @@ impl CloudConfig {
     }
 }
 
-/// Unified Apache OpenDAL-backed `StorageBackend` for WebDAV, S3, Google Drive, and OneDrive.
+struct GdriveTokenState {
+    access_token: Option<SecretString>,
+    expires_at: Instant,
+    refresh_token: Option<SecretString>,
+    client_id: Option<String>,
+    client_secret: Option<SecretString>,
+}
+
+/// Companion Google Drive API v3 `about?fields=storageQuota` client (reusing `reqwest` + `ring`
+/// TLS with zero additional dependencies).
+struct GoogleDriveQuotaClient {
+    client: reqwest::Client,
+    token_endpoint: String,
+    about_url: String,
+    op_timeout: Duration,
+    token_state: AsyncMutex<GdriveTokenState>,
+}
+
+impl GoogleDriveQuotaClient {
+    fn new(
+        access_token: Option<&SecretString>,
+        refresh_token: Option<&SecretString>,
+        client_id: Option<&str>,
+        client_secret: Option<&SecretString>,
+        tls_policy: &TlsCertPolicy,
+        op_timeout: Duration,
+    ) -> BackendResult<Self> {
+        let (client, _) = build_policy_reqwest_client(
+            "https://www.googleapis.com",
+            tls_policy,
+            Duration::from_secs(15),
+        )?;
+        let initial_token = access_token.filter(|t| !t.is_empty()).cloned();
+        let initial_expiry = if initial_token.is_some() {
+            Instant::now() + Duration::from_secs(3000)
+        } else {
+            Instant::now()
+        };
+        Ok(Self {
+            client,
+            token_endpoint: String::from(GDRIVE_TOKEN_ENDPOINT),
+            about_url: String::from(GDRIVE_ABOUT_QUOTA_URL),
+            op_timeout,
+            token_state: AsyncMutex::new(GdriveTokenState {
+                access_token: initial_token,
+                expires_at: initial_expiry,
+                refresh_token: refresh_token.filter(|t| !t.is_empty()).cloned(),
+                client_id: client_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                client_secret: client_secret.filter(|t| !t.is_empty()).cloned(),
+            }),
+        })
+    }
+
+    async fn get_bearer_token(&self, force_refresh: bool) -> BackendResult<SecretString> {
+        let mut guard = self.token_state.lock().await;
+        if !force_refresh {
+            if let Some(ref tok) = guard.access_token {
+                if guard.refresh_token.is_none() || Instant::now() < guard.expires_at {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+
+        let (Some(rt), Some(cid), Some(csec)) = (
+            guard.refresh_token.clone(),
+            guard.client_id.clone(),
+            guard.client_secret.clone(),
+        ) else {
+            return guard
+                .access_token
+                .clone()
+                .ok_or(BackendError::PermissionDenied);
+        };
+
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", &cid)
+            .append_pair("client_secret", csec.expose())
+            .append_pair("refresh_token", rt.expose())
+            .append_pair("grant_type", "refresh_token")
+            .finish();
+
+        let resp = self
+            .client
+            .post(&self.token_endpoint)
+            .timeout(self.op_timeout)
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|e| BackendError::Io(format!("Google OAuth token refresh failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(BackendError::PermissionDenied);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let val: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| BackendError::Io(format!("invalid Google token JSON: {e}")))?;
+        let tok_str = val
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or(BackendError::PermissionDenied)?;
+        let expires_in = val
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3600);
+        let fresh = SecretString::new(tok_str);
+        guard.access_token = Some(fresh.clone());
+        guard.expires_at = Instant::now() + Duration::from_secs(expires_in.saturating_sub(60).max(60));
+        Ok(fresh)
+    }
+
+    async fn query_space(&self) -> BackendResult<BackendSpace> {
+        for attempt in 0..2 {
+            let token = self.get_bearer_token(attempt == 1).await?;
+            let resp = self
+                .client
+                .get(&self.about_url)
+                .timeout(self.op_timeout)
+                .bearer_auth(token.expose())
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        BackendError::Timeout
+                    } else {
+                        BackendError::Io(format!("Google Drive storageQuota error: {e}"))
+                    }
+                })?;
+
+            if resp.status() == http::StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Ok(BackendSpace::default());
+            }
+            let text = resp.text().await.unwrap_or_default();
+            return Ok(parse_google_storage_quota_json(&text));
+        }
+        Ok(BackendSpace::default())
+    }
+}
+
+fn parse_json_u64_flex(val: &serde_json::Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// Parses Google Drive API v3 `GET /drive/v3/about?fields=storageQuota` JSON.
+/// Unlimited accounts (missing or zero `limit`) cleanly fall back to `BackendSpace::default()`.
+fn parse_google_storage_quota_json(body: &str) -> BackendSpace {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return BackendSpace::default();
+    };
+    let Some(quota) = val.get("storageQuota") else {
+        return BackendSpace::default();
+    };
+    let Some(limit) = quota.get("limit").and_then(parse_json_u64_flex).filter(|&v| v > 0) else {
+        return BackendSpace::default();
+    };
+    let usage = quota
+        .get("usage")
+        .and_then(parse_json_u64_flex)
+        .or_else(|| quota.get("usageInDrive").and_then(parse_json_u64_flex))
+        .unwrap_or(0);
+    BackendSpace {
+        total_bytes: limit,
+        free_bytes: limit.saturating_sub(usage.min(limit)),
+    }
+}
+
+/// Unified Apache OpenDAL-backed `StorageBackend` for WebDAV, S3, and Google Drive.
 pub struct CloudBackend {
     op: Operator,
     rt: Runtime,
     /// Object stores (S3) represent folders via key prefixes and may lack explicit directory marker objects.
     is_object_store: bool,
+    root_is_slash: bool,
     scheme_name: &'static str,
     tls_peer_slot: Option<Arc<TlsPeerFingerprintSlot>>,
-    /// Direct RFC 4918 WebDAV companion client for `LOCK`/`UNLOCK`/`PROPFIND(lockdiscovery)`
-    /// and conditional `If-Match`/`If` uploads, moves, and deletes.
+    /// Direct RFC 4918 / RFC 4331 WebDAV companion client for locking, conditional uploads, and quotas.
     webdav_client: Option<Arc<WebDavDavClient>>,
+    /// Companion Google Drive API v3 `storageQuota` client (omitted for Shared Drives).
+    gdrive_quota: Option<Arc<GoogleDriveQuotaClient>>,
+    space_cache: Mutex<Option<(Instant, VolumeSpaceReport)>>,
 }
 
 impl CloudBackend {
@@ -158,7 +344,8 @@ impl CloudBackend {
         ensure_cloud_runtime_initialized();
 
         let root = normalize_base_root(&config.root)?;
-        let (base_op, is_object_store, scheme_name, tls_peer_slot, webdav_client) =
+        let root_is_slash = root == "/";
+        let (base_op, is_object_store, scheme_name, tls_peer_slot, webdav_client, gdrive_quota) =
             build_operator(
                 &config.provider,
                 &root,
@@ -190,9 +377,12 @@ impl CloudBackend {
             op,
             rt,
             is_object_store,
+            root_is_slash,
             scheme_name,
             tls_peer_slot,
             webdav_client,
+            gdrive_quota,
+            space_cache: Mutex::new(None),
         };
 
         // Eagerly probe root reachability & auth credentials at mount time
@@ -228,9 +418,12 @@ impl CloudBackend {
             op,
             rt,
             is_object_store,
+            root_is_slash: true,
             scheme_name,
             tls_peer_slot: None,
             webdav_client: None,
+            gdrive_quota: None,
+            space_cache: Mutex::new(None),
         })
     }
 
@@ -502,6 +695,70 @@ impl CloudBackend {
 impl StorageBackend for CloudBackend {
     fn write_strategy(&self) -> WriteStrategy {
         WriteStrategy::StageAndUpload
+    }
+
+    fn space_info(&self) -> BackendResult<BackendSpace> {
+        Ok(self.volume_space_report()?.summary)
+    }
+
+    fn volume_space_report(&self) -> BackendResult<VolumeSpaceReport> {
+        let ttl = if self.gdrive_quota.is_some() {
+            GDRIVE_SPACE_CACHE_TTL
+        } else {
+            SPACE_CACHE_TTL
+        };
+
+        {
+            let guard = self.space_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, ref report)) = *guard {
+                if ts.elapsed() < ttl {
+                    return Ok(report.clone());
+                }
+            }
+        }
+
+        let report = if let Some(ref dav) = self.webdav_client {
+            self.rt
+                .block_on(dav.query_volume_space_report(self.root_is_slash))
+                .unwrap_or_else(|_| VolumeSpaceReport {
+                    summary: BackendSpace::default(),
+                    volumes: Vec::new(),
+                })
+        } else if let Some(ref gq) = self.gdrive_quota {
+            let sp = self
+                .rt
+                .block_on(gq.query_space())
+                .unwrap_or_else(|_| BackendSpace::default());
+            let default_sp = BackendSpace::default();
+            if sp == default_sp {
+                VolumeSpaceReport {
+                    summary: default_sp,
+                    volumes: Vec::new(),
+                }
+            } else {
+                VolumeSpaceReport {
+                    summary: sp,
+                    volumes: vec![VolumeSpaceEntry {
+                        paths: vec![String::from("/")],
+                        total_bytes: sp.total_bytes,
+                        free_bytes: sp.free_bytes,
+                    }],
+                }
+            }
+        } else {
+            VolumeSpaceReport {
+                summary: BackendSpace::default(),
+                volumes: Vec::new(),
+            }
+        };
+
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), report.clone()));
+        Ok(report)
+    }
+
+    fn invalidate_space_cache(&self) {
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
@@ -906,6 +1163,7 @@ fn build_operator(
     &'static str,
     Option<Arc<TlsPeerFingerprintSlot>>,
     Option<Arc<WebDavDavClient>>,
+    Option<Arc<GoogleDriveQuotaClient>>,
 )> {
     match provider {
         CloudProvider::WebDav {
@@ -954,6 +1212,7 @@ fn build_operator(
                 "webdav",
                 Some(slot),
                 Some(Arc::new(dav_client)),
+                None,
             ))
         }
         CloudProvider::S3 {
@@ -1015,9 +1274,9 @@ fn build_operator(
             if let Some(ep) = custom_ep_for_tls {
                 let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, None)?;
                 let ctx = op.base_context().clone().with_http_transport(transporter);
-                Ok((op.with_context(ctx), true, "s3", Some(slot), None))
+                Ok((op.with_context(ctx), true, "s3", Some(slot), None, None))
             } else {
-                Ok((op, true, "s3", None, None))
+                Ok((op, true, "s3", None, None, None))
             }
         }
         CloudProvider::GoogleDrive {
@@ -1028,6 +1287,10 @@ fn build_operator(
             drive_id,
         } => {
             let mut b = opendal::services::Gdrive::default().root(root);
+            let is_shared_drive = drive_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
             if let Some(did) = drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 b = b.drive_id(did);
             }
@@ -1055,7 +1318,22 @@ fn build_operator(
             }
 
             let op = Operator::new(b).map_err(map_opendal_err)?;
-            Ok((op, false, "gdrive", None, None))
+            // Skip personal `storageQuota` when mounting a Team/Shared Drive (`drive_id` set)
+            let gdrive_quota = if is_shared_drive {
+                None
+            } else {
+                GoogleDriveQuotaClient::new(
+                    access_token.as_ref(),
+                    refresh_token.as_ref(),
+                    client_id.as_deref(),
+                    client_secret.as_ref(),
+                    tls_policy,
+                    op_timeout,
+                )
+                .ok()
+                .map(Arc::new)
+            };
+            Ok((op, false, "gdrive", None, None, gdrive_quota))
         }
     }
 }
@@ -1682,7 +1960,7 @@ mod tests {
         ensure_cloud_runtime_initialized();
 
         // S3 builds cleanly with explicit credentials & R2/MinIO endpoint
-        let (s3_op, is_obj, scheme, _, _) = build_operator(
+        let (s3_op, is_obj, scheme, _, _, s3_quota) = build_operator(
             &CloudProvider::S3 {
                 endpoint: Some("http://127.0.0.1:9000".into()),
                 bucket: "media-bucket".into(),
@@ -1700,9 +1978,10 @@ mod tests {
         assert!(is_obj);
         assert_eq!(scheme, "s3");
         assert_eq!(s3_op.info().name(), "media-bucket");
+        assert!(s3_quota.is_none());
 
         // Google Drive builds cleanly with either access_token or refresh_token (never failing mutual-exclusion)
-        let (_, _, gd_scheme, _, _) = build_operator(
+        let (_, _, gd_scheme, _, _, gd_quota) = build_operator(
             &CloudProvider::GoogleDrive {
                 access_token: Some(SecretString::new("ya29.dummy")),
                 refresh_token: Some(SecretString::new("1//refresh-wins")),
@@ -1717,6 +1996,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gd_scheme, "gdrive");
+        assert!(gd_quota.is_some());
 
         // Empty bucket rejected for S3
         assert!(matches!(
@@ -2117,5 +2397,85 @@ mod tests {
             .unwrap()
             .to_bytes();
         assert_eq!(&still_there[..], b"important notes");
+    }
+
+    #[test]
+    fn google_drive_storage_quota_parsing_and_refresh_token_flow() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Standard Google One 2 TiB JSON (string integers)
+        let two_tib: u64 = 2 * 1024 * 1024 * 1024 * 1024;
+        let used_500g: u64 = 500 * 1024 * 1024 * 1024;
+        let body = format!(
+            r#"{{"storageQuota":{{"limit":"{two_tib}","usage":"{used_500g}","usageInDrive":"{used_500g}"}}}}"#
+        );
+        let sp = parse_google_storage_quota_json(&body);
+        assert_eq!(sp.total_bytes, two_tib);
+        assert_eq!(sp.free_bytes, two_tib - used_500g);
+
+        // 2. Google Workspace Unlimited (no `limit` field) -> default 1 PiB sentinel
+        let unlim = parse_google_storage_quota_json(r#"{"storageQuota":{"usage":"999999"}}"#);
+        assert_eq!(unlim, BackendSpace::default());
+
+        // 3. End-to-end mock HTTP refresh_token -> bearer -> about?fields=storageQuota
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("POST /token ") {
+                        let resp_body = r#"{"access_token":"fresh-gd-tok","expires_in":3600}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /about") && req.contains("Bearer fresh-gd-tok") {
+                        let resp_body = r#"{"storageQuota":{"limit":"107374182400","usage":"21474836480"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        break;
+                    }
+                }
+            });
+
+            let refresh = SecretString::new("rt-123");
+            let secret = SecretString::new("cs-456");
+            let mut gq = GoogleDriveQuotaClient::new(
+                None,
+                Some(&refresh),
+                Some("cid-789"),
+                Some(&secret),
+                &TlsCertPolicy::SystemRoots,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            gq.token_endpoint = format!("http://{addr}/token");
+            gq.about_url = format!("http://{addr}/about?fields=storageQuota");
+
+            let sp = gq.query_space().await.unwrap();
+            let _ = srv.await;
+            assert_eq!(sp.total_bytes, 100 * 1024 * 1024 * 1024);
+            assert_eq!(sp.free_bytes, 80 * 1024 * 1024 * 1024);
+        });
     }
 }

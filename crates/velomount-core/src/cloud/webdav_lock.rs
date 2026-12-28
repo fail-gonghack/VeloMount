@@ -18,11 +18,15 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTRO
 use winfsp_dl::now_filetime;
 
 use crate::backend::{
-    BackendError, BackendResult, EntryKind, NativeLockOutcome, RemoteLockInfo, RemoteMetadata,
+    BackendError, BackendResult, BackendSpace, EntryKind, NativeLockOutcome, RemoteLockInfo,
+    RemoteMetadata, VolumeSpaceReport,
 };
 use crate::cloud::http_transport::{build_policy_reqwest_client, DigestAuthState};
 use crate::security::{check_remote_entry_name, EntryNameCheck, SecretString};
 use crate::tls::{TlsCertPolicy, TlsPeerFingerprintSlot};
+use crate::volume_space::{
+    aggregate_statvfs_samples, is_skippable_discovery_dir, StatvfsSample,
+};
 
 /// RFC 3986 path-segment percent-encoding set matching WebDAV / Apache `mod_dav` expectations.
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -830,6 +834,240 @@ impl WebDavDavClient {
             other => Err(BackendError::Io(format!("WebDAV DELETE failed with HTTP {other}"))),
         }
     }
+
+    /// Queries RFC 4331 WebDAV storage quotas (`DAV:quota-available-bytes`, `DAV:quota-used-bytes`)
+    /// in a single `PROPFIND Depth: 1` round-trip (automatically falling back to `Depth: 0` if a
+    /// server rejects `Depth: 1`). Multi-volume NAS roots (e.g. Synology WebDAV at `/`) collapse
+    /// shared folders on the same physical volume using byte-fingerprint deduplication, while
+    /// servers that omit RFC 4331 or report unlimited (`< 0`, e.g. Nextcloud `-3`) cleanly return
+    /// an empty report (`1 PiB` virtual fallback).
+    pub(crate) async fn query_volume_space_report(
+        &self,
+        base_root_is_slash: bool,
+    ) -> BackendResult<VolumeSpaceReport> {
+        let url_str = self.build_url("/", true)?;
+        let xml_body = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\
+            <D:propfind xmlns:D=\"DAV:\">\
+            <D:prop><D:resourcetype/><D:quota-available-bytes/><D:quota-used-bytes/></D:prop>\
+            </D:propfind>";
+
+        let propfind = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| BackendError::Io(format!("invalid PROPFIND method: {e}")))?;
+
+        let mut resp = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/xml; charset=utf-8"),
+            );
+            headers.insert(HeaderName::from_static("depth"), HeaderValue::from_static("1"));
+            self.send_authed(
+                propfind.clone(),
+                &url_str,
+                headers,
+                xml_body.as_bytes().to_vec(),
+                self.op_timeout,
+            )
+            .await?
+        };
+
+        if matches!(
+            resp.status(),
+            StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/xml; charset=utf-8"),
+            );
+            headers.insert(HeaderName::from_static("depth"), HeaderValue::from_static("0"));
+            resp = self
+                .send_authed(
+                    propfind,
+                    &url_str,
+                    headers,
+                    xml_body.as_bytes().to_vec(),
+                    self.op_timeout,
+                )
+                .await?;
+        }
+
+        if resp.status() != StatusCode::MULTI_STATUS && resp.status() != StatusCode::OK {
+            return Ok(VolumeSpaceReport {
+                summary: BackendSpace::default(),
+                volumes: Vec::new(),
+            });
+        }
+
+        let text = resp.text().await.unwrap_or_default();
+        let base_url_path = Self::uri_path_and_query(&url_str);
+        let base_dir_clean = decode_url_path(base_url_path.split('?').next().unwrap_or("/"));
+        let base_dir_norm = base_dir_clean.trim_end_matches('/');
+
+        Ok(parse_webdav_quota_multistatus(
+            &text,
+            base_dir_norm,
+            base_root_is_slash,
+        ))
+    }
+}
+
+/// Returns `true` if `xml` contains any opening or self-closing tag matching `local_name`
+/// regardless of namespace prefix (e.g. `<D:collection/>`, `<collection />`, `<d:collection>`).
+fn has_xml_element(xml: &str, local_name: &str) -> bool {
+    let lower = xml.to_ascii_lowercase();
+    let want = local_name.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < lower.len() {
+        let Some(rel_lt) = lower[i..].find('<') else {
+            break;
+        };
+        let start = i + rel_lt;
+        let Some(rel_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + rel_gt;
+        let tag_content = lower[start + 1..open_end].trim();
+        if !tag_content.starts_with('/')
+            && !tag_content.starts_with('!')
+            && !tag_content.starts_with('?')
+        {
+            let tag_name = tag_content
+                .trim_end_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let local = tag_name.rsplit(':').next().unwrap_or(tag_name);
+            if local == want {
+                return true;
+            }
+        }
+        i = open_end + 1;
+    }
+    false
+}
+
+fn parse_webdav_quota_entry(resp_block: &str) -> (bool, Option<(u64, u64)>) {
+    let mut is_collection = false;
+    let mut avail_opt: Option<i64> = None;
+    let mut used_opt: Option<i64> = None;
+
+    for propstat in extract_all_tag_bodies(resp_block, "propstat") {
+        let status_ok = extract_first_tag_body(&propstat, "status").is_some_and(|st| {
+            let clean = strip_xml_tags(&st);
+            clean.split_whitespace().any(|tok| tok == "200")
+        });
+        if !status_ok {
+            continue;
+        }
+        if let Some(rt) = extract_first_tag_body(&propstat, "resourcetype") {
+            if has_xml_element(&rt, "collection") {
+                is_collection = true;
+            }
+        }
+        if avail_opt.is_none() {
+            if let Some(raw) = extract_first_tag_body(&propstat, "quota-available-bytes") {
+                if let Ok(v) = strip_xml_tags(&raw).trim().parse::<i64>() {
+                    avail_opt = Some(v);
+                }
+            }
+        }
+        if used_opt.is_none() {
+            if let Some(raw) = extract_first_tag_body(&propstat, "quota-used-bytes") {
+                if let Ok(v) = strip_xml_tags(&raw).trim().parse::<i64>() {
+                    used_opt = Some(v);
+                }
+            }
+        }
+    }
+
+    // Negative values (e.g., Nextcloud/ownCloud `-3` unlimited, `-2` unknown, `-1` uncomputed)
+    // mean no finite storage quota applies.
+    let quota = match (used_opt, avail_opt) {
+        (Some(used), Some(avail)) if used >= 0 && avail >= 0 => {
+            let u = used as u64;
+            let a = avail as u64;
+            if u.saturating_add(a) > 0 {
+                Some((u, a))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    (is_collection, quota)
+}
+
+/// Parses an RFC 4331 `207 Multi-Status` XML body into a deduplicated `VolumeSpaceReport`.
+pub(crate) fn parse_webdav_quota_multistatus(
+    xml: &str,
+    base_dir_norm: &str,
+    base_root_is_slash: bool,
+) -> VolumeSpaceReport {
+    let mut root_sample: Option<StatvfsSample> = None;
+    let mut child_samples: Vec<StatvfsSample> = Vec::new();
+
+    for resp_block in extract_all_tag_bodies(xml, "response") {
+        let Some(raw_href) = extract_first_tag_body(&resp_block, "href") else {
+            continue;
+        };
+        let href_path = match url::Url::parse(raw_href.trim()) {
+            Ok(u) => decode_url_path(u.path()),
+            Err(_) => decode_url_path(raw_href.trim()),
+        };
+        let trimmed = href_path.trim_end_matches('/');
+        let (is_collection, quota_opt) = parse_webdav_quota_entry(&resp_block);
+        let Some((used_bytes, avail_bytes)) = quota_opt else {
+            continue;
+        };
+
+        if trimmed == base_dir_norm {
+            root_sample = StatvfsSample::from_webdav_quota(
+                String::from("/"),
+                String::from("/"),
+                used_bytes,
+                avail_bytes,
+            );
+            continue;
+        }
+
+        if !is_collection {
+            continue;
+        }
+
+        let child_name = if base_dir_norm.is_empty() {
+            trimmed.trim_start_matches('/')
+        } else if let Some(rest) = trimmed
+            .strip_prefix(base_dir_norm)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            rest
+        } else {
+            continue;
+        };
+        if child_name.is_empty()
+            || child_name.contains('/')
+            || check_remote_entry_name(child_name) != EntryNameCheck::Valid
+            || is_skippable_discovery_dir(child_name, base_root_is_slash)
+        {
+            continue;
+        }
+        let vfs_p = format!("/{child_name}");
+        if let Some(sample) =
+            StatvfsSample::from_webdav_quota(vfs_p.clone(), vfs_p, used_bytes, avail_bytes)
+        {
+            child_samples.push(sample);
+        }
+    }
+
+    let root = root_sample.unwrap_or_else(|| StatvfsSample::empty_root(String::from("/")));
+    let (report, _) = aggregate_statvfs_samples(
+        base_root_is_slash,
+        root,
+        child_samples,
+        Instant::now(),
+    );
+    report
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> BackendError {
@@ -1254,6 +1492,178 @@ mod tests {
             assert_eq!(got_hash.lock().unwrap().as_deref(), Some(expected_hash.as_slice()));
             assert_eq!(md.etag.as_deref(), Some("\"stream-ok\""));
             assert_eq!(max_progress.load(Ordering::SeqCst), payload_len as u64);
+        });
+    }
+
+    #[test]
+    fn webdav_rfc4331_quota_parses_single_unlimited_and_multivolume_synology() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const TIB: u64 = 1024 * GIB;
+
+        // 1. Nextcloud single-volume quota (root + subfolders report identical quota -> 1 volume)
+        let nc_xml = format!(
+            "<?xml version=\"1.0\"?>\
+             <d:multistatus xmlns:d=\"DAV:\">\
+               <d:response>\
+                 <d:href>/remote.php/dav/files/alice/</d:href>\
+                 <d:propstat>\
+                   <d:prop><d:resourcetype><d:collection/></d:resourcetype>\
+                     <d:quota-used-bytes>{}</d:quota-used-bytes>\
+                     <d:quota-available-bytes>{}</d:quota-available-bytes>\
+                   </d:prop><d:status>HTTP/1.1 200 OK</d:status>\
+                 </d:propstat>\
+               </d:response>\
+               <d:response>\
+                 <d:href>/remote.php/dav/files/alice/Documents/</d:href>\
+                 <d:propstat>\
+                   <d:prop><d:resourcetype><d:collection/></d:resourcetype>\
+                     <d:quota-used-bytes>{}</d:quota-used-bytes>\
+                     <d:quota-available-bytes>{}</d:quota-available-bytes>\
+                   </d:prop><d:status>HTTP/1.1 200 OK</d:status>\
+                 </d:propstat>\
+               </d:response>\
+             </d:multistatus>",
+            40 * GIB,
+            60 * GIB,
+            40 * GIB,
+            60 * GIB
+        );
+        let nc_rep = parse_webdav_quota_multistatus(&nc_xml, "/remote.php/dav/files/alice", true);
+        assert_eq!(nc_rep.volumes.len(), 1);
+        assert_eq!(nc_rep.summary.total_bytes, 100 * GIB);
+        assert_eq!(nc_rep.summary.free_bytes, 60 * GIB);
+
+        // 2. Nextcloud unlimited quota (`-3`) cleanly falls back to virtual 1 PiB with empty volumes
+        let unlim_xml = "<?xml version=\"1.0\"?>\
+            <d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/</d:href>\
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>\
+            <d:quota-used-bytes>12345</d:quota-used-bytes>\
+            <d:quota-available-bytes>-3</d:quota-available-bytes>\
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let unlim_rep = parse_webdav_quota_multistatus(unlim_xml, "/dav", true);
+        assert!(unlim_rep.volumes.is_empty());
+        assert_eq!(unlim_rep.summary, BackendSpace::default());
+
+        // 3. Synology WebDAV multi-volume root: small OS root + 2 shared folders on 16 TiB vol1
+        //    + 1 folder on 12 TiB vol2 + a plain file ignored -> 2 unique volumes, zero double-count
+        let syno_xml = format!(
+            "<?xml version=\"1.0\"?>\
+             <D:multistatus xmlns:D=\"DAV:\">\
+               <D:response><D:href>/</D:href>\
+                 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>\
+                 <D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+                 <D:propstat><D:prop><D:quota-available-bytes/><D:quota-used-bytes/></D:prop>\
+                 <D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>\
+               </D:response>\
+               <D:response><D:href>/Media/</D:href>\
+                 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>\
+                   <D:quota-used-bytes>{}</D:quota-used-bytes>\
+                   <D:quota-available-bytes>{}</D:quota-available-bytes>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+               <D:response><D:href>/Backup/</D:href>\
+                 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>\
+                   <D:quota-used-bytes>{}</D:quota-used-bytes>\
+                   <D:quota-available-bytes>{}</D:quota-available-bytes>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+               <D:response><D:href>/Archive/</D:href>\
+                 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>\
+                   <D:quota-used-bytes>{}</D:quota-used-bytes>\
+                   <D:quota-available-bytes>{}</D:quota-available-bytes>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+               <D:response><D:href>/readme.txt</D:href>\
+                 <D:propstat><D:prop><D:resourcetype/>\
+                   <D:quota-used-bytes>{}</D:quota-used-bytes>\
+                   <D:quota-available-bytes>{}</D:quota-available-bytes>\
+                 </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+             </D:multistatus>",
+            9 * TIB,
+            7 * TIB,
+            9 * TIB,
+            7 * TIB,
+            8 * TIB,
+            4 * TIB,
+            TIB,
+            TIB,
+        );
+        let syno_rep = parse_webdav_quota_multistatus(&syno_xml, "", true);
+        assert_eq!(syno_rep.volumes.len(), 2);
+        assert_eq!(syno_rep.summary.total_bytes, 28 * TIB);
+        assert_eq!(syno_rep.summary.free_bytes, 11 * TIB);
+        let vol1 = syno_rep
+            .volumes
+            .iter()
+            .find(|v| v.total_bytes == 16 * TIB)
+            .expect("vol1 present");
+        assert_eq!(vol1.paths, vec!["/Backup", "/Media"]);
+    }
+
+    #[test]
+    fn webdav_rfc4331_propfind_depth1_fallback_to_depth0() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("depth: 1") {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">\
+                            <D:response><D:href>/dav/</D:href><D:propstat>\
+                            <D:prop><D:resourcetype><D:collection/></D:resourcetype>\
+                            <D:quota-used-bytes>2147483648</D:quota-used-bytes>\
+                            <D:quota-available-bytes>8589934592</D:quota-available-bytes>\
+                            </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+                            </D:response></D:multistatus>";
+                        let resp = format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        break;
+                    }
+                }
+            });
+
+            let endpoint = format!("http://{addr}/dav");
+            let (dav, _) = WebDavDavClient::new(
+                &endpoint,
+                "/",
+                None,
+                None,
+                None,
+                &TlsCertPolicy::SystemRoots,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            let rep = dav.query_volume_space_report(true).await.unwrap();
+            let _ = srv.await;
+
+            assert_eq!(rep.volumes.len(), 1);
+            assert_eq!(rep.summary.total_bytes, 10 * 1024 * 1024 * 1024);
+            assert_eq!(rep.summary.free_bytes, 8 * 1024 * 1024 * 1024);
         });
     }
 }

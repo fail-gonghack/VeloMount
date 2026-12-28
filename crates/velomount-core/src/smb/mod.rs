@@ -21,7 +21,8 @@ use aes::Aes128;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use md5::Md5;
 use sha2::Sha256;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -36,6 +37,7 @@ use crate::backend::{
 use crate::security::{
     check_remote_entry_name, normalize_base_root, EntryNameCheck, SecretString,
 };
+use crate::volume_space::SPACE_CACHE_TTL;
 
 type HmacMd5 = Hmac<Md5>;
 type HmacSha256 = Hmac<Sha256>;
@@ -173,6 +175,7 @@ pub struct SmbBackend {
     rt: Runtime,
     meta_sess: AsyncMutex<Option<SmbSession>>,
     data_sess: AsyncMutex<Option<SmbSession>>,
+    space_cache: Mutex<Option<(Instant, BackendSpace)>>,
 }
 
 impl SmbBackend {
@@ -208,6 +211,7 @@ impl SmbBackend {
             rt,
             meta_sess: AsyncMutex::new(Some(init_sess)),
             data_sess: AsyncMutex::new(None),
+            space_cache: Mutex::new(None),
         };
 
         // Verify configured `base_root` exists inside the share
@@ -297,8 +301,17 @@ impl StorageBackend for SmbBackend {
     }
 
     fn space_info(&self) -> BackendResult<BackendSpace> {
+        {
+            let guard = self.space_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, sp)) = *guard {
+                if ts.elapsed() < SPACE_CACHE_TTL {
+                    return Ok(sp);
+                }
+            }
+        }
+
         let root_smb = self.to_share_backslash_path("/")?;
-        self.rt.block_on(self.with_lane(false, |sess| {
+        let space = self.rt.block_on(self.with_lane(false, |sess| {
             let p = root_smb.clone();
             Box::pin(async move {
                 let (fid, _) = smb_create(
@@ -333,7 +346,14 @@ impl StorageBackend for SmbBackend {
                 }
                 Ok(BackendSpace::default())
             })
-        }))
+        }))?;
+
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), space));
+        Ok(space)
+    }
+
+    fn invalidate_space_cache(&self) {
+        *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn stat(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
