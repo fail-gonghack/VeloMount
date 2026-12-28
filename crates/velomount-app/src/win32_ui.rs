@@ -253,6 +253,7 @@ pub const NIF_INFO: u32 = 0x0000_0010;
 pub const NIIF_INFO: u32 = 0x0000_0001;
 pub const NIIF_WARNING: u32 = 0x0000_0002;
 pub const NIIF_ERROR: u32 = 0x0000_0003;
+pub const NIIF_NOSOUND: u32 = 0x0000_0010;
 
 // Registry & SHBrowseForFolder / SHChangeNotify constants
 pub const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;

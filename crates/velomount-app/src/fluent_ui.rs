@@ -21,6 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::config::ProfileBackendKind;
+use crate::drive_icon::{
+    ICON_IDX_DROPBOX, ICON_IDX_FTP, ICON_IDX_GDRIVE, ICON_IDX_HTTP, ICON_IDX_LOCAL, ICON_IDX_MEGA,
+    ICON_IDX_NFS, ICON_IDX_ONEDRIVE, ICON_IDX_S3, ICON_IDX_SFTP, ICON_IDX_SMB, ICON_IDX_WEBDAV,
+};
 use crate::win32_ui::{
     catch_wndproc, scale_dpi, to_wide, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteDC,
@@ -314,14 +318,14 @@ pub fn backend_visual_spec(
         (ProfileBackendKind::Sftp, false) => (
             "SFTP",
             ICON_SHIELD,
-            Color::rgb(225, 239, 254),
-            Color::rgb(0, 103, 192),
+            Color::rgb(218, 246, 236),
+            Color::rgb(12, 134, 96),
         ),
         (ProfileBackendKind::Sftp, true) => (
             "SFTP",
             ICON_SHIELD,
-            Color::rgb(26, 52, 82),
-            Color::rgb(96, 205, 255),
+            Color::rgb(30, 42, 50),
+            Color::rgb(52, 232, 168),
         ),
         (ProfileBackendKind::Ftp, false) => (
             "FTP/FTPS",
@@ -398,38 +402,38 @@ pub fn backend_visual_spec(
         (ProfileBackendKind::OneDrive, false) => (
             "OneDrive",
             ICON_CLOUD,
-            Color::rgb(224, 242, 254),
-            Color::rgb(2, 119, 189),
+            Color::rgb(216, 244, 255),
+            Color::rgb(0, 146, 224),
         ),
         (ProfileBackendKind::OneDrive, true) => (
             "OneDrive",
             ICON_CLOUD,
-            Color::rgb(22, 58, 84),
-            Color::rgb(125, 211, 252),
+            Color::rgb(20, 56, 78),
+            Color::rgb(64, 206, 255),
         ),
         (ProfileBackendKind::Dropbox, false) => (
             "Dropbox",
             ICON_CLOUD,
-            Color::rgb(219, 234, 254),
-            Color::rgb(0, 97, 255),
+            Color::rgb(219, 232, 255),
+            Color::rgb(0, 74, 230),
         ),
         (ProfileBackendKind::Dropbox, true) => (
             "Dropbox",
             ICON_CLOUD,
-            Color::rgb(23, 47, 94),
-            Color::rgb(147, 197, 253),
+            Color::rgb(24, 40, 92),
+            Color::rgb(104, 158, 255),
         ),
         (ProfileBackendKind::GoogleDrive, false) => (
             "Google Drive",
             ICON_CLOUD,
-            Color::rgb(214, 245, 230),
-            Color::rgb(15, 123, 85),
+            Color::rgb(232, 245, 238),
+            Color::rgb(22, 136, 72),
         ),
         (ProfileBackendKind::GoogleDrive, true) => (
             "Google Drive",
             ICON_CLOUD,
-            Color::rgb(22, 62, 48),
-            Color::rgb(110, 231, 183),
+            Color::rgb(34, 42, 50),
+            Color::rgb(240, 244, 250),
         ),
         (ProfileBackendKind::LocalFolder, false) => (
             crate::i18n::t("backend.short.local_folder"),
@@ -1375,6 +1379,406 @@ impl FluentCanvas {
         }
     }
 
+    fn stroke_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, col: Color, width: f32) {
+        if col.a == 0 || width <= 0.0 || self.gp.is_null() {
+            return;
+        }
+        let Some(api) = gdiplus() else {
+            return;
+        };
+        unsafe {
+            let mut pen: *mut c_void = core::ptr::null_mut();
+            if (api.create_pen1)(col.to_argb(), width, 2, &mut pen) == 0 && !pen.is_null() {
+                let _ = (api.draw_line)(self.gp, pen, x1, y1, x2, y2);
+                let _ = (api.delete_pen)(pen);
+            }
+        }
+    }
+
+    fn fill_diamond(&self, cx: f32, cy: f32, rx: f32, ry: f32, fill: Color) {
+        if fill.a == 0 || rx <= 0.0 || ry <= 0.0 || self.gp.is_null() {
+            return;
+        }
+        let Some(api) = gdiplus() else {
+            return;
+        };
+        unsafe {
+            let mut path: *mut c_void = core::ptr::null_mut();
+            if (api.create_path)(0, &mut path) != 0 || path.is_null() {
+                return;
+            }
+            let _ = (api.start_path_figure)(path);
+            let _ = (api.add_path_line)(path, cx, cy - ry, cx + rx, cy);
+            let _ = (api.add_path_line)(path, cx + rx, cy, cx, cy + ry);
+            let _ = (api.add_path_line)(path, cx, cy + ry, cx - rx, cy);
+            let _ = (api.close_path_figure)(path);
+            let mut brush: *mut c_void = core::ptr::null_mut();
+            if (api.create_solid_fill)(fill.to_argb(), &mut brush) == 0 && !brush.is_null() {
+                let _ = (api.fill_path)(self.gp, brush, path);
+                let _ = (api.delete_brush)(brush);
+            }
+            let _ = (api.delete_path)(path);
+        }
+    }
+
+    /// Draws the unified 1:1 Dashboard protocol icon tile matching VeloMount's Windows 11 Explorer
+    /// drive icon badges (`icon_idx` = `1..=12`, matching `drive_icon::ICON_IDX_*` and `build.rs`).
+    pub fn draw_protocol_tile(&self, rc: RECT, icon_idx: i32, is_dark: bool) {
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w <= 4.0 || h <= 4.0 {
+            return;
+        }
+        let x = rc.left as f32;
+        let y = rc.top as f32;
+        let s = w.min(h);
+        let r = (s * 0.18).max(4.0);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        // Scale factor mapping our 32x32 logical glyph coordinates cleanly into `rc`
+        let u = s / 32.0;
+
+        let (bg, border, fg) = match (icon_idx, is_dark) {
+            (ICON_IDX_GDRIVE, true) => (
+                Color::rgb(34, 40, 48),
+                Color::rgba(0, 0, 0, 0),
+                Color::rgb(245, 248, 252),
+            ),
+            (ICON_IDX_GDRIVE, false) => (
+                Color::rgb(252, 253, 255),
+                Color::rgba(0, 0, 0, 0),
+                Color::rgb(42, 48, 58),
+            ),
+            (ICON_IDX_ONEDRIVE, true) => (
+                Color::rgb(20, 56, 78),
+                Color::rgba(44, 196, 250, 74),
+                Color::rgb(64, 206, 255),
+            ),
+            (ICON_IDX_ONEDRIVE, false) => (
+                Color::rgb(218, 244, 255),
+                Color::rgba(0, 146, 224, 64),
+                Color::rgb(0, 134, 214),
+            ),
+            (ICON_IDX_DROPBOX, true) => (
+                Color::rgb(22, 38, 88),
+                Color::rgba(78, 140, 255, 80),
+                Color::rgb(96, 152, 255),
+            ),
+            (ICON_IDX_DROPBOX, false) => (
+                Color::rgb(220, 232, 255),
+                Color::rgba(0, 74, 230, 64),
+                Color::rgb(0, 82, 230),
+            ),
+            (ICON_IDX_MEGA, true) => (
+                Color::rgb(64, 24, 28),
+                Color::rgba(236, 40, 46, 92),
+                Color::rgb(248, 84, 90),
+            ),
+            (ICON_IDX_MEGA, false) => (
+                Color::rgb(254, 226, 226),
+                Color::rgba(210, 28, 34, 72),
+                Color::rgb(214, 28, 34),
+            ),
+            (ICON_IDX_WEBDAV, true) => (
+                Color::rgb(52, 38, 84),
+                Color::rgba(148, 86, 248, 82),
+                Color::rgb(184, 142, 255),
+            ),
+            (ICON_IDX_WEBDAV, false) => (
+                Color::rgb(237, 233, 254),
+                Color::rgba(109, 40, 217, 62),
+                Color::rgb(112, 42, 220),
+            ),
+            (ICON_IDX_S3, true) => (
+                Color::rgb(70, 42, 22),
+                Color::rgba(255, 148, 20, 82),
+                Color::rgb(255, 168, 56),
+            ),
+            (ICON_IDX_S3, false) => (
+                Color::rgb(255, 237, 213),
+                Color::rgba(206, 84, 8, 64),
+                Color::rgb(214, 96, 12),
+            ),
+            (ICON_IDX_SFTP, true) => (
+                Color::rgb(28, 38, 46),
+                Color::rgba(52, 232, 168, 84),
+                Color::rgb(52, 232, 168),
+            ),
+            (ICON_IDX_SFTP, false) => (
+                Color::rgb(220, 247, 238),
+                Color::rgba(12, 134, 96, 66),
+                Color::rgb(10, 126, 88),
+            ),
+            (ICON_IDX_SMB, true) => (
+                Color::rgb(38, 42, 86),
+                Color::rgba(106, 112, 244, 82),
+                Color::rgb(154, 162, 255),
+            ),
+            (ICON_IDX_SMB, false) => (
+                Color::rgb(226, 232, 255),
+                Color::rgba(67, 56, 202, 62),
+                Color::rgb(72, 62, 212),
+            ),
+            (ICON_IDX_NFS, true) => (
+                Color::rgb(24, 58, 38),
+                Color::rgba(40, 188, 94, 82),
+                Color::rgb(82, 224, 134),
+            ),
+            (ICON_IDX_NFS, false) => (
+                Color::rgb(220, 252, 231),
+                Color::rgba(21, 128, 61, 62),
+                Color::rgb(21, 134, 64),
+            ),
+            (ICON_IDX_FTP, true) => (
+                Color::rgb(20, 60, 58),
+                Color::rgba(24, 188, 170, 82),
+                Color::rgb(74, 224, 206),
+            ),
+            (ICON_IDX_FTP, false) => (
+                Color::rgb(206, 250, 242),
+                Color::rgba(13, 148, 136, 62),
+                Color::rgb(13, 138, 126),
+            ),
+            (ICON_IDX_HTTP, true) => (
+                Color::rgb(20, 54, 70),
+                Color::rgba(16, 176, 208, 82),
+                Color::rgb(78, 214, 240),
+            ),
+            (ICON_IDX_HTTP, false) => (
+                Color::rgb(220, 244, 252),
+                Color::rgba(12, 114, 146, 62),
+                Color::rgb(12, 128, 162),
+            ),
+            (ICON_IDX_LOCAL, true) => (
+                Color::rgb(50, 54, 60),
+                Color::rgba(156, 166, 180, 74),
+                Color::rgb(198, 206, 218),
+            ),
+            _ => (
+                Color::rgb(232, 235, 240),
+                Color::rgba(92, 102, 116, 64),
+                Color::rgb(72, 82, 96),
+            ),
+        };
+
+        self.fill_round_rect_f(x, y, w, h, r, bg);
+        if icon_idx == ICON_IDX_GDRIVE {
+            // Iconic Google 4-color quadrant border drawn as 4 direct open paths (never mutates clip!)
+            let bw = (u * 1.65).max(1.8);
+            let x0 = x + bw * 0.5;
+            let y0 = y + bw * 0.5;
+            let w0 = (w - bw).max(2.0);
+            let h0 = (h - bw).max(2.0);
+            let r0 = (r - bw * 0.4).clamp(1.0, (w0.min(h0) * 0.45).max(1.0));
+            let d = r0 * 2.0;
+            let mx = x0 + w0 * 0.5;
+            let my = y0 + h0 * 0.5;
+            let x1 = x0 + w0;
+            let y1 = y0 + h0;
+
+            if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
+                struct CornerArc {
+                    col: Color,
+                    a0: (f32, f32),
+                    a1: (f32, f32),
+                    arc: (f32, f32, f32),
+                    b0: (f32, f32),
+                    b1: (f32, f32),
+                }
+                let corners = [
+                    // Top-Left: Google Blue
+                    CornerArc { col: Color::rgb(66, 133, 244), a0: (x0, my), a1: (x0, y0 + r0), arc: (x0, y0, 180.0), b0: (x0 + r0, y0), b1: (mx, y0) },
+                    // Top-Right: Google Red
+                    CornerArc { col: Color::rgb(234, 67, 53), a0: (mx, y0), a1: (x1 - r0, y0), arc: (x1 - d, y0, 270.0), b0: (x1, y0 + r0), b1: (x1, my) },
+                    // Bottom-Right: Google Gold
+                    CornerArc { col: Color::rgb(244, 180, 0), a0: (x1, my), a1: (x1, y1 - r0), arc: (x1 - d, y1 - d, 0.0), b0: (x1 - r0, y1), b1: (mx, y1) },
+                    // Bottom-Left: Google Green
+                    CornerArc { col: Color::rgb(52, 168, 83), a0: (mx, y1), a1: (x0 + r0, y1), arc: (x0, y1 - d, 90.0), b0: (x0, y1 - r0), b1: (x0, my) },
+                ];
+                for c in &corners {
+                    unsafe {
+                        let mut path: *mut c_void = core::ptr::null_mut();
+                        if (api.create_path)(0, &mut path) == 0 && !path.is_null() {
+                            let _ = (api.start_path_figure)(path);
+                            let _ = (api.add_path_line)(path, c.a0.0, c.a0.1, c.a1.0, c.a1.1);
+                            let _ = (api.add_path_arc)(path, c.arc.0, c.arc.1, d, d, c.arc.2, 90.0);
+                            let _ = (api.add_path_line)(path, c.b0.0, c.b0.1, c.b1.0, c.b1.1);
+                            let mut pen: *mut c_void = core::ptr::null_mut();
+                            if (api.create_pen1)(c.col.to_argb(), bw, 2, &mut pen) == 0
+                                && !pen.is_null()
+                            {
+                                let _ = (api.draw_path)(self.gp, pen, path);
+                                let _ = (api.delete_pen)(pen);
+                            }
+                            let _ = (api.delete_path)(path);
+                        }
+                    }
+                }
+            }
+        } else if border.a > 0 {
+            self.stroke_round_rect_f(
+                x + 0.5,
+                y + 0.5,
+                (w - 1.0).max(1.0),
+                (h - 1.0).max(1.0),
+                (r - 0.5).max(1.0),
+                border,
+                1.0,
+            );
+        }
+
+        // Draw matching 1:1 vector symbol inside tile
+        let sw = (u * 2.15).max(1.8);
+        match icon_idx {
+            ICON_IDX_GDRIVE => {
+                // Crisp 'V' inside Google 4-color rim
+                self.stroke_line(cx - 5.2 * u, cy - 4.0 * u, cx, cy + 4.8 * u, fg, sw * 1.15);
+                self.stroke_line(cx, cy + 4.8 * u, cx + 5.2 * u, cy - 4.0 * u, fg, sw * 1.15);
+            }
+            ICON_IDX_ONEDRIVE => {
+                // Soft puffy OneDrive cloud
+                self.fill_round_rect_f(
+                    cx - 6.8 * u,
+                    cy - 0.1 * u,
+                    13.8 * u,
+                    5.4 * u,
+                    2.7 * u,
+                    fg,
+                );
+                self.fill_circle(cx - 3.3 * u, cy + 0.3 * u, 3.6 * u, fg);
+                self.fill_circle(cx + 1.2 * u, cy - 1.6 * u, 4.6 * u, fg);
+                self.fill_circle(cx + 4.6 * u, cy + 1.1 * u, 3.0 * u, fg);
+            }
+            ICON_IDX_DROPBOX => {
+                // Crisp angular Open Box / Diamond (unmistakably different from OneDrive's round cloud!)
+                self.fill_diamond(cx, cy - 2.6 * u, 6.6 * u, 3.6 * u, fg);
+                self.fill_diamond(cx, cy + 3.4 * u, 4.2 * u, 2.5 * u, fg);
+                self.stroke_line(cx - 5.8 * u, cy + 1.0 * u, cx - 0.8 * u, cy + 4.2 * u, fg, sw);
+                self.stroke_line(cx + 5.8 * u, cy + 1.0 * u, cx + 0.8 * u, cy + 4.2 * u, fg, sw);
+            }
+            ICON_IDX_MEGA => {
+                // Bold geometric 'M'
+                self.stroke_line(cx - 5.5 * u, cy + 5.2 * u, cx - 5.5 * u, cy - 5.0 * u, fg, sw * 1.1);
+                self.stroke_line(cx + 5.5 * u, cy + 5.2 * u, cx + 5.5 * u, cy - 5.0 * u, fg, sw * 1.1);
+                self.stroke_line(cx - 5.2 * u, cy - 4.6 * u, cx, cy + 1.6 * u, fg, sw * 1.05);
+                self.stroke_line(cx, cy + 1.6 * u, cx + 5.2 * u, cy - 4.6 * u, fg, sw * 1.05);
+            }
+            ICON_IDX_SFTP => {
+                // Iconic SSH terminal prompt `>_`
+                self.stroke_line(cx - 5.8 * u, cy - 4.2 * u, cx - 0.8 * u, cy, fg, sw * 1.12);
+                self.stroke_line(cx - 5.8 * u, cy + 4.2 * u, cx - 0.8 * u, cy, fg, sw * 1.12);
+                self.stroke_line(cx + 1.0 * u, cy + 4.2 * u, cx + 6.4 * u, cy + 4.2 * u, fg, sw * 1.08);
+            }
+            ICON_IDX_WEBDAV => {
+                // Clean WebDAV Globe
+                let rad = 6.4 * u;
+                if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
+                    unsafe {
+                        let mut pen: *mut c_void = core::ptr::null_mut();
+                        if (api.create_pen1)(fg.to_argb(), sw * 0.85, 2, &mut pen) == 0
+                            && !pen.is_null()
+                        {
+                            let _ = (api.draw_arc)(
+                                self.gp,
+                                pen,
+                                cx - rad,
+                                cy - rad,
+                                rad * 2.0,
+                                rad * 2.0,
+                                0.0,
+                                360.0,
+                            );
+                            let _ = (api.draw_line)(self.gp, pen, cx - rad, cy, cx + rad, cy);
+                            let _ = (api.draw_line)(self.gp, pen, cx, cy - rad, cx, cy + rad);
+                            let _ = (api.delete_pen)(pen);
+                        }
+                    }
+                }
+            }
+            ICON_IDX_S3 => {
+                // Stacked S3 cylinder / bucket bars
+                for dy in [-4.4f32, 0.0, 4.4] {
+                    self.fill_round_rect_f(
+                        cx - 5.8 * u,
+                        cy + (dy - 1.55) * u,
+                        11.6 * u,
+                        3.1 * u,
+                        1.55 * u,
+                        fg,
+                    );
+                }
+            }
+            ICON_IDX_SMB => {
+                // SMB shared network 3-node icon
+                self.stroke_line(cx - 4.4 * u, cy, cx + 4.0 * u, cy - 4.2 * u, fg, sw * 0.85);
+                self.stroke_line(cx - 4.4 * u, cy, cx + 4.0 * u, cy + 4.2 * u, fg, sw * 0.85);
+                self.fill_circle(cx - 4.4 * u, cy, 2.3 * u, fg);
+                self.fill_circle(cx + 4.0 * u, cy - 4.2 * u, 2.3 * u, fg);
+                self.fill_circle(cx + 4.0 * u, cy + 4.2 * u, 2.3 * u, fg);
+            }
+            ICON_IDX_NFS => {
+                // NFS 2-tier server stack
+                for dy in [-3.1f32, 3.1] {
+                    self.fill_round_rect_f(
+                        cx - 6.2 * u,
+                        cy + (dy - 2.1) * u,
+                        12.4 * u,
+                        4.2 * u,
+                        1.2 * u,
+                        fg,
+                    );
+                }
+            }
+            ICON_IDX_FTP => {
+                // Bidirectional transfer arrows `⇄`
+                self.stroke_line(cx - 5.6 * u, cy - 2.8 * u, cx + 5.2 * u, cy - 2.8 * u, fg, sw * 0.9);
+                self.stroke_line(cx + 2.4 * u, cy - 5.4 * u, cx + 5.4 * u, cy - 2.8 * u, fg, sw * 0.85);
+                self.stroke_line(cx - 5.2 * u, cy + 2.8 * u, cx + 5.6 * u, cy + 2.8 * u, fg, sw * 0.9);
+                self.stroke_line(cx - 2.4 * u, cy + 5.4 * u, cx - 5.4 * u, cy + 2.8 * u, fg, sw * 0.85);
+            }
+            ICON_IDX_HTTP => {
+                // Interlocking web link pills
+                self.stroke_round_rect_f(
+                    cx - 6.6 * u,
+                    cy - 2.6 * u,
+                    8.2 * u,
+                    5.2 * u,
+                    2.6 * u,
+                    fg,
+                    sw * 0.85,
+                );
+                self.stroke_round_rect_f(
+                    cx - 1.6 * u,
+                    cy - 2.6 * u,
+                    8.2 * u,
+                    5.2 * u,
+                    2.6 * u,
+                    fg,
+                    sw * 0.85,
+                );
+            }
+            _ => {
+                // Clean folder silhouette (LocalFolder)
+                self.fill_round_rect_f(
+                    cx - 6.0 * u,
+                    cy - 5.2 * u,
+                    5.6 * u,
+                    3.0 * u,
+                    1.0 * u,
+                    fg,
+                );
+                self.fill_round_rect_f(
+                    cx - 6.0 * u,
+                    cy - 3.0 * u,
+                    12.0 * u,
+                    8.0 * u,
+                    1.5 * u,
+                    fg,
+                );
+            }
+        }
+    }
+
     /// Draws authentic WinUI 3 `4px`-rounded `TextBox` chrome around an inset borderless `EDIT`:
     /// - Exact same interior `bg_input` fill as `WM_CTLCOLOREDIT` (zero halo/donut seam!)
     /// - Crisp `1px` outer hairline border
@@ -1804,6 +2208,110 @@ impl FluentCanvas {
                 };
             self.fill_circle(x + r, y + r, knob_r, p.toggle_off_knob);
         }
+    }
+
+    /// Draws a 3-state "traffic-light" WinUI 3 pill switch (`50x20` logical px):
+    /// - `state == 0` (`Off`): neutral outline track + left grey knob
+    /// - `state == 1` (`ErrorsOnly`): warm Fluent amber track + centered white knob
+    /// - `state == 2` (`All`): Fluent cobalt accent track + right white knob
+    ///
+    /// Subtle tick dots sit on the two unselected slots so the 3-step affordance is immediate.
+    pub fn draw_tri_toggle_switch(
+        &self,
+        rc: RECT,
+        state: u8,
+        hovered: bool,
+        enabled: bool,
+        p: &FluentPalette,
+        dpi: u32,
+    ) {
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        let r = h * 0.5;
+        let x = rc.left as f32;
+        let y = rc.top as f32;
+
+        let slot = state.min(2) as usize;
+        let centers = [x + r, x + w * 0.5, x + w - r];
+        let cy = y + r;
+
+        let (track_fill, track_border, knob_col, dot_col) = match slot {
+            0 => {
+                let fill = if hovered && enabled {
+                    p.toggle_off_hover
+                } else {
+                    p.toggle_off_bg
+                };
+                let dot = if p.is_dark {
+                    Color::rgba(255, 255, 255, 80)
+                } else {
+                    Color::rgba(0, 0, 0, 74)
+                };
+                (fill, Some(p.toggle_off_border), p.toggle_off_knob, dot)
+            }
+            1 => {
+                let fill = if !enabled {
+                    p.text_muted
+                } else if p.is_dark {
+                    if hovered {
+                        Color::rgb(232, 166, 36)
+                    } else {
+                        Color::rgb(216, 150, 20)
+                    }
+                } else if hovered {
+                    Color::rgb(188, 114, 0)
+                } else {
+                    Color::rgb(208, 130, 0)
+                };
+                (fill, None, p.toggle_on_knob, Color::rgba(255, 255, 255, 118))
+            }
+            _ => {
+                let fill = if !enabled {
+                    p.text_muted
+                } else if hovered {
+                    p.accent_hover
+                } else {
+                    p.accent
+                };
+                (fill, None, p.toggle_on_knob, Color::rgba(255, 255, 255, 118))
+            }
+        };
+
+        self.fill_round_rect_f(x, y, w, h, r, track_fill);
+        if let Some(bd) = track_border {
+            self.stroke_round_rect_f(
+                x + 0.6,
+                y + 0.6,
+                (w - 1.2).max(1.0),
+                (h - 1.2).max(1.0),
+                (r - 0.6).max(1.0),
+                bd,
+                scale_dpi(1, dpi).max(1) as f32 * 1.15,
+            );
+        }
+
+        let dot_r = (h * 0.085).max(1.35);
+        for (idx, &cx) in centers.iter().enumerate() {
+            if idx != slot {
+                self.fill_circle(cx, cy, dot_r, dot_col);
+            }
+        }
+
+        let hover_bump = if hovered && enabled {
+            scale_dpi(1, dpi) as f32 * 0.45
+        } else {
+            0.0
+        };
+        let knob_r = (if slot == 0 { h * 0.27 } else { h * 0.30 }) + hover_bump;
+        if slot != 0 {
+            self.fill_circle(
+                centers[slot],
+                cy + (h * 0.03).max(0.75),
+                knob_r,
+                Color::rgba(0, 0, 0, 42),
+            );
+        }
+        self.fill_circle(centers[slot], cy, knob_r, knob_col);
     }
 
     /// Draws an anti-aliased Windows 11 `ProgressRing` spinner arc (`phase_deg` rotates 0..360).

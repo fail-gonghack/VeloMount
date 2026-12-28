@@ -36,7 +36,7 @@ use about_wnd::{
 use activity_log::{
     activity_log_window_hwnd, close_activity_log_if_open, show_activity_log_window,
 };
-use config::{AppConfig, DriveProfile, ProfileBackendKind};
+use config::{AppConfig, DriveProfile, NotificationMode, ProfileBackendKind};
 use disk_cache_wnd::{
     close_disk_cache_wnd_if_open, disk_cache_window_hwnd, show_disk_cache_window,
 };
@@ -112,10 +112,16 @@ fn run_self_test() -> Result<(), String> {
     );
     println!("[1/7] Verified Windows DPAPI secret encryption & zero-plaintext JSON persistence");
 
-    let embedded_icon = drive_icon::resolve_current_exe_icon_spec().ok_or_else(|| {
-        String::from("velomount.exe must embed a valid multi-size .ico resource for mounted drive icons")
-    })?;
-    println!("[1b/7] Verified embedded multi-size .ico drive logo resource: {embedded_icon}");
+    let icon_count = drive_icon::embedded_icon_count();
+    if icon_count < drive_icon::EMBEDDED_ICON_TOTAL {
+        return Err(format!(
+            "velomount.exe must embed {} multi-size .ico resources (app + 12 protocol drive icons), found {icon_count}",
+            drive_icon::EMBEDDED_ICON_TOTAL
+        ));
+    }
+    let embedded_icon = drive_icon::resolve_current_exe_icon_spec_at(drive_icon::ICON_IDX_GDRIVE)
+        .ok_or_else(|| String::from("velomount.exe missing embedded drive icon resource"))?;
+    println!("[1b/7] Verified {icon_count} embedded multi-size .ico resources (app + 12 brand drive icons, e.g. {embedded_icon})");
 
     // 2. Create MountManager + TrayHost (never touches user's real %APPDATA% profiles.json)
     let live_prof = DriveProfile {
@@ -139,6 +145,7 @@ fn run_self_test() -> Result<(), String> {
     let manager = MountManager::new(AppConfig {
         profiles: vec![live_prof.clone(), ro_prof.clone()],
         notifications_enabled: true,
+        notification_mode: Some(NotificationMode::All),
         ..AppConfig::default()
     });
     let tray = TrayHost::create(manager.clone(), true)?;
@@ -344,8 +351,9 @@ fn main() {
     }
 
     init_modern_visual_styles_and_dpi();
-    // Self-heal any orphaned Explorer drive icon registrations left if a prior run crashed.
+    // Self-heal any orphaned Explorer drive icon/label registrations left if a prior run crashed.
     let _ = drive_icon::cleanup_stale_drive_icons();
+    let _ = drive_icon::cleanup_stale_drive_labels();
     // Ensure pre-v0.1.3 Windows startup entries pass `--minimized` so logon stays unobtrusive.
     ensure_startup_minimized_flag();
 

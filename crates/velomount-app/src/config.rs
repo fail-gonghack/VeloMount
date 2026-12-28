@@ -590,13 +590,61 @@ pub fn import_profiles_from_json_file(path: &Path) -> Result<Vec<DriveProfile>, 
     Ok(parsed)
 }
 
+/// Three-level Windows notification preference shown as a traffic-light tri-state toggle
+/// (`Off` = muted, `ErrorsOnly` = warnings/errors only, `All` = include mount info notices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    Off,
+    ErrorsOnly,
+    All,
+}
+
+impl NotificationMode {
+    pub const fn as_index(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::ErrorsOnly => 1,
+            Self::All => 2,
+        }
+    }
+
+    pub const fn from_index(idx: u8) -> Self {
+        match idx {
+            0 => Self::Off,
+            1 => Self::ErrorsOnly,
+            _ => Self::All,
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Off => Self::ErrorsOnly,
+            Self::ErrorsOnly => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+
+    pub const fn allows_info(self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub const fn allows_warning_or_error(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub profiles: Vec<DriveProfile>,
-    /// Show tray balloon notifications (`NIF_INFO`) on mount events and background upload failures.
+    /// Legacy boolean flag kept synchronized with `notification_mode` for backward compatibility.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// Granular 3-level notification mode (`off` / `errors_only` / `all`).
+    /// When absent in older `profiles.json` files, falls back to `notifications_enabled`.
+    #[serde(default)]
+    pub notification_mode: Option<NotificationMode>,
     /// UI language preference (`"auto"` to follow Windows UI language, or `"en"`, `"ko"`, ...).
     #[serde(default = "default_language")]
     pub language: String,
@@ -609,11 +657,32 @@ pub struct AppConfig {
     pub disk_cache: DiskCacheAppConfig,
 }
 
+impl AppConfig {
+    /// Returns the effective 3-level notification mode, migrating older `profiles.json` files
+    /// that only persisted `notifications_enabled: bool`.
+    pub fn effective_notification_mode(&self) -> NotificationMode {
+        if let Some(mode) = self.notification_mode {
+            mode
+        } else if self.notifications_enabled {
+            NotificationMode::All
+        } else {
+            NotificationMode::Off
+        }
+    }
+
+    /// Updates both `notification_mode` and legacy `notifications_enabled` atomically.
+    pub fn set_notification_mode(&mut self, mode: NotificationMode) {
+        self.notification_mode = Some(mode);
+        self.notifications_enabled = mode != NotificationMode::Off;
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
             notifications_enabled: true,
+            notification_mode: Some(NotificationMode::ErrorsOnly),
             language: default_language(),
             lock_owner_name: String::new(),
             disk_cache: DiskCacheAppConfig::default(),
@@ -1002,5 +1071,38 @@ mod tests {
 
         let _ = fs::remove_file(&export_path);
         let _ = fs::remove_file(&tmp_json);
+    }
+
+    #[test]
+    fn notification_mode_defaults_migrates_legacy_json_and_cycles() {
+        // 1. Fresh default starts in recommended ErrorsOnly (middle amber state)
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.effective_notification_mode(), NotificationMode::ErrorsOnly);
+        assert!(fresh.notifications_enabled);
+
+        // 2. Legacy JSON without `notification_mode` respects `notifications_enabled`
+        let leg_off: AppConfig =
+            serde_json::from_str(r#"{"profiles":[],"notifications_enabled":false}"#).unwrap();
+        assert_eq!(leg_off.effective_notification_mode(), NotificationMode::Off);
+
+        let leg_on: AppConfig =
+            serde_json::from_str(r#"{"profiles":[],"notifications_enabled":true}"#).unwrap();
+        assert_eq!(leg_on.effective_notification_mode(), NotificationMode::All);
+
+        // 3. Explicit `notification_mode` round-trips and keeps legacy flag synced
+        let mut cfg = AppConfig::default();
+        cfg.set_notification_mode(NotificationMode::Off);
+        assert!(!cfg.notifications_enabled);
+        let round: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(round.effective_notification_mode(), NotificationMode::Off);
+
+        // 4. Full 3-state traffic-light cycle and index mapping
+        assert_eq!(NotificationMode::Off.as_index(), 0);
+        assert_eq!(NotificationMode::ErrorsOnly.as_index(), 1);
+        assert_eq!(NotificationMode::All.as_index(), 2);
+        assert_eq!(NotificationMode::Off.cycle_next(), NotificationMode::ErrorsOnly);
+        assert_eq!(NotificationMode::ErrorsOnly.cycle_next(), NotificationMode::All);
+        assert_eq!(NotificationMode::All.cycle_next(), NotificationMode::Off);
     }
 }

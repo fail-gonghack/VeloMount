@@ -35,9 +35,10 @@ use crate::about_wnd::{
 use crate::activity_log::show_activity_log_window;
 use crate::disk_cache_wnd::show_disk_cache_window;
 use crate::config::{
-    default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
-    SftpAuthKind, TlsTrustKind,
+    default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
+    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
+use crate::drive_icon::icon_index_for_profile;
 use crate::fluent_ui::{
     apply_win11_window_theme, backend_visual_spec, compute_scrollbar_thumb_rect,
     enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
@@ -434,6 +435,7 @@ struct DashLayoutPlan {
     max_scroll_logical: i32,
     rc_bottom_bar: RECT,
     rc_toggle_startup: RECT,
+    rc_notif_label: RECT,
     rc_toggle_notifs: RECT,
     rc_winfsp_btn: Option<RECT>,
     rc_lang_dropdown: RECT,
@@ -470,7 +472,7 @@ struct SettingsState {
     sel_hostkey_idx: usize,
 
     val_win_startup: bool,
-    val_notifications: bool,
+    val_notifications: NotificationMode,
     val_automount: bool,
     val_readonly: bool,
     val_file_lock: bool,
@@ -556,7 +558,7 @@ pub fn refresh_settings_if_open() {
             }
         }
         st.val_win_startup = is_windows_startup_enabled();
-        st.val_notifications = st.manager.notifications_enabled();
+        st.val_notifications = st.manager.notification_mode();
         st.last_pending_uploads = st.manager.total_pending_uploads();
         let _ = st.sample_dashboard_transfer_rates();
         if let Some(sel) = st.selected_row {
@@ -772,7 +774,7 @@ fn create_settings_window_inner(
         sel_auth_idx: 0,
         sel_hostkey_idx: 0,
         val_win_startup: is_windows_startup_enabled(),
-        val_notifications: true,
+        val_notifications: NotificationMode::ErrorsOnly,
         val_automount: false,
         val_readonly: false,
         val_file_lock: false,
@@ -807,7 +809,7 @@ fn create_settings_window_inner(
         ed_cache_mib,
         ed_concurrency,
     });
-    state.val_notifications = state.manager.notifications_enabled();
+    state.val_notifications = state.manager.notification_mode();
     state.last_pending_uploads = state.manager.total_pending_uploads();
     state
         .manager
@@ -2122,7 +2124,8 @@ impl SettingsState {
 
         let rc_bottom_bar = offset_rect_y(rect_dpi(22, 548, 736, 46, d), extra_h);
         let rc_toggle_startup = offset_rect_y(rect_dpi(212, 561, 40, 20, d), extra_h);
-        let rc_toggle_notifs = offset_rect_y(rect_dpi(438, 561, 40, 20, d), extra_h);
+        let rc_notif_label = offset_rect_y(rect_dpi(282, 548, 142, 46, d), extra_h);
+        let rc_toggle_notifs = offset_rect_y(rect_dpi(428, 561, 50, 20, d), extra_h);
         let rc_winfsp_btn = if is_winfsp_missing() {
             Some(offset_rect_y(rect_dpi(504, 557, 116, 28, d), extra_h))
         } else {
@@ -2146,6 +2149,7 @@ impl SettingsState {
             max_scroll_logical,
             rc_bottom_bar,
             rc_toggle_startup,
+            rc_notif_label,
             rc_toggle_notifs,
             rc_winfsp_btn,
             rc_lang_dropdown,
@@ -3023,7 +3027,7 @@ impl SettingsState {
                 if pt_in_rect(plan.rc_toggle_startup, x, y) {
                     return Some(HotSpot::ToggleWinStartup);
                 }
-                if pt_in_rect(plan.rc_toggle_notifs, x, y) {
+                if pt_in_rect(plan.rc_toggle_notifs, x, y) || pt_in_rect(plan.rc_notif_label, x, y) {
                     return Some(HotSpot::ToggleNotifications);
                 }
                 if let Some(wf_rc) = plan.rc_winfsp_btn {
@@ -3234,8 +3238,9 @@ impl SettingsState {
             scale_dpi(14, d),
             scale_dpi(10, d),
             scale_dpi(22, d),
-            active_mounts,
+            false,
         );
+        let _ = active_mounts;
 
         let sep_x = scale_dpi(678, d);
         cv.draw_vline(sep_x, scale_dpi(12, d), scale_dpi(30, d), p.border_divider);
@@ -3453,40 +3458,14 @@ impl SettingsState {
                     );
                 }
 
-                // Left Protocol Icon Tile (44x44)
-                let (proto_tag, proto_glyph, tile_bg, tile_fg) =
-                    backend_visual_spec(prof.backend_kind, p.is_dark);
+                // Left Protocol Icon Tile (44x44) — unified 1:1 with Windows 11 Explorer drive badge
                 let tile_rc = rect(
                     row.card_rc.left + scale_dpi(14, d),
                     row.card_rc.top + scale_dpi(14, d),
                     scale_dpi(44, d),
                     scale_dpi(44, d),
                 );
-                cv.fill_round_rect_f(
-                    tile_rc.left as f32,
-                    tile_rc.top as f32,
-                    (tile_rc.right - tile_rc.left) as f32,
-                    (tile_rc.bottom - tile_rc.top) as f32,
-                    scale_dpi(8, d) as f32,
-                    tile_bg,
-                );
-                if self.fonts.icon_lg != 0 {
-                    cv.draw_text(
-                        tile_rc,
-                        proto_glyph,
-                        self.fonts.icon_lg,
-                        tile_fg,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                } else {
-                    cv.draw_text(
-                        tile_rc,
-                        proto_tag,
-                        self.fonts.caption_bold,
-                        tile_fg,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                }
+                cv.draw_protocol_tile(tile_rc, icon_index_for_profile(prof), p.is_dark);
 
                 // Drive Letter Framed Badge (`Z:` or Auto) + Profile Name
                 let drv_text = match st.mounted_drive() {
@@ -3776,16 +3755,21 @@ impl SettingsState {
             scale_dpi(584, d) + extra_h,
             p.border_divider,
         );
+        let (notif_label, notif_color) = match self.val_notifications {
+            NotificationMode::Off => (t("dash.opt_notif_off"), p.text_secondary),
+            NotificationMode::ErrorsOnly => (t("dash.opt_notif_errors"), p.warning_text),
+            NotificationMode::All => (t("dash.opt_notif_all"), p.text_primary),
+        };
         cv.draw_text(
-            offset_rect_y(rect_dpi(282, 548, 152, 46, d), extra_h),
-            t("dash.opt_notifications"),
+            plan.rc_notif_label,
+            notif_label,
             self.fonts.body,
-            p.text_primary,
+            notif_color,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        cv.draw_toggle_switch(
+        cv.draw_tri_toggle_switch(
             plan.rc_toggle_notifs,
-            self.val_notifications,
+            self.val_notifications.as_index(),
             self.hovered == Some(HotSpot::ToggleNotifications),
             true,
             p,
@@ -4878,6 +4862,13 @@ impl SettingsState {
                         }
                     }
                 }
+                if pt_in_rect(plan.rc_toggle_notifs, x, y) || pt_in_rect(plan.rc_notif_label, x, y) {
+                    return Some((
+                        TooltipKey::Hot(HotSpot::ToggleNotifications),
+                        plan.rc_toggle_notifs,
+                        String::from(t("tip.dash.notifications")),
+                    ));
+                }
                 None
             }
             ViewMode::EditProfile { is_new } => {
@@ -5325,8 +5316,8 @@ impl SettingsState {
                 }
             }
             HotSpot::ToggleNotifications => {
-                let next = !self.val_notifications;
-                match self.manager.set_notifications_enabled(next) {
+                let next = self.val_notifications.cycle_next();
+                match self.manager.set_notification_mode(next) {
                     Ok(()) => self.val_notifications = next,
                     Err(e) => self.set_banner(BannerKind::Error, e, 10),
                 }
@@ -6997,7 +6988,26 @@ unsafe extern "system" fn settings_wnd_proc(
                         _ => hit == was,
                     };
                     if let Some(spot) = hit.filter(|_| same_target) {
-                        if !matches!(spot, HotSpot::InputBox(_)) {
+                        if spot == HotSpot::ToggleNotifications {
+                            let plan = st.compute_dashboard_layout();
+                            let next = if pt_in_rect(plan.rc_toggle_notifs, x, y) {
+                                let w = (plan.rc_toggle_notifs.right - plan.rc_toggle_notifs.left).max(3);
+                                let rel = (x - plan.rc_toggle_notifs.left).clamp(0, w - 1);
+                                let clicked_slot = ((rel * 3) / w).clamp(0, 2) as u8;
+                                let picked = NotificationMode::from_index(clicked_slot);
+                                if picked == st.val_notifications {
+                                    st.val_notifications.cycle_next()
+                                } else {
+                                    picked
+                                }
+                            } else {
+                                st.val_notifications.cycle_next()
+                            };
+                            match st.manager.set_notification_mode(next) {
+                                Ok(()) => st.val_notifications = next,
+                                Err(e) => st.set_banner(BannerKind::Error, e, 10),
+                            }
+                        } else if !matches!(spot, HotSpot::InputBox(_)) {
                             st.handle_hotspot_click(hwnd, spot);
                         }
                     }
@@ -8177,7 +8187,9 @@ mod tests {
 
             // Dashboard bottom bar labels & WinFsp / Language controls
             check_text_fits(loc.code, rect_dpi(38, 548, 170, 46, d), t("dash.opt_startup"), st.fonts.body, 4);
-            check_text_fits(loc.code, rect_dpi(282, 548, 152, 46, d), t("dash.opt_notifications"), st.fonts.body, 4);
+            for notif_key in ["dash.opt_notif_off", "dash.opt_notif_errors", "dash.opt_notif_all"] {
+                check_text_fits(loc.code, dash.rc_notif_label, t(notif_key), st.fonts.body, 4);
+            }
             check_text_fits(loc.code, rect_dpi(504, 557, 116, 28, d), t("dash.winfsp_setup"), st.fonts.caption_bold, 8);
             check_text_fits(loc.code, dash.rc_lang_dropdown, &current_selector_label(), st.fonts.body, 36);
 
@@ -8348,7 +8360,7 @@ mod tests {
         st.fonts = FluentFonts::new(render_dpi);
         st.brushes = FluentBrushes::new(&st.palette);
         st.val_win_startup = true;
-        st.val_notifications = true;
+        st.val_notifications = NotificationMode::ErrorsOnly;
 
         let w_px = scale_dpi(CLIENT_W, render_dpi);
         let h_px = scale_dpi(CLIENT_H, render_dpi);
@@ -9699,9 +9711,11 @@ mod tests {
                     let ly = 20 + (row_i as i32) * 86;
                     let card_rc = rect(22, ly, 736, 72);
                     cv.draw_card(card_rc, 8.0, p.bg_card, p.border_card);
-                    let (_, glyph, tbg, tfg) = backend_visual_spec(ProfileBackendKind::Sftp, p.is_dark);
-                    cv.fill_round_rect_f((card_rc.left + 14) as f32, (card_rc.top + 14) as f32, 44.0, 44.0, 8.0, tbg);
-                    cv.draw_text(rect(card_rc.left + 14, card_rc.top + 14, 44, 44), glyph, fonts.icon_lg, tfg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    cv.draw_protocol_tile(
+                        rect(card_rc.left + 14, card_rc.top + 14, 44, 44),
+                        crate::drive_icon::ICON_IDX_SFTP,
+                        p.is_dark,
+                    );
                     cv.draw_pill_badge(rect(card_rc.left + 70, card_rc.top + 13, 42, 20), "Z:", p.success_soft_bg, p.success_text, fonts.caption_bold);
                     cv.draw_text(rect(card_rc.left + 120, card_rc.top + 11, 192, 24), label, fonts.section, p.text_primary, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     cv.draw_text(rect(card_rc.left + 70, card_rc.top + 39, 242, 20), "● 연결됨  ·  nana41na@192.168.219.102  ·  /", fonts.caption, p.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

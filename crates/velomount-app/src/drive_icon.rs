@@ -22,6 +22,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 
+use crate::config::{DriveProfile, ProfileBackendKind};
 use crate::win32_ui::{
     to_wide, ExtractIconExW, GetLogicalDrives, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
     RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -31,9 +32,92 @@ use crate::win32_ui::{
 };
 
 const EXPLORER_DRIVES_REG_BASE: &str = r"Software\Classes\Applications\Explorer.exe\Drives";
+const EXPLORER_MOUNTPOINTS2_REG_BASE: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2";
 const DEFAULT_ICON_SUBKEY: &str = "DefaultIcon";
+const MOUNTPOINT_LABEL_VALUE: &str = "_LabelFromReg";
 const OWNER_MARKER_VALUE: &str = "VeloMountOwner";
-const APP_ICON_INDEX: i32 = 0;
+
+/// Total embedded `.ico` resources inside `velomount.exe` (`0` = app icon, `1..=12` = slim Win11 drive icons).
+pub const EMBEDDED_ICON_TOTAL: u32 = 13;
+
+pub const ICON_IDX_APP: i32 = 0;
+pub const ICON_IDX_GDRIVE: i32 = 1;
+pub const ICON_IDX_ONEDRIVE: i32 = 2;
+pub const ICON_IDX_DROPBOX: i32 = 3;
+pub const ICON_IDX_MEGA: i32 = 4;
+pub const ICON_IDX_WEBDAV: i32 = 5;
+pub const ICON_IDX_S3: i32 = 6;
+pub const ICON_IDX_SFTP: i32 = 7;
+pub const ICON_IDX_SMB: i32 = 8;
+pub const ICON_IDX_NFS: i32 = 9;
+pub const ICON_IDX_FTP: i32 = 10;
+pub const ICON_IDX_HTTP: i32 = 11;
+pub const ICON_IDX_LOCAL: i32 = 12;
+
+fn contains_mega_brand_token(raw: &str) -> bool {
+    if raw.contains("메가") {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token == "mega" || token == "megacmd" || token == "megas4" {
+            return true;
+        }
+    }
+    false
+}
+
+fn profile_looks_like_mega(prof: &DriveProfile) -> bool {
+    if contains_mega_brand_token(&prof.name) || contains_mega_brand_token(&prof.volume_label) {
+        return true;
+    }
+    match prof.backend_kind {
+        ProfileBackendKind::WebDav => {
+            let ep = prof.webdav_endpoint.trim().to_ascii_lowercase();
+            ep.contains("mega.nz")
+                || ep.contains("mega.io")
+                || ep.contains("127.0.0.1:4443")
+                || ep.contains("localhost:4443")
+        }
+        ProfileBackendKind::S3 => {
+            let ep = prof.s3_endpoint.trim().to_ascii_lowercase();
+            ep.contains("mega.io") || ep.contains("megas4")
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the 0-based embedded `.ico` resource index for `prof` (`1..=12`, matching `build.rs`).
+/// Automatically applies the MEGA Crimson Red drive icon when a WebDAV (`MEGAcmd`) or S3 (`MEGA S4`)
+/// profile targets MEGA.
+pub fn icon_index_for_profile(prof: &DriveProfile) -> i32 {
+    match prof.backend_kind {
+        ProfileBackendKind::GoogleDrive => ICON_IDX_GDRIVE,
+        ProfileBackendKind::OneDrive => ICON_IDX_ONEDRIVE,
+        ProfileBackendKind::Dropbox => ICON_IDX_DROPBOX,
+        ProfileBackendKind::WebDav => {
+            if profile_looks_like_mega(prof) {
+                ICON_IDX_MEGA
+            } else {
+                ICON_IDX_WEBDAV
+            }
+        }
+        ProfileBackendKind::S3 => {
+            if profile_looks_like_mega(prof) {
+                ICON_IDX_MEGA
+            } else {
+                ICON_IDX_S3
+            }
+        }
+        ProfileBackendKind::Sftp => ICON_IDX_SFTP,
+        ProfileBackendKind::Smb => ICON_IDX_SMB,
+        ProfileBackendKind::Nfs => ICON_IDX_NFS,
+        ProfileBackendKind::Ftp => ICON_IDX_FTP,
+        ProfileBackendKind::HttpDir => ICON_IDX_HTTP,
+        ProfileBackendKind::LocalFolder => ICON_IDX_LOCAL,
+    }
+}
 
 /// Extracts an uppercase ASCII drive letter (`'A'..='Z'`) from a Windows drive mount point
 /// such as `"Z:"`, `"z:"`, or `"Z:\\"`.
@@ -81,8 +165,26 @@ pub fn format_icon_location(exe_path: &Path, icon_index: i32) -> String {
     format!("\"{clean}\",{icon_index}")
 }
 
-/// Resolves `"<current_exe>",0` if the running executable embeds at least one icon resource.
-pub fn resolve_current_exe_icon_spec() -> Option<String> {
+/// Returns the number of embedded icon resources in the currently running executable.
+pub fn embedded_icon_count() -> u32 {
+    let Ok(exe) = std::env::current_exe() else {
+        return 0;
+    };
+    let wide = to_wide(&exe.to_string_lossy());
+    unsafe {
+        ExtractIconExW(
+            wide.as_ptr(),
+            -1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+        )
+    }
+}
+
+/// Resolves `"<current_exe>",<icon_index>` if the running executable embeds icon resources
+/// (safely falling back to index `0` if `icon_index` is out of range).
+pub fn resolve_current_exe_icon_spec_at(icon_index: i32) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let wide = to_wide(&exe.to_string_lossy());
     let icon_count = unsafe {
@@ -97,7 +199,12 @@ pub fn resolve_current_exe_icon_spec() -> Option<String> {
     if icon_count == 0 {
         return None;
     }
-    Some(format_icon_location(&exe, APP_ICON_INDEX))
+    let idx = if icon_index >= 0 && (icon_index as u32) < icon_count {
+        icon_index
+    } else {
+        ICON_IDX_APP
+    };
+    Some(format_icon_location(&exe, idx))
 }
 
 /// RAII guard owning VeloMount's custom File Explorer icon registration for one mounted drive letter.
@@ -121,13 +228,13 @@ pub struct DriveIconGuard {
 }
 
 impl DriveIconGuard {
-    /// Registers VeloMount's embedded icon for `letter` under
+    /// Registers VeloMount's embedded drive icon (`icon_index`) for `letter` under
     /// `HKCU\Software\Classes\Applications\Explorer.exe\Drives\<letter>\DefaultIcon`.
     ///
     /// Returns `None` if `letter` is invalid, the executable embeds no icon resource, or
     /// registry write fails.
-    pub fn register(letter: char) -> Option<Self> {
-        let icon_spec = resolve_current_exe_icon_spec()?;
+    pub fn register(letter: char, icon_index: i32) -> Option<Self> {
+        let icon_spec = resolve_current_exe_icon_spec_at(icon_index)?;
         Self::register_in_base(EXPLORER_DRIVES_REG_BASE, letter, icon_spec, true)
     }
 
@@ -233,6 +340,212 @@ impl Drop for DriveIconGuard {
             self.cleanup_committed();
         } else {
             self.rollback_uncommitted();
+        }
+    }
+}
+
+/// Computes the clean, human-readable Windows Explorer display label for `prof`
+/// (registered via `MountPoints2\_LabelFromReg` so Explorer shows `Microsoft OneDrive (Y:)`
+/// on a single line instead of wrapping `Microsoft_OneDrive(\\velo-xxxxxx) (Y:)` and clipping
+/// the capacity text below the bar).
+pub fn preferred_explorer_label(prof: &DriveProfile) -> String {
+    let vol = prof.volume_label.trim();
+    let raw = if !vol.is_empty() && !vol.eq_ignore_ascii_case("VeloDrive") {
+        vol
+    } else if !prof.name.trim().is_empty() {
+        prof.name.trim()
+    } else {
+        "VeloDrive"
+    };
+    let mut cleaned = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        cleaned.push(ch);
+        if cleaned.chars().count() >= 48 {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        String::from("VeloDrive")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a WinFsp UNC `(server, share)` pair into the Windows `MountPoints2` subkey name
+/// (`"##<server>#<share>"`), rejecting empty or invalid segments.
+pub fn format_mountpoints2_key_name(unc_server: &str, share_tag: &str) -> Option<String> {
+    let srv = unc_server.trim().trim_matches('\\');
+    let shr = share_tag.trim().trim_matches('\\');
+    if srv.is_empty()
+        || shr.is_empty()
+        || srv.contains('\\')
+        || shr.contains('\\')
+        || srv.contains('#')
+        || shr.contains('#')
+    {
+        return None;
+    }
+    Some(format!("##{srv}#{shr}"))
+}
+
+/// RAII guard owning a clean per-user Windows Explorer display label (`_LabelFromReg`) under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##<server>#<share>`.
+///
+/// Prevents long `ShareName(\\velo-xxxxxx) (Y:)` strings from wrapping onto two lines in
+/// Windows 11 File Explorer Tile view (which causes Explorer to clip the storage capacity line
+/// underneath the progress bar). Preserves manual user renames and cleans up cleanly on unmount.
+pub struct DriveLabelGuard {
+    base_reg_path: String,
+    key_name: String,
+    label: String,
+    mounted_letter: Option<char>,
+    committed: bool,
+    notify_shell: bool,
+}
+
+impl DriveLabelGuard {
+    /// Registers `_LabelFromReg = label` for the WinFsp UNC mount `(unc_server, share_tag)`.
+    /// Respects any pre-existing user-customized `_LabelFromReg` that lacks our `VeloMountOwner` tag.
+    pub fn register(unc_server: &str, share_tag: &str, label: &str) -> Option<Self> {
+        let key_name = format_mountpoints2_key_name(unc_server, share_tag)?;
+        Self::register_in_base(EXPLORER_MOUNTPOINTS2_REG_BASE, key_name, label, true)
+    }
+
+    fn register_in_base(
+        base_reg_path: &str,
+        key_name: String,
+        label: &str,
+        notify_shell: bool,
+    ) -> Option<Self> {
+        let clean = label.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let subkey_path = format!(r"{base_reg_path}\{key_name}");
+        let existing_label = read_reg_sz(&subkey_path, Some(MOUNTPOINT_LABEL_VALUE));
+        let existing_owner = read_reg_sz(&subkey_path, Some(OWNER_MARKER_VALUE));
+
+        // Never overwrite a manual label the user explicitly set via Explorer "Rename".
+        if existing_label.is_some() && existing_owner.is_none() {
+            return None;
+        }
+
+        if !write_reg_sz(&subkey_path, Some(MOUNTPOINT_LABEL_VALUE), clean)
+            || !write_reg_sz(&subkey_path, Some(OWNER_MARKER_VALUE), clean)
+        {
+            return None;
+        }
+
+        Some(Self {
+            base_reg_path: base_reg_path.to_string(),
+            key_name,
+            label: clean.to_string(),
+            mounted_letter: None,
+            committed: false,
+            notify_shell,
+        })
+    }
+
+    /// Commits the label after `host.mount` succeeds and nudges Explorer to refresh the drive title.
+    pub fn commit_and_notify(&mut self, letter: Option<char>) {
+        self.committed = true;
+        self.mounted_letter = letter;
+        if self.notify_shell {
+            if let Some(ch) = letter {
+                notify_explorer_drive_icon(ch, false);
+            }
+        }
+    }
+
+    fn cleanup(&self) {
+        let subkey_path = format!(r"{}\{}", self.base_reg_path, self.key_name);
+        let cur_label = read_reg_sz(&subkey_path, Some(MOUNTPOINT_LABEL_VALUE));
+        let cur_owner = read_reg_sz(&subkey_path, Some(OWNER_MARKER_VALUE));
+        let owner_matches = cur_owner
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case(&self.label));
+        let label_matches = cur_label
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(&self.label));
+
+        if owner_matches && label_matches {
+            delete_reg_value(&subkey_path, MOUNTPOINT_LABEL_VALUE);
+            delete_reg_value(&subkey_path, OWNER_MARKER_VALUE);
+            try_delete_empty_subkey(&self.base_reg_path, &self.key_name);
+        } else if owner_matches {
+            // User manually renamed the drive while mounted: keep their label, drop our marker.
+            delete_reg_value(&subkey_path, OWNER_MARKER_VALUE);
+        }
+
+        if self.committed && self.notify_shell {
+            if let Some(ch) = self.mounted_letter {
+                notify_explorer_drive_icon(ch, false);
+            }
+        }
+    }
+}
+
+impl Drop for DriveLabelGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Removes orphaned `VeloMountOwner`-tagged `_LabelFromReg` entries under `MountPoints2\##velo-*`
+/// left behind if a prior process terminated abnormally while drives were mounted.
+pub fn cleanup_stale_drive_labels() -> usize {
+    cleanup_stale_labels_in_base(EXPLORER_MOUNTPOINTS2_REG_BASE)
+}
+
+fn cleanup_stale_labels_in_base(base_reg_path: &str) -> usize {
+    let mut cleaned = 0usize;
+    for name in enum_subkey_names(base_reg_path) {
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("##velo-") && !lower.starts_with("##velomount#") {
+            continue;
+        }
+        let subkey_path = format!(r"{base_reg_path}\{name}");
+        let Some(owner) = read_reg_sz(&subkey_path, Some(OWNER_MARKER_VALUE)) else {
+            continue;
+        };
+        let cur_label = read_reg_sz(&subkey_path, Some(MOUNTPOINT_LABEL_VALUE));
+        if cur_label
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(&owner))
+        {
+            delete_reg_value(&subkey_path, MOUNTPOINT_LABEL_VALUE);
+            delete_reg_value(&subkey_path, OWNER_MARKER_VALUE);
+            try_delete_empty_subkey(base_reg_path, &name);
+            cleaned += 1;
+        } else {
+            delete_reg_value(&subkey_path, OWNER_MARKER_VALUE);
+        }
+    }
+    cleaned
+}
+
+fn try_delete_empty_subkey(base_reg_path: &str, subkey_name: &str) {
+    let base_w = to_wide(base_reg_path);
+    let child_w = to_wide(subkey_name);
+    let mut h_base: isize = 0;
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            base_w.as_ptr(),
+            0,
+            KEY_READ | DELETE,
+            &mut h_base,
+        )
+    } == 0
+        && h_base != 0
+    {
+        unsafe {
+            let _ = RegDeleteKeyW(h_base, child_w.as_ptr());
+            RegCloseKey(h_base);
         }
     }
 }
@@ -780,6 +1093,154 @@ mod tests {
             read_reg_sz(&x_icon, None).as_deref(),
             Some(r#""C:\Program Files\OtherApp\other.exe",3"#)
         );
+
+        delete_key_recursive(&base);
+    }
+
+    #[test]
+    fn icon_index_for_profile_maps_all_protocols_and_detects_mega() {
+        use std::collections::HashSet;
+
+        let all_kinds = [
+            ProfileBackendKind::GoogleDrive,
+            ProfileBackendKind::OneDrive,
+            ProfileBackendKind::Dropbox,
+            ProfileBackendKind::WebDav,
+            ProfileBackendKind::S3,
+            ProfileBackendKind::Sftp,
+            ProfileBackendKind::Smb,
+            ProfileBackendKind::Nfs,
+            ProfileBackendKind::Ftp,
+            ProfileBackendKind::HttpDir,
+            ProfileBackendKind::LocalFolder,
+        ];
+        let mut seen = HashSet::new();
+        for kind in all_kinds {
+            let p = DriveProfile {
+                name: format!("Test {kind:?}"),
+                backend_kind: kind,
+                ..DriveProfile::default()
+            };
+            let idx = icon_index_for_profile(&p);
+            assert!(idx >= 1 && (idx as u32) < EMBEDDED_ICON_TOTAL);
+            assert_ne!(idx, ICON_IDX_APP);
+            assert_ne!(idx, ICON_IDX_MEGA);
+            assert!(seen.insert(idx), "duplicate icon index {idx} for {kind:?}");
+        }
+
+        // MEGA auto-detection via MEGAcmd loopback port, Korean/English name, and MEGA S4 S3
+        let mega_port = DriveProfile {
+            name: String::from("Cloud WebDAV"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("http://127.0.0.1:4443/abc123"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(icon_index_for_profile(&mega_port), ICON_IDX_MEGA);
+
+        let mega_kr = DriveProfile {
+            name: String::from("메가클라우드"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("http://192.168.0.10:8080/dav"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(icon_index_for_profile(&mega_kr), ICON_IDX_MEGA);
+
+        let mega_s4 = DriveProfile {
+            name: String::from("Archive Bucket"),
+            backend_kind: ProfileBackendKind::S3,
+            s3_endpoint: String::from("https://s3.g.s4.mega.io"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(icon_index_for_profile(&mega_s4), ICON_IDX_MEGA);
+
+        // Negative guard: unrelated word containing "mega" substring ("Omega") must stay WebDAV
+        let omega = DriveProfile {
+            name: String::from("Omega NAS"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("https://nas.local:5006/dav"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(icon_index_for_profile(&omega), ICON_IDX_WEBDAV);
+    }
+
+    #[test]
+    fn drive_label_guard_registers_preserves_user_renames_and_cleans_stale_entries() {
+        let base = unique_test_base();
+        let key_name = format_mountpoints2_key_name("velo-7ca2c4", "Microsoft_OneDrive")
+            .expect("valid MountPoints2 key");
+        assert_eq!(key_name, "##velo-7ca2c4#Microsoft_OneDrive");
+        let full_path = format!(r"{base}\{key_name}");
+
+        // 1. Normal mount & unmount lifecycle removes our managed _LabelFromReg
+        {
+            let mut guard = DriveLabelGuard::register_in_base(
+                &base,
+                key_name.clone(),
+                "Microsoft OneDrive",
+                false,
+            )
+            .expect("register label guard");
+            assert_eq!(
+                read_reg_sz(&full_path, Some(MOUNTPOINT_LABEL_VALUE)).as_deref(),
+                Some("Microsoft OneDrive")
+            );
+            guard.commit_and_notify(Some('Y'));
+        }
+        assert_eq!(read_reg_sz(&full_path, Some(MOUNTPOINT_LABEL_VALUE)), None);
+
+        // 2. Manual user rename while mounted is preserved on unmount
+        {
+            let mut guard = DriveLabelGuard::register_in_base(
+                &base,
+                key_name.clone(),
+                "Microsoft OneDrive",
+                false,
+            )
+            .unwrap();
+            guard.commit_and_notify(Some('Y'));
+            assert!(write_reg_sz(&full_path, Some(MOUNTPOINT_LABEL_VALUE), "My Work Cloud"));
+        }
+        assert_eq!(
+            read_reg_sz(&full_path, Some(MOUNTPOINT_LABEL_VALUE)).as_deref(),
+            Some("My Work Cloud")
+        );
+        assert_eq!(read_reg_sz(&full_path, Some(OWNER_MARKER_VALUE)), None);
+
+        // 3. Subsequent mount refuses to clobber user's manual rename
+        assert!(DriveLabelGuard::register_in_base(
+            &base,
+            key_name.clone(),
+            "Microsoft OneDrive",
+            false,
+        )
+        .is_none());
+
+        // 4. Stale startup cleanup removes orphaned VeloMountOwner labels only
+        let orphan_key = "##velo-abcdef#Dropbox";
+        let orphan_path = format!(r"{base}\{orphan_key}");
+        assert!(write_reg_sz(&orphan_path, Some(MOUNTPOINT_LABEL_VALUE), "Dropbox"));
+        assert!(write_reg_sz(&orphan_path, Some(OWNER_MARKER_VALUE), "Dropbox"));
+        assert_eq!(cleanup_stale_labels_in_base(&base), 1);
+        assert_eq!(read_reg_sz(&orphan_path, Some(MOUNTPOINT_LABEL_VALUE)), None);
+        assert_eq!(
+            read_reg_sz(&full_path, Some(MOUNTPOINT_LABEL_VALUE)).as_deref(),
+            Some("My Work Cloud")
+        );
+
+        // 5. preferred_explorer_label prefers custom volume_label, otherwise profile name
+        let p_default = DriveProfile {
+            name: String::from("새 원격 드라이브"),
+            volume_label: String::from("VeloDrive"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(preferred_explorer_label(&p_default), "새 원격 드라이브");
+
+        let p_custom = DriveProfile {
+            name: String::from("새 원격 드라이브"),
+            volume_label: String::from("HomeNAS"),
+            ..DriveProfile::default()
+        };
+        assert_eq!(preferred_explorer_label(&p_custom), "HomeNAS");
 
         delete_key_recursive(&base);
     }

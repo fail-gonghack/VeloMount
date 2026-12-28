@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::about_wnd::{close_about_if_open, show_about_window, VELOMOUNT_FEEDBACK_URL};
 use crate::activity_log::{close_activity_log_if_open, show_activity_log_window};
+use crate::config::NotificationMode;
 use crate::disk_cache_wnd::{close_disk_cache_wnd_if_open, show_disk_cache_window};
 use crate::fluent_ui::{
     backend_visual_spec, is_system_dark_mode, ICON_CLOSE, ICON_FEEDBACK, ICON_FOLDER_OPEN,
@@ -32,7 +33,8 @@ use crate::win32_ui::{
     GetModuleHandleW, GetWindowLongPtrW, IsDialogMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
     Shell_NotifyIconW, TranslateMessage, GWLP_USERDATA, MSG, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK,
     NOTIFYICONDATAW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, POINT, WM_APP_MOUNT_UPDATED,
     WM_APP_NOTIFICATION, WM_APP_SHOW_SETTINGS, WM_APP_TLS_PROMPT, WM_APP_TRAY_ICON, WM_CLOSE,
     WM_COMMAND,
@@ -431,9 +433,15 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
         PopupMenuEntry::item(IDM_TOGGLE_STARTUP, t("tray.menu.startup"))
             .with_checked(is_windows_startup_enabled()),
     );
+    let notif_mode = st.manager.notification_mode();
+    let notif_label = match notif_mode {
+        NotificationMode::Off => t("tray.menu.notif_off"),
+        NotificationMode::ErrorsOnly => t("tray.menu.notif_errors"),
+        NotificationMode::All => t("tray.menu.notif_all"),
+    };
     entries.push(
-        PopupMenuEntry::item(IDM_TOGGLE_NOTIFICATIONS, t("tray.menu.notifications"))
-            .with_checked(st.manager.notifications_enabled()),
+        PopupMenuEntry::item(IDM_TOGGLE_NOTIFICATIONS, notif_label)
+            .with_checked(notif_mode != NotificationMode::Off),
     );
     entries.push(PopupMenuEntry::Separator);
     entries.push(
@@ -506,8 +514,8 @@ fn handle_tray_command(
             refresh_settings_if_open();
         }
         IDM_TOGGLE_NOTIFICATIONS => {
-            let next = !st.manager.notifications_enabled();
-            let _ = st.manager.set_notifications_enabled(next);
+            let next = st.manager.notification_mode().cycle_next();
+            let _ = st.manager.set_notification_mode(next);
             refresh_settings_if_open();
         }
         IDM_UNMOUNT_ALL => {
@@ -638,7 +646,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     let st = unsafe { &*ptr };
                     for notice in st.manager.drain_notices() {
                         let flags = match notice.level {
-                            NoticeLevel::Info => NIIF_INFO,
+                            NoticeLevel::Info => NIIF_INFO | NIIF_NOSOUND,
                             NoticeLevel::Warning => NIIF_WARNING,
                             NoticeLevel::Error => NIIF_ERROR,
                         };

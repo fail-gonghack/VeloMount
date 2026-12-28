@@ -34,11 +34,14 @@ use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
     default_disk_cache_dir, default_known_hosts_path, default_known_tls_certs_path,
     export_profiles_to_json_file, import_profiles_from_json_file, profile_staging_dir, AppConfig,
-    DiskCacheAppConfig, DriveProfile, FtpSecurityKind, HostKeyMode, ProfileBackendKind,
-    SftpAuthKind, TlsTrustKind,
+    DiskCacheAppConfig, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
+    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
 use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
-use crate::drive_icon::{extract_drive_letter, is_drive_letter_in_use, DriveIconGuard};
+use crate::drive_icon::{
+    extract_drive_letter, icon_index_for_profile, is_drive_letter_in_use, preferred_explorer_label,
+    DriveIconGuard, DriveLabelGuard,
+};
 use crate::fluent_ui::backend_visual_spec;
 use crate::i18n::{normalize_preference, set_language_preference, t, tf};
 use crate::win32_ui::{
@@ -785,7 +788,12 @@ struct HostedVfs<B: StorageBackend> {
     space_refreshing: Arc<AtomicBool>,
     /// Kept AFTER `host` so Rust's declaration-order drop always unmounts WinFsp first
     /// and cleans up the per-drive Explorer icon registration immediately afterward.
+    /// Kept alive for the lifetime of the mount so `Drop` cleans up `DefaultIcon`.
+    #[allow(dead_code)]
     drive_icon: Option<DriveIconGuard>,
+    /// Kept alive for the lifetime of the mount so `Drop` cleans up `MountPoints2\_LabelFromReg`.
+    #[allow(dead_code)]
+    drive_label: Option<DriveLabelGuard>,
 }
 
 impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
@@ -873,39 +881,49 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     }
 }
 
-/// Mounts `vfs` via WinFsp and binds a clean RAII File Explorer drive icon guard for single-letter drives.
+/// Mounts `vfs` via WinFsp and binds clean RAII File Explorer icon & label guards for single-letter drives.
 fn mount_vfs_host<B: StorageBackend + 'static>(
     vfs: VeloVfs<B>,
     options: MountOptions,
     mp_arg: Option<&str>,
-    apply_drive_icon: bool,
+    drive_icon_index: Option<i32>,
+    explorer_label: Option<(&str, &str)>,
 ) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
     let mut host = FileSystemHost::new(vfs, options).map_err(|e| {
         let err = e.to_string();
         tf("err.winfsp_host_failed", &[("error", err.as_str())])
     })?;
 
-    // If an explicit drive letter is requested and currently free, pre-register VeloMount's logo
-    // right before `host.mount` so Explorer paints our logo on the very first arrival notification.
+    // If an explicit drive letter is requested and currently free, pre-register VeloMount's slim
+    // protocol drive icon right before `host.mount` so Explorer paints it on the first arrival.
     // If `host.mount` fails, `pre_icon_guard` drops uncommitted and cleanly restores prior state.
-    let mut pre_icon_guard = if apply_drive_icon {
+    let mut pre_icon_guard = drive_icon_index.and_then(|icon_idx| {
         mp_arg
             .and_then(extract_drive_letter)
             .filter(|&letter| !is_drive_letter_in_use(letter))
-            .and_then(DriveIconGuard::register)
-    } else {
-        None
-    };
+            .and_then(|letter| DriveIconGuard::register(letter, icon_idx))
+    });
+
+    // Pre-register clean `MountPoints2\_LabelFromReg` so Explorer displays `Microsoft OneDrive (Y:)`
+    // on a single line instead of wrapping `Microsoft_OneDrive(\\velo-xxxxxx) (Y:)` and clipping quota text.
+    let mut drive_label = explorer_label.and_then(|(share_tag, label)| {
+        DriveLabelGuard::register(current_user_unc_server(), share_tag, label)
+    });
 
     let actual_mp = host.mount(mp_arg).map_err(|e| {
         let err = e.to_string();
         tf("err.mount_failed", &[("error", err.as_str())])
     })?;
 
-    let drive_icon = if apply_drive_icon {
+    let mounted_letter = extract_drive_letter(&actual_mp);
+    if let Some(ref mut lg) = drive_label {
+        lg.commit_and_notify(mounted_letter);
+    }
+
+    let drive_icon = if let Some(icon_idx) = drive_icon_index {
         let mut guard = match pre_icon_guard.take() {
             Some(g) => Some(g),
-            None => extract_drive_letter(&actual_mp).and_then(DriveIconGuard::register),
+            None => mounted_letter.and_then(|letter| DriveIconGuard::register(letter, icon_idx)),
         };
         if let Some(ref mut g) = guard {
             g.commit_and_notify();
@@ -922,6 +940,7 @@ fn mount_vfs_host<B: StorageBackend + 'static>(
             space_cache: Arc::new(Mutex::new(None)),
             space_refreshing: Arc::new(AtomicBool::new(false)),
             drive_icon,
+            drive_label,
         }),
     ))
 }
@@ -1026,17 +1045,17 @@ impl MountManager {
             .notify_hwnd = hwnd;
     }
 
-    pub fn notifications_enabled(&self) -> bool {
+    pub fn notification_mode(&self) -> NotificationMode {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config
-            .notifications_enabled
+            .effective_notification_mode()
     }
 
-    pub fn set_notifications_enabled(&self, enabled: bool) -> Result<(), String> {
+    pub fn set_notification_mode(&self, mode: NotificationMode) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.config.notifications_enabled = enabled;
+        guard.config.set_notification_mode(mode);
         guard.config.save_default()
     }
 
@@ -1378,7 +1397,12 @@ impl MountManager {
     ) {
         let hwnd = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.config.notifications_enabled {
+            let mode = guard.config.effective_notification_mode();
+            let allowed = match level {
+                NoticeLevel::Info => mode.allows_info(),
+                NoticeLevel::Warning | NoticeLevel::Error => mode.allows_warning_or_error(),
+            };
+            if !allowed {
                 return;
             }
             if guard.pending_notices.len() >= 16 {
@@ -2498,6 +2522,9 @@ fn build_and_mount_profile(
     } else {
         prof.remote_root.trim()
     };
+    let drive_icon_index = apply_drive_icon.then(|| icon_index_for_profile(prof));
+    let clean_label = preferred_explorer_label(prof);
+    let explorer_label = apply_drive_icon.then_some((share_tag_override, clean_label.as_str()));
 
     match prof.backend_kind {
         ProfileBackendKind::OneDrive => {
@@ -2515,7 +2542,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloOneDrive", prof.read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2534,7 +2562,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloDropbox", prof.read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2554,7 +2583,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, spec.fs_name, prof.read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2580,7 +2610,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloFS", prof.read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2598,7 +2629,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloFTP", effective_read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2616,7 +2648,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloSMB", effective_read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2635,7 +2668,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloNFS", effective_read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2654,7 +2688,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloHTTP", true, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -2672,7 +2707,8 @@ fn build_and_mount_profile(
                 vfs,
                 make_mount_options(share_tag_override, "VeloSFTP", prof.read_only, dispatcher_threads),
                 mp_arg,
-                apply_drive_icon,
+                drive_icon_index,
+                explorer_label,
             )
             .map_err(ConnectFailure::plain)
         }
@@ -4090,5 +4126,38 @@ mod tests {
         assert!(en_tip.contains("▸ /Backup, /Media (+2 more)"));
 
         crate::i18n::set_language_preference(&prev);
+    }
+
+    #[test]
+    fn notification_mode_filters_info_warning_and_error_notices_cleanly() {
+        // Off: blocks everything
+        let mut cfg_off = AppConfig::default();
+        cfg_off.set_notification_mode(NotificationMode::Off);
+        let mgr_off = MountManager::new(cfg_off);
+        mgr_off.push_notice("t", "i", NoticeLevel::Info);
+        mgr_off.push_notice("t", "w", NoticeLevel::Warning);
+        mgr_off.push_notice("t", "e", NoticeLevel::Error);
+        assert!(mgr_off.drain_notices().is_empty());
+
+        // ErrorsOnly: suppresses Info (e.g. multi-drive mount chatter) while keeping Warning/Error
+        let mut cfg_err = AppConfig::default();
+        cfg_err.set_notification_mode(NotificationMode::ErrorsOnly);
+        let mgr_err = MountManager::new(cfg_err);
+        mgr_err.push_notice("t", "i", NoticeLevel::Info);
+        mgr_err.push_notice("t", "w", NoticeLevel::Warning);
+        mgr_err.push_notice("t", "e", NoticeLevel::Error);
+        let drained_err = mgr_err.drain_notices();
+        assert_eq!(drained_err.len(), 2);
+        assert_eq!(drained_err[0].level, NoticeLevel::Warning);
+        assert_eq!(drained_err[1].level, NoticeLevel::Error);
+
+        // All: allows Info, Warning, Error
+        let mut cfg_all = AppConfig::default();
+        cfg_all.set_notification_mode(NotificationMode::All);
+        let mgr_all = MountManager::new(cfg_all);
+        mgr_all.push_notice("t", "i", NoticeLevel::Info);
+        mgr_all.push_notice("t", "w", NoticeLevel::Warning);
+        mgr_all.push_notice("t", "e", NoticeLevel::Error);
+        assert_eq!(mgr_all.drain_notices().len(), 3);
     }
 }
