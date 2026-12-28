@@ -8,7 +8,7 @@
 ;   the official WinFsp release page if WinFsp is not yet installed.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.1.7"
 #endif
 
 #ifndef MyStageDir

@@ -5,7 +5,7 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
-## [Unreleased]
+## [v0.1.7] - 2026-12-28
 
 ### Added / 주요 기능 추가
 - **Inline Dashboard Volume Capacity Bar Graph & Volume Detail Modal:**
