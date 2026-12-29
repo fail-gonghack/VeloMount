@@ -152,14 +152,60 @@ fn random_cnonce_hex() -> String {
     hex_lower(&buf)
 }
 
-/// Parses an HTTP `WWW-Authenticate: Digest ...` challenge header (RFC 7616 / RFC 2617).
+/// Locates the start of the `Digest ` auth-param list inside an RFC 9110 `WWW-Authenticate`
+/// header, supporting both standalone (`Digest realm=...`) and combined multi-challenge headers
+/// (`Basic realm="NAS", Digest realm="NAS", nonce=..., qop="auth"`), while ignoring `"Digest "`
+/// appearing inside quoted strings.
+fn find_digest_params_slice(header_val: &str) -> Option<&str> {
+    let bytes = header_val.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    let mut at_challenge_start = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            at_challenge_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            at_challenge_start = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if at_challenge_start
+            && header_val
+                .get(i..i + 7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Digest "))
+        {
+            return Some(&header_val[i + 7..]);
+        }
+        at_challenge_start = false;
+        i += 1;
+    }
+    None
+}
+
+/// Parses an HTTP `WWW-Authenticate: Digest ...` challenge header (RFC 7616 / RFC 2617 / RFC 9110).
 pub(crate) fn parse_digest_challenge(header_val: &str) -> Option<DigestChallenge> {
-    let trimmed = header_val.trim();
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("Digest ") {
-        &trimmed[7..]
-    } else {
-        return None;
-    };
+    let rest = find_digest_params_slice(header_val)?;
 
     let params = parse_auth_kv_pairs(rest);
     let realm = params.get("realm")?.clone();
@@ -211,6 +257,11 @@ fn parse_auth_kv_pairs(input: &str) -> HashMap<String, String> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            // Two whitespace-separated tokens before `=` (e.g. `, Basic realm="..."`) marks the
+            // start of a subsequent RFC 9110 auth challenge — stop parsing this Digest challenge.
+            if i < bytes.len() && bytes[i] != b',' {
+                break;
+            }
             while i < bytes.len() && bytes[i] != b',' {
                 i += 1;
             }
@@ -444,5 +495,28 @@ mod tests {
         assert!(auth.starts_with("Digest username=\"velouser\""));
         assert!(auth.contains("qop=auth, nc=00000001"));
         assert!(auth.contains("uri=\"/remote.php/dav/\""));
+    }
+
+    #[test]
+    fn parses_rfc9110_combined_multi_challenge_www_authenticate_headers() {
+        // Basic followed by Digest in a single combined header
+        let hdr1 = r#"Basic realm="NAS", Digest realm="DigestRealm", nonce="abc123", qop="auth", algorithm=SHA-256"#;
+        let ch1 = parse_digest_challenge(hdr1).expect("must extract Digest after Basic");
+        assert_eq!(ch1.realm, "DigestRealm");
+        assert_eq!(ch1.nonce, "abc123");
+        assert_eq!(ch1.algorithm, DigestAlgo::Sha256);
+        assert!(ch1.qop_auth);
+
+        // Quoted "Digest " inside Basic realm must NOT fool the scanner
+        let hdr2 = r#"Basic realm="Digest trap", Digest realm="RealRealm", nonce="xyz789", qop="auth""#;
+        let ch2 = parse_digest_challenge(hdr2).expect("must skip quoted Digest text");
+        assert_eq!(ch2.realm, "RealRealm");
+        assert_eq!(ch2.nonce, "xyz789");
+
+        // Digest followed by Basic must stop before Basic's realm parameter overwrites Digest's realm!
+        let hdr3 = r#"Digest realm="FirstDigest", nonce="nnn111", qop="auth", Basic realm="OtherBasic""#;
+        let ch3 = parse_digest_challenge(hdr3).expect("must stop before trailing Basic challenge");
+        assert_eq!(ch3.realm, "FirstDigest");
+        assert_eq!(ch3.nonce, "nnn111");
     }
 }

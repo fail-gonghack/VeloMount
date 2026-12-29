@@ -24,7 +24,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
@@ -211,6 +211,10 @@ pub struct FtpBackend {
     meta_session: AsyncMutex<Option<FtpSession>>,
     data_pool: Vec<DataSlot>,
     rr_cursor: AtomicUsize,
+    /// Server-wide capability overrides persisted across session reconnects so `500`/`502`
+    /// fallbacks (`MLSD -> LIST`, `EPSV -> PASV`) are never undone by `FEAT` on redial.
+    mlsd_disabled: AtomicBool,
+    epsv_disabled: AtomicBool,
 }
 
 impl FtpBackend {
@@ -272,6 +276,8 @@ impl FtpBackend {
             meta_session: AsyncMutex::new(None),
             data_pool,
             rr_cursor: AtomicUsize::new(0),
+            mlsd_disabled: AtomicBool::new(false),
+            epsv_disabled: AtomicBool::new(false),
         };
 
         // Eagerly establish metadata control session and verify `base_root` is reachable!
@@ -358,7 +364,7 @@ impl FtpBackend {
             peer_ip,
             use_cp949_tx: self.cfg.encoding == FtpEncoding::ForceCp949,
             has_mlsd: false,
-            has_epsv: true,
+            has_epsv: !self.epsv_disabled.load(Ordering::Relaxed),
             prot_private: false,
         };
 
@@ -447,7 +453,8 @@ impl FtpBackend {
         if let Ok(feat) = self.cmd(sess, b"FEAT\r\n").await {
             if feat.code == 211 {
                 let upper = feat.text_lossy().to_ascii_uppercase();
-                sess.has_mlsd = upper.contains("MLST") || upper.contains("MLSD");
+                sess.has_mlsd = !self.mlsd_disabled.load(Ordering::Relaxed)
+                    && (upper.contains("MLST") || upper.contains("MLSD"));
                 feat_utf8 = upper.contains("UTF8");
             }
         }
@@ -596,6 +603,7 @@ impl FtpBackend {
                 return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
             } else {
                 sess.has_epsv = false;
+                self.epsv_disabled.store(true, Ordering::Relaxed);
             }
         }
 
@@ -778,18 +786,35 @@ impl StorageBackend for FtpBackend {
                     )));
                 }
 
-                let data_tcp = this.open_passive_tcp(sess).await?;
-                let use_mlsd = sess.has_mlsd;
+                let mut data_tcp = this.open_passive_tcp(sess).await?;
+                let mut use_mlsd = sess.has_mlsd && !this.mlsd_disabled.load(Ordering::Relaxed);
                 let list_verb: &[u8] = if use_mlsd { b"MLSD\r\n" } else { b"LIST\r\n" };
-                let prep = this
+                let mut prep = this
                     .cmd(sess, list_verb)
                     .await
                     .map_err(MetaAttemptErr::BrokenSession)?;
 
+                if prep.code != 150
+                    && prep.code != 125
+                    && use_mlsd
+                    && (prep.code == 500 || prep.code == 502)
+                {
+                    // Server advertised MLST/MLSD in FEAT but rejects MLSD: persist disable
+                    // flag across reconnects and immediately retry LIST on this session.
+                    sess.has_mlsd = false;
+                    this.mlsd_disabled.store(true, Ordering::Relaxed);
+                    drop(data_tcp);
+                    use_mlsd = false;
+                    data_tcp = this.open_passive_tcp(sess).await?;
+                    prep = this
+                        .cmd(sess, b"LIST\r\n")
+                        .await
+                        .map_err(MetaAttemptErr::BrokenSession)?;
+                }
+
                 if prep.code != 150 && prep.code != 125 {
-                    if use_mlsd && (prep.code == 500 || prep.code == 502) {
-                        sess.has_mlsd = false;
-                        return Err(MetaAttemptErr::BrokenSession(BackendError::Unsupported));
+                    if prep.code == 421 {
+                        return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
                     }
                     return Err(MetaAttemptErr::Fatal(map_ftp_code(
                         prep.code,
@@ -920,10 +945,14 @@ impl StorageBackend for FtpBackend {
                     drop(data_stream);
 
                     if hit_eof {
-                        if let Ok(done) = self.read_reply(sess).await {
-                            if done.code != 226 && done.code != 250 {
-                                // Recycle session cleanly next time if abnormal status
-                                return Ok(total);
+                        match self.read_reply(sess).await {
+                            Ok(done) if done.code == 226 || done.code == 250 => {}
+                            _ => {
+                                // Recycle desynchronized/broken control socket while still returning valid bytes!
+                                sess.read_buf.clear();
+                                return Err(MetaAttemptErr::Fatal(BackendError::Io(format!(
+                                    "__EARLY_CLOSE_OK__:{total}"
+                                ))));
                             }
                         }
                     } else {
@@ -1083,22 +1112,29 @@ impl StorageBackend for FtpBackend {
             return Ok(());
         }
 
+        let same_ci = full_src.to_uppercase() == full_dst.to_uppercase();
         self.rt.block_on(self.with_meta(|this, sess| {
             let src = full_src.clone();
             let dst = full_dst.clone();
             Box::pin(async move {
-                // Check if destination already exists when `!overwrite`, or remove destination file if `overwrite`
-                let dst_size_cmd = this.encode_cmd_with_path(sess, "SIZE", &dst);
-                if let Ok(srep) = this.cmd(sess, &dst_size_cmd).await {
+                // Only check destination collision when `!overwrite` and NOT a case-only rename
+                // (on case-insensitive FTP servers, `SIZE dst` resolves to `src` itself).
+                if !overwrite && !same_ci {
+                    let dst_size_cmd = this.encode_cmd_with_path(sess, "SIZE", &dst);
+                    let srep = this
+                        .cmd(sess, &dst_size_cmd)
+                        .await
+                        .map_err(MetaAttemptErr::BrokenSession)?;
+                    if srep.code == 421 {
+                        return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
+                    }
                     if srep.code == 213 {
-                        if !overwrite {
-                            return Err(MetaAttemptErr::Fatal(BackendError::AlreadyExists));
-                        }
-                        let del_cmd = this.encode_cmd_with_path(sess, "DELE", &dst);
-                        let _ = this.cmd(sess, &del_cmd).await;
+                        return Err(MetaAttemptErr::Fatal(BackendError::AlreadyExists));
                     }
                 }
 
+                // Always verify `src` exists via `RNFR` BEFORE ever deleting `dst` so a missing
+                // source can never destroy an existing destination file.
                 let rnfr = this.encode_cmd_with_path(sess, "RNFR", &src);
                 let r1 = this
                     .cmd(sess, &rnfr)
@@ -1122,6 +1158,53 @@ impl StorageBackend for FtpBackend {
                 if r2.code == 250 || r2.code == 200 {
                     return Ok(());
                 }
+                if r2.code == 421 {
+                    return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
+                }
+
+                // Some non-POSIX FTP servers (e.g. Windows IIS) reject `RNTO` onto an existing
+                // target even when overwrite is requested. Only delete `dst` now that `src` was
+                // verified above and `!same_ci` guarantees we cannot self-delete `src`.
+                if overwrite && !same_ci && (r2.code == 550 || r2.code == 553) {
+                    let del_cmd = this.encode_cmd_with_path(sess, "DELE", &dst);
+                    let drep = this
+                        .cmd(sess, &del_cmd)
+                        .await
+                        .map_err(MetaAttemptErr::BrokenSession)?;
+                    if drep.code == 421 {
+                        return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
+                    }
+                    if drep.code == 250 || drep.code == 200 {
+                        let r1_retry = this
+                            .cmd(sess, &rnfr)
+                            .await
+                            .map_err(MetaAttemptErr::BrokenSession)?;
+                        if r1_retry.code == 421 {
+                            return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
+                        }
+                        if r1_retry.code != 350 {
+                            return Err(MetaAttemptErr::Fatal(map_ftp_code(
+                                r1_retry.code,
+                                &r1_retry.text_lossy(),
+                            )));
+                        }
+                        let r2_retry = this
+                            .cmd(sess, &rnto)
+                            .await
+                            .map_err(MetaAttemptErr::BrokenSession)?;
+                        if r2_retry.code == 250 || r2_retry.code == 200 {
+                            return Ok(());
+                        }
+                        if r2_retry.code == 421 {
+                            return Err(MetaAttemptErr::BrokenSession(BackendError::Timeout));
+                        }
+                        return Err(MetaAttemptErr::Fatal(map_ftp_code(
+                            r2_retry.code,
+                            &r2_retry.text_lossy(),
+                        )));
+                    }
+                }
+
                 Err(MetaAttemptErr::Fatal(map_ftp_code(
                     r2.code,
                     &r2.text_lossy(),

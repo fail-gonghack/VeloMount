@@ -910,15 +910,22 @@ impl StorageBackend for CloudBackend {
         self.rt.block_on(async {
             let src_md = self.stat_async(src_path).await?;
             let is_dir = src_md.is_dir();
+            // Case-only rename (`Report.txt` -> `report.txt`): on case-insensitive WebDAV servers
+            // (Windows IIS, macOS, Synology/QNAP case-insensitive shares), `stat(dst)` resolves to
+            // the same underlying file, so pre-existence `AlreadyExists` or pre-`delete(dst)` would
+            // either block F2 case-renames or permanently delete the source file!
+            let same_ci = src_file_key.to_uppercase() == dst_file_key.to_uppercase();
 
-            if let Ok(dst_md) = self.stat_async(dst_path).await {
-                if !overwrite {
-                    return Err(BackendError::AlreadyExists);
+            if !same_ci {
+                if let Ok(dst_md) = self.stat_async(dst_path).await {
+                    if !overwrite {
+                        return Err(BackendError::AlreadyExists);
+                    }
+                    if is_dir || dst_md.is_dir() {
+                        return Err(BackendError::PermissionDenied);
+                    }
+                    let _ = self.op.delete(&dst_file_key).await;
                 }
-                if is_dir || dst_md.is_dir() {
-                    return Err(BackendError::PermissionDenied);
-                }
-                let _ = self.op.delete(&dst_file_key).await;
             }
 
             let cap = self.op.info().capability();

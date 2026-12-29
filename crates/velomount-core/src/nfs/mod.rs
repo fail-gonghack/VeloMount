@@ -278,6 +278,10 @@ impl NfsBackend {
             .await
             {
                 Ok(reply) => return Ok(reply),
+                Err(e) if matches!(e, BackendError::Unsupported | BackendError::PermissionDenied) => {
+                    // Valid ONC-RPC reply (`PROC_UNAVAIL` / auth error): keep the healthy TCP stream!
+                    return Err(e);
+                }
                 Err(e) => {
                     *guard = None;
                     if attempt == 1 {
@@ -392,15 +396,28 @@ impl NfsBackend {
             w.write_u32(32 * 1024); // dircount
             w.write_u32(128 * 1024); // maxcount
 
-            let rep = self
+            let rep = match self
                 .nfs_rpc(false, NFSPROC3_READDIRPLUS, w.as_slice())
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(BackendError::Unsupported) => {
+                    // ONC-RPC PROC_UNAVAIL -> permanently switch to basic READDIR fallback
+                    self.supports_readdirplus.store(0, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
             let mut r = XdrReader::new(&rep);
             let status = r.read_u32()?;
             if status == 10004 {
                 // NFS3ERR_NOTSUPP -> switch permanently to READDIR fallback for this server
                 self.supports_readdirplus.store(0, Ordering::Relaxed);
                 return Ok(None);
+            }
+            if status == 70 {
+                self.cache_remove_fh_prefix(dir_rel);
+                return Err(BackendError::NotFound);
             }
             if status != 0 {
                 return Err(map_nfs3_status(status));
@@ -560,9 +577,17 @@ impl NfsBackend {
                 w.write_u32(32 * 1024);
                 w.write_u32(128 * 1024);
 
-                let Ok(rep) = self.nfs_rpc(false, NFSPROC3_READDIRPLUS, w.as_slice()).await else {
-                    plus_ok = false;
-                    break;
+                let rep = match self.nfs_rpc(false, NFSPROC3_READDIRPLUS, w.as_slice()).await {
+                    Ok(r) => r,
+                    Err(BackendError::Unsupported) => {
+                        self.supports_readdirplus.store(0, Ordering::Relaxed);
+                        plus_ok = false;
+                        break;
+                    }
+                    Err(_) => {
+                        plus_ok = false;
+                        break;
+                    }
                 };
                 let mut r = XdrReader::new(&rep);
                 match r.read_u32() {
@@ -1050,13 +1075,27 @@ impl StorageBackend for NfsBackend {
                 .observe_browsed_dir(rel_path);
         }
         self.rt.block_on(async {
-            let (dir_fh, _) = self.resolve_fh_async(rel_path).await?;
-            if self.supports_readdirplus.load(Ordering::Relaxed) != 0 {
-                if let Some(entries) = self.list_dir_plus_async(rel_path, &dir_fh).await? {
-                    return Ok(entries);
+            for attempt in 0..2 {
+                let (dir_fh, _) = self.resolve_fh_async(rel_path).await?;
+                let res = if self.supports_readdirplus.load(Ordering::Relaxed) != 0 {
+                    match self.list_dir_plus_async(rel_path, &dir_fh).await {
+                        Ok(Some(entries)) => Ok(entries),
+                        Ok(None) => self.list_dir_basic_async(rel_path, &dir_fh).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.list_dir_basic_async(rel_path, &dir_fh).await
+                };
+                match res {
+                    Ok(entries) => return Ok(entries),
+                    Err(BackendError::NotFound) if attempt == 0 && rel_path != "/" => {
+                        // Directory handle may have gone ESTALE after remote recreation -> retry once.
+                        self.cache_remove_fh_prefix(rel_path);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            self.list_dir_basic_async(rel_path, &dir_fh).await
+            Err(BackendError::NotFound)
         })
     }
 
@@ -1065,8 +1104,9 @@ impl StorageBackend for NfsBackend {
             return Ok(0);
         }
         self.rt.block_on(async {
-            let (fh, _) = self.resolve_fh_async(rel_path).await?;
+            let (mut fh, _) = self.resolve_fh_async(rel_path).await?;
             let mut total = 0usize;
+            let mut retried_stale = false;
             while total < buf.len() {
                 let want = (buf.len() - total).min(self.read_chunk_max);
                 let cur_off = offset.saturating_add(total as u64);
@@ -1081,8 +1121,13 @@ impl StorageBackend for NfsBackend {
                 let status = r.read_u32()?;
                 if status != 0 {
                     if status == 70 {
-                        // ESTALE -> invalidate cached handle
+                        // ESTALE -> evict cached handle and retry once with fresh LOOKUP
                         self.cache_remove_fh_prefix(rel_path);
+                        if !retried_stale {
+                            retried_stale = true;
+                            fh = self.resolve_fh_async(rel_path).await?.0;
+                            continue;
+                        }
                     }
                     return Err(map_nfs3_status(status));
                 }
@@ -1145,7 +1190,7 @@ impl StorageBackend for NfsBackend {
             let mut w = XdrWriter::with_capacity(160);
             w.write_opaque(&parent_fh);
             w.write_str(&name);
-            w.write_u32(0); // createmode3::UNCHECKED = 0
+            w.write_u32(1); // createmode3::GUARDED = 1 (fail with NFS3ERR_EXIST if already exists)
             write_sattr3(&mut w, Some(0o664), Some(0));
 
             let rep = self.nfs_rpc(false, NFSPROC3_CREATE, w.as_slice()).await?;
@@ -1181,13 +1226,25 @@ impl StorageBackend for NfsBackend {
         data: &[u8],
     ) -> BackendResult<RemoteMetadata> {
         self.rt.block_on(async {
-            let (fh, _) = self.resolve_fh_async(rel_path).await?;
+            let (mut fh, _) = self.resolve_fh_async(rel_path).await?;
             if data.is_empty() {
-                return self.getattr_fh_async(&fh).await;
+                match self.getattr_fh_async(&fh).await {
+                    Ok(md) => return Ok(md),
+                    Err(BackendError::NotFound) => {
+                        self.cache_remove_fh_prefix(rel_path);
+                        let (fresh_fh, attr) = self.resolve_fh_async(rel_path).await?;
+                        return match attr {
+                            Some(md) => Ok(md),
+                            None => self.getattr_fh_async(&fresh_fh).await,
+                        };
+                    }
+                    Err(e) => return Err(e),
+                }
             }
 
             let mut written = 0usize;
             let mut last_attr: Option<RemoteMetadata> = None;
+            let mut retried_stale = false;
             let stable_mode = if data.len() <= 64 * 1024 {
                 STABLE_FILE_SYNC
             } else {
@@ -1212,6 +1269,11 @@ impl StorageBackend for NfsBackend {
                 if status != 0 {
                     if status == 70 {
                         self.cache_remove_fh_prefix(rel_path);
+                        if !retried_stale {
+                            retried_stale = true;
+                            fh = self.resolve_fh_async(rel_path).await?.0;
+                            continue;
+                        }
                     }
                     return Err(map_nfs3_status(status));
                 }
@@ -1244,23 +1306,32 @@ impl StorageBackend for NfsBackend {
 
     fn set_len(&self, rel_path: &str, new_size: u64) -> BackendResult<RemoteMetadata> {
         self.rt.block_on(async {
-            let (fh, _) = self.resolve_fh_async(rel_path).await?;
-            let mut w = XdrWriter::with_capacity(128);
-            w.write_opaque(&fh);
-            write_sattr3(&mut w, None, Some(new_size));
-            w.write_u32(0); // sattrguard3::check = FALSE
+            for attempt in 0..2 {
+                let (fh, _) = self.resolve_fh_async(rel_path).await?;
+                let mut w = XdrWriter::with_capacity(128);
+                w.write_opaque(&fh);
+                write_sattr3(&mut w, None, Some(new_size));
+                w.write_u32(0); // sattrguard3::check = FALSE
 
-            let rep = self.nfs_rpc(false, NFSPROC3_SETATTR, w.as_slice()).await?;
-            let mut r = XdrReader::new(&rep);
-            let status = r.read_u32()?;
-            if status != 0 {
-                return Err(map_nfs3_status(status));
+                let rep = self.nfs_rpc(false, NFSPROC3_SETATTR, w.as_slice()).await?;
+                let mut r = XdrReader::new(&rep);
+                let status = r.read_u32()?;
+                if status == 70 {
+                    self.cache_remove_fh_prefix(rel_path);
+                    if attempt == 0 {
+                        continue;
+                    }
+                }
+                if status != 0 {
+                    return Err(map_nfs3_status(status));
+                }
+                let (_pre, post_attr) = read_wcc_data(&mut r)?;
+                return match post_attr {
+                    Some(md) => Ok(md),
+                    None => self.getattr_fh_async(&fh).await,
+                };
             }
-            let (_pre, post_attr) = read_wcc_data(&mut r)?;
-            match post_attr {
-                Some(md) => Ok(md),
-                None => self.getattr_fh_async(&fh).await,
-            }
+            Err(BackendError::NotFound)
         })
     }
 
@@ -1274,13 +1345,20 @@ impl StorageBackend for NfsBackend {
             w.write_u64(0); // offset 0
             w.write_u32(0); // count 0 = commit entire file!
 
-            let rep = self.nfs_rpc(true, NFSPROC3_COMMIT, w.as_slice()).await?;
+            let rep = match self.nfs_rpc(true, NFSPROC3_COMMIT, w.as_slice()).await {
+                Ok(r) => r,
+                Err(BackendError::Unsupported) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             let mut r = XdrReader::new(&rep);
             let status = r.read_u32()?;
             if status != 0 {
                 // Servers without unstable write cache may return NOTSUPP; ignore NOTSUPP on COMMIT
                 if status == 10004 {
                     return Ok(None);
+                }
+                if status == 70 {
+                    self.cache_remove_fh_prefix(rel_path);
                 }
                 return Err(map_nfs3_status(status));
             }
@@ -1340,12 +1418,22 @@ impl StorageBackend for NfsBackend {
         }
 
         self.rt.block_on(async {
-            if !overwrite && self.resolve_fh_async(dst_path).await.is_ok() {
-                return Err(BackendError::AlreadyExists);
-            }
-
             let (src_pfh, _) = self.resolve_fh_async(&src_parent).await?;
             let (dst_pfh, _) = self.resolve_fh_async(&dst_parent).await?;
+
+            if !overwrite {
+                // Perform a live LOOKUP on `dst_parent` rather than trusting `fh_cache`, which
+                // could falsely report `AlreadyExists` after a remote deletion.
+                let mut lw = XdrWriter::with_capacity(128);
+                lw.write_opaque(&dst_pfh);
+                lw.write_str(&dst_name);
+                if let Ok(lrep) = self.nfs_rpc(false, NFSPROC3_LOOKUP, lw.as_slice()).await {
+                    let mut lr = XdrReader::new(&lrep);
+                    if lr.read_u32().ok() == Some(0) {
+                        return Err(BackendError::AlreadyExists);
+                    }
+                }
+            }
 
             let mut w = XdrWriter::with_capacity(256);
             w.write_opaque(&src_pfh);

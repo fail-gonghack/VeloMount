@@ -16,11 +16,10 @@
 //! - LAN Self-Signed TLS certificate TOFU & SHA-256 pinning (`TlsCertPolicy`)
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE, WWW_AUTHENTICATE};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use http::{HeaderValue, StatusCode};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::Deserialize;
@@ -31,10 +30,7 @@ use crate::backend::{
     BackendError, BackendResult, EntryKind, RemoteEntry, RemoteMetadata, StorageBackend,
     WriteStrategy,
 };
-use crate::cloud::http_transport::{
-    build_digest_authorization_header, build_policy_reqwest_client, parse_digest_challenge,
-    DigestChallenge,
-};
+use crate::cloud::http_transport::{build_policy_reqwest_client, DigestAuthState};
 use crate::security::{
     check_remote_entry_name, normalize_base_root, validate_http_endpoint, EntryNameCheck,
     SecretString,
@@ -107,17 +103,13 @@ impl HttpDirConfig {
     }
 }
 
-struct DigestSession {
-    challenge: Mutex<Option<DigestChallenge>>,
-    nc: AtomicU32,
-}
-
 /// Read-only HTTP/HTTPS directory index `StorageBackend`.
 pub struct HttpDirBackend {
     base_url: url::Url,
     base_path_prefix: String,
     auth: HttpDirAuth,
-    digest_state: DigestSession,
+    digest_state: Option<DigestAuthState>,
+    request_timeout: Duration,
     client: reqwest::Client,
     tls_peer_slot: Arc<TlsPeerFingerprintSlot>,
     rt: Runtime,
@@ -153,14 +145,18 @@ impl HttpDirBackend {
             .map_err(|e| BackendError::Io(format!("failed creating HTTP Tokio runtime: {e}")))?;
 
         let base_path_prefix = parsed.path().to_string();
+        let digest_state = match &cfg.auth {
+            HttpDirAuth::UsernamePassword { username, password } => {
+                Some(DigestAuthState::new(username.clone(), password.clone()))
+            }
+            _ => None,
+        };
         let backend = Self {
             base_url: parsed,
             base_path_prefix,
             auth: cfg.auth,
-            digest_state: DigestSession {
-                challenge: Mutex::new(None),
-                nc: AtomicU32::new(0),
-            },
+            digest_state,
+            request_timeout: cfg.request_timeout,
             client,
             tls_peer_slot,
             rt,
@@ -222,7 +218,7 @@ impl HttpDirBackend {
             let mut rb = self
                 .client
                 .request(method.clone(), target.clone())
-                .timeout(Duration::from_secs(30));
+                .timeout(self.request_timeout);
             if let Some(ref rng) = range_header {
                 rb = rb.header(RANGE, rng.as_str());
             }
@@ -242,69 +238,36 @@ impl HttpDirBackend {
             rb
         };
 
-        // Preemptive Digest header if server previously challenged with Digest
-        let mut preemptive = None;
-        if let HttpDirAuth::UsernamePassword { username, password } = &self.auth {
-            let cached = self
-                .digest_state
-                .challenge
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(ch) = cached {
-                let nc = self
-                    .digest_state
-                    .nc
-                    .fetch_add(1, Ordering::Relaxed)
-                    .wrapping_add(1);
-                let val = build_digest_authorization_header(
-                    &ch,
-                    username,
-                    password.expose(),
-                    method.as_str(),
-                    &uri_pq,
-                    nc,
-                );
-                preemptive = HeaderValue::from_str(&val).ok();
+        let map_http_err = |ctx: &str, e: reqwest::Error| -> BackendError {
+            if e.is_timeout() {
+                BackendError::Timeout
+            } else {
+                BackendError::Io(format!("{ctx}: {e}"))
             }
-        }
+        };
+
+        // Preemptive Digest header if server previously challenged with Digest
+        let preemptive = self
+            .digest_state
+            .as_ref()
+            .and_then(|d| d.preemptive_header(method.as_str(), &uri_pq));
 
         let resp = make_req(preemptive)
             .send()
             .await
-            .map_err(|e| BackendError::Io(format!("HTTP request failed: {e}")))?;
+            .map_err(|e| map_http_err("HTTP request failed", e))?;
 
         if resp.status() != StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
 
-        if let HttpDirAuth::UsernamePassword { username, password } = &self.auth {
-            for hv in resp.headers().get_all(WWW_AUTHENTICATE) {
-                let Ok(s) = hv.to_str() else {
-                    continue;
-                };
-                if let Some(ch) = parse_digest_challenge(s) {
-                    self.digest_state.nc.store(1, Ordering::Relaxed);
-                    let val = build_digest_authorization_header(
-                        &ch,
-                        username,
-                        password.expose(),
-                        method.as_str(),
-                        &uri_pq,
-                        1,
-                    );
-                    *self
-                        .digest_state
-                        .challenge
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(ch);
-                    if let Ok( retry_hv) = HeaderValue::from_str(&val) {
-                        return make_req(Some(retry_hv))
-                            .send()
-                            .await
-                            .map_err(|e| BackendError::Io(format!("HTTP Digest retry failed: {e}")));
-                    }
-                }
+        if let Some(ref digest) = self.digest_state {
+            if let Some(retry_hv) = digest.update_and_sign(resp.headers(), method.as_str(), &uri_pq)
+            {
+                return make_req(Some(retry_hv))
+                    .send()
+                    .await
+                    .map_err(|e| map_http_err("HTTP Digest retry failed", e));
             }
         }
 

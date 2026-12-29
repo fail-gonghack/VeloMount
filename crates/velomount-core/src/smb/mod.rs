@@ -85,6 +85,7 @@ const SHARE_ALL: u32 = 0x0000_0007; // READ | WRITE | DELETE
 // CreateDisposition
 const FILE_OPEN: u32 = 0x0000_0001;
 const FILE_CREATE: u32 = 0x0000_0002;
+#[allow(dead_code)]
 const FILE_OVERWRITE_IF: u32 = 0x0000_0005;
 
 // CreateOptions
@@ -288,6 +289,66 @@ impl SmbBackend {
         }
         Err(BackendError::Io(String::from("SMB reconnect exhausted")))
     }
+
+    /// Closes any retained read/write FileId on `data_sess` matching `smb_path` (and optionally
+    /// any descendant paths under `smb_path\`) without dialing a new SMB2 session when idle.
+    fn close_retained_matching(&self, smb_path: &str, include_children: bool) {
+        self.rt.block_on(async {
+            let mut guard = self.data_sess.lock().await;
+            let Some(sess) = guard.as_mut() else {
+                return;
+            };
+            let mut transport_broken = false;
+            if sess
+                .retained_write
+                .as_ref()
+                .is_some_and(|h| smb_path_matches_target(&h.smb_path, smb_path, include_children))
+            {
+                if let Some(hw) = sess.retained_write.take() {
+                    if matches!(smb_flush(sess, hw.fid).await, Err(SmbLaneErr::Transport(_))) {
+                        transport_broken = true;
+                    }
+                    if !transport_broken
+                        && matches!(smb_close(sess, hw.fid).await, Err(SmbLaneErr::Transport(_)))
+                    {
+                        transport_broken = true;
+                    }
+                }
+            }
+            if !transport_broken
+                && sess
+                    .retained_read
+                    .as_ref()
+                    .is_some_and(|h| smb_path_matches_target(&h.smb_path, smb_path, include_children))
+            {
+                if let Some(hr) = sess.retained_read.take() {
+                    if matches!(smb_close(sess, hr.fid).await, Err(SmbLaneErr::Transport(_))) {
+                        transport_broken = true;
+                    }
+                }
+            }
+            if transport_broken {
+                *guard = None;
+            }
+        });
+    }
+}
+
+fn smb_path_matches_target(candidate: &str, target: &str, include_children: bool) -> bool {
+    let cand_up = candidate.to_uppercase();
+    let target_up = target.to_uppercase();
+    if cand_up == target_up {
+        return true;
+    }
+    if include_children {
+        if target_up.is_empty() {
+            return true;
+        }
+        return cand_up
+            .strip_prefix(&target_up)
+            .is_some_and(|rest| rest.starts_with('\\'));
+    }
+    false
 }
 
 enum SmbLaneErr {
@@ -469,9 +530,6 @@ impl StorageBackend for SmbBackend {
                             }
                             cur_off = cur_off.saturating_add(chunk.len() as u64);
                             out.extend_from_slice(&chunk);
-                            if chunk.len() < step {
-                                break;
-                            }
                         }
                         Err(e) => {
                             if let Some(hr) = sess.retained_read.take() {
@@ -538,7 +596,7 @@ impl StorageBackend for SmbBackend {
                         | SYNCHRONIZE,
                     FILE_ATTRIBUTE_NORMAL_BIT,
                     SHARE_ALL,
-                    FILE_OVERWRITE_IF,
+                    FILE_CREATE,
                     FILE_NON_DIRECTORY_FILE,
                 )
                 .await?;
@@ -698,20 +756,28 @@ impl StorageBackend for SmbBackend {
             return Ok(None);
         }
         let smb_path = self.to_share_backslash_path(rel_path)?;
-        self.rt.block_on(self.with_lane(true, |sess| {
-            let p = smb_path.clone();
-            Box::pin(async move {
-                if let Some(ref hw) = sess.retained_write {
-                    if hw.smb_path == p {
-                        let fid = hw.fid;
-                        let md = hw.md.clone();
-                        let _ = smb_flush(sess, fid).await;
-                        return Ok(Some(md));
+        self.rt.block_on(async {
+            let mut guard = self.data_sess.lock().await;
+            let Some(sess) = guard.as_mut() else {
+                // No open data lane -> no retained write handle exists; avoid spurious SMB dial.
+                return Ok(None);
+            };
+            if let Some(ref hw) = sess.retained_write {
+                if hw.smb_path.eq_ignore_ascii_case(&smb_path) {
+                    let fid = hw.fid;
+                    let md = hw.md.clone();
+                    match smb_flush(sess, fid).await {
+                        Ok(()) => return Ok(Some(md)),
+                        Err(SmbLaneErr::Transport(err)) => {
+                            *guard = None;
+                            return Err(err);
+                        }
+                        Err(SmbLaneErr::Protocol(err)) => return Err(err),
                     }
                 }
-                Ok(None)
-            })
-        }))
+            }
+            Ok(None)
+        })
     }
 
     fn close_file(&self, rel_path: &str) -> BackendResult<()> {
@@ -719,31 +785,16 @@ impl StorageBackend for SmbBackend {
             return Ok(());
         }
         let smb_path = self.to_share_backslash_path(rel_path)?;
-        self.rt.block_on(self.with_lane(true, |sess| {
-            let p = smb_path.clone();
-            Box::pin(async move {
-                if sess.retained_write.as_ref().is_some_and(|h| h.smb_path == p) {
-                    if let Some(hw) = sess.retained_write.take() {
-                        let _ = smb_flush(sess, hw.fid).await;
-                        let _ = smb_close(sess, hw.fid).await;
-                    }
-                }
-                if sess.retained_read.as_ref().is_some_and(|h| h.smb_path == p) {
-                    if let Some(hr) = sess.retained_read.take() {
-                        let _ = smb_close(sess, hr.fid).await;
-                    }
-                }
-                Ok(())
-            })
-        }))
+        self.close_retained_matching(&smb_path, false);
+        Ok(())
     }
 
     fn remove_file(&self, rel_path: &str) -> BackendResult<()> {
         if rel_path == "/" {
             return Err(BackendError::PermissionDenied);
         }
-        let _ = self.close_file(rel_path);
         let smb_path = self.to_share_backslash_path(rel_path)?;
+        self.close_retained_matching(&smb_path, false);
         self.rt.block_on(self.with_lane(false, |sess| {
             let p = smb_path.clone();
             Box::pin(async move {
@@ -771,6 +822,7 @@ impl StorageBackend for SmbBackend {
             return Err(BackendError::PermissionDenied);
         }
         let smb_path = self.to_share_backslash_path(rel_path)?;
+        self.close_retained_matching(&smb_path, true);
         self.rt.block_on(self.with_lane(false, |sess| {
             let p = smb_path.clone();
             Box::pin(async move {
@@ -801,13 +853,15 @@ impl StorageBackend for SmbBackend {
         if src_path == "/" || dst_path == "/" {
             return Err(BackendError::PermissionDenied);
         }
-        let _ = self.close_file(src_path);
-        let _ = self.close_file(dst_path);
         let src_smb = self.to_share_backslash_path(src_path)?;
         let dst_smb = self.to_share_backslash_path(dst_path)?;
         if src_smb == dst_smb {
             return Ok(());
         }
+        // Close any retained file handles at or underneath `src_smb` / `dst_smb` so renaming
+        // directories never trips `STATUS_SHARING_VIOLATION` or leaves stale child FileIds.
+        self.close_retained_matching(&src_smb, true);
+        self.close_retained_matching(&dst_smb, true);
 
         self.rt.block_on(self.with_lane(false, |sess| {
             let s = src_smb.clone();
@@ -1872,6 +1926,7 @@ fn map_smb_ntstatus(st: u32) -> BackendError {
     match st {
         0xC000_0034 | 0xC000_003A | 0xC000_00CC => BackendError::NotFound, // OBJECT_NAME/PATH_NOT_FOUND / BAD_NETWORK_NAME
         0xC000_0035 => BackendError::AlreadyExists,                        // OBJECT_NAME_COLLISION
+        0xC000_0043 => BackendError::Locked { owner: None },               // SHARING_VIOLATION
         0xC000_0022 | 0xC000_006D | 0xC000_006A | 0xC000_0121 => BackendError::PermissionDenied, // ACCESS_DENIED / LOGON_FAILURE / CANNOT_DELETE
         0xC000_0103 => BackendError::NotADirectory,                        // NOT_A_DIRECTORY
         0xC000_00BA => BackendError::IsADirectory,                         // FILE_IS_A_DIRECTORY
@@ -1928,6 +1983,20 @@ mod tests {
                 0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28,
                 0x7f, 0xa3, 0x7d, 0x12, 0x9b, 0x75, 0x67, 0x46
             ]
+        );
+    }
+
+    #[test]
+    fn smb_retained_handle_prefix_matching_and_sharing_violation_mapping() {
+        assert!(smb_path_matches_target("Media\\Clip.mp4", "media\\clip.mp4", false));
+        assert!(!smb_path_matches_target("Media\\Clip.mp4", "Media", false));
+        assert!(smb_path_matches_target("Media\\Clip.mp4", "Media", true));
+        assert!(smb_path_matches_target("Media\\Sub\\Clip.mp4", "media", true));
+        // Must NOT false-match sibling prefixes (`Media2` vs `Media`)
+        assert!(!smb_path_matches_target("Media2\\Clip.mp4", "Media", true));
+        assert_eq!(
+            map_smb_ntstatus(0xC000_0043),
+            BackendError::Locked { owner: None }
         );
     }
 }
