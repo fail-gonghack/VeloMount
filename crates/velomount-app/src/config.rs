@@ -209,6 +209,18 @@ pub enum HostKeyMode {
     PinSha256,
 }
 
+/// Upper bound for per-profile background auto-mount startup delay (5 minutes).
+pub const MAX_AUTO_MOUNT_DELAY_SECS: u16 = 300;
+
+/// Clamps `secs` into the safe `[0, MAX_AUTO_MOUNT_DELAY_SECS]` range.
+pub const fn clamp_auto_mount_delay_secs(secs: u16) -> u16 {
+    if secs > MAX_AUTO_MOUNT_DELAY_SECS {
+        MAX_AUTO_MOUNT_DELAY_SECS
+    } else {
+        secs
+    }
+}
+
 /// Persisted remote drive profile.
 ///
 /// Plaintext passwords/passphrases are NEVER serialized; only `encrypted_secret_hex`
@@ -222,6 +234,9 @@ pub struct DriveProfile {
     pub drive_letter: String,
     pub volume_label: String,
     pub auto_mount: bool,
+    /// Optional startup delay in seconds before background auto-mount (`0` = immediate, `0..=300`).
+    #[serde(default)]
+    pub auto_mount_delay_secs: u16,
     /// Mount volume strictly read-only (`FSP_VOL_READ_ONLY_VOLUME` + `VeloVfsConfig::read_only`).
     #[serde(default)]
     pub read_only: bool,
@@ -357,6 +372,7 @@ impl Default for DriveProfile {
             drive_letter: String::from("*"),
             volume_label: String::new(),
             auto_mount: false,
+            auto_mount_delay_secs: 0,
             read_only: false,
             file_lock_enabled: false,
             sftp_host: String::new(),
@@ -528,6 +544,7 @@ impl DriveProfile {
         let mut copy = self.clone();
         copy.id = String::new();
         copy.auto_mount = false;
+        copy.auto_mount_delay_secs = clamp_auto_mount_delay_secs(copy.auto_mount_delay_secs);
         copy.encrypted_secret_hex.clear();
         copy.encrypted_inline_key_hex.clear();
         copy.encrypted_oauth_refresh_token_hex.clear();
@@ -701,7 +718,11 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let txt = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&txt).map_err(|e| e.to_string())
+        let mut cfg: Self = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+        for p in &mut cfg.profiles {
+            p.auto_mount_delay_secs = clamp_auto_mount_delay_secs(p.auto_mount_delay_secs);
+        }
+        Ok(cfg)
     }
 
     pub fn save_default(&self) -> Result<(), String> {
@@ -1104,5 +1125,54 @@ mod tests {
         assert_eq!(NotificationMode::Off.cycle_next(), NotificationMode::ErrorsOnly);
         assert_eq!(NotificationMode::ErrorsOnly.cycle_next(), NotificationMode::All);
         assert_eq!(NotificationMode::All.cycle_next(), NotificationMode::Off);
+    }
+
+    #[test]
+    fn auto_mount_delay_defaults_clamps_and_roundtrips_legacy_json() {
+        // 1. Default profile starts with 0s delay
+        let def = DriveProfile::default();
+        assert_eq!(def.auto_mount_delay_secs, 0);
+
+        // 2. Legacy JSON without `auto_mount_delay_secs` loads cleanly as 0
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_delay_legacy_{}.json",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+        let mut seed_cfg = AppConfig::default();
+        seed_cfg.profiles.push(DriveProfile {
+            id: String::from("p-legacy"),
+            name: String::from("Legacy"),
+            backend_kind: ProfileBackendKind::WebDav,
+            auto_mount: true,
+            auto_mount_delay_secs: 25,
+            ..DriveProfile::default()
+        });
+        let mut val = serde_json::to_value(&seed_cfg).unwrap();
+        val["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_mount_delay_secs");
+        fs::write(&tmp, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+        let loaded = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(loaded.profiles[0].auto_mount_delay_secs, 0);
+
+        // 3. Oversized JSON delay clamps to MAX_AUTO_MOUNT_DELAY_SECS (300s)
+        let mut cfg = loaded;
+        cfg.profiles[0].auto_mount_delay_secs = 9999;
+        cfg.save_to(&tmp).unwrap();
+        let clamped = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(
+            clamped.profiles[0].auto_mount_delay_secs,
+            MAX_AUTO_MOUNT_DELAY_SECS
+        );
+
+        // 4. Normal value round-trips intact
+        let mut cfg2 = clamped;
+        cfg2.profiles[0].auto_mount_delay_secs = 15;
+        cfg2.save_to(&tmp).unwrap();
+        let round = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(round.profiles[0].auto_mount_delay_secs, 15);
+
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -60,6 +60,7 @@ const IDM_PROFILE_EXPLORE_BASE: usize = 4500;
 const IDM_PROFILE_REFRESH_CACHE_BASE: usize = 4900;
 const IDM_PROFILE_LOCKS_BASE: usize = 5300;
 const IDM_PROFILE_VOLUMES_BASE: usize = 5700;
+const IDM_PROFILE_CANCEL_WAIT_BASE: usize = 6100;
 
 pub struct TrayHost {
     pub hwnd: isize,
@@ -387,6 +388,26 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
                     );
                 }
             }
+            MountState::Waiting { .. } => {
+                let st_label = state.display_label();
+                entries.push(
+                    PopupMenuEntry::item(
+                        IDM_PROFILE_TOGGLE_BASE + idx,
+                        tf(
+                            "tray.menu.waiting_item",
+                            &[("name", &prof.name), ("state", st_label.as_str())],
+                        ),
+                    )
+                    .with_protocol_icon(proto_icon),
+                );
+                entries.push(
+                    PopupMenuEntry::item(
+                        IDM_PROFILE_CANCEL_WAIT_BASE + idx,
+                        t("tray.menu.cancel_wait"),
+                    )
+                    .with_icon(ICON_CLOSE),
+                );
+            }
             MountState::Connecting | MountState::Unmounting => {
                 entries.push(
                     PopupMenuEntry::item(0, format!("{} ({})", prof.name, state.display_label()))
@@ -441,10 +462,13 @@ fn show_tray_context_menu(hwnd: isize, st: &TrayProcState) {
             .with_checked(notif_mode != NotificationMode::Off),
     );
     entries.push(PopupMenuEntry::Separator);
+    let has_waiting = snap
+        .iter()
+        .any(|(_, s)| matches!(s, MountState::Waiting { .. }));
     entries.push(
         PopupMenuEntry::item(IDM_UNMOUNT_ALL, t("tray.menu.unmount_all"))
             .with_icon(ICON_STOP)
-            .with_enabled(active_cnt > 0),
+            .with_enabled(active_cnt > 0 || has_waiting),
     );
     entries.push(PopupMenuEntry::Separator);
     entries.push(
@@ -516,11 +540,7 @@ fn handle_tray_command(
             refresh_settings_if_open();
         }
         IDM_UNMOUNT_ALL => {
-            for (prof, state) in snap {
-                if matches!(state, MountState::Mounted { .. }) {
-                    st.manager.start_unmount_async(&prof.id);
-                }
-            }
+            st.manager.disconnect_all_mounted_async();
         }
         IDM_EXIT_APP => {
             unsafe {
@@ -571,7 +591,7 @@ fn handle_tray_command(
                 );
             }
         }
-        id if id >= IDM_PROFILE_VOLUMES_BASE => {
+        id if (IDM_PROFILE_VOLUMES_BASE..IDM_PROFILE_CANCEL_WAIT_BASE).contains(&id) => {
             let idx = id - IDM_PROFILE_VOLUMES_BASE;
             if let Some((prof, MountState::Mounted { drive })) = snap.get(idx) {
                 prompt_show_profile_volumes_modal(
@@ -581,6 +601,12 @@ fn handle_tray_command(
                     &prof.name,
                     drive,
                 );
+            }
+        }
+        id if id >= IDM_PROFILE_CANCEL_WAIT_BASE => {
+            let idx = id - IDM_PROFILE_CANCEL_WAIT_BASE;
+            if let Some((prof, MountState::Waiting { .. })) = snap.get(idx) {
+                st.manager.cancel_pending_auto_mount(&prof.id);
             }
         }
         _ => {}

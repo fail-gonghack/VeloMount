@@ -35,17 +35,18 @@ use crate::about_wnd::{
 use crate::activity_log::show_activity_log_window;
 use crate::disk_cache_wnd::show_disk_cache_window;
 use crate::config::{
-    default_known_hosts_path, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
-    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    clamp_auto_mount_delay_secs, default_known_hosts_path, DriveProfile, FtpSecurityKind,
+    HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    MAX_AUTO_MOUNT_DELAY_SECS,
 };
 use crate::drive_icon::{icon_index_for_backend_kind, icon_index_for_profile};
 use crate::fluent_ui::{
     apply_win11_window_theme, backend_visual_spec, compute_scrollbar_thumb_rect,
     enable_win11_custom_titlebar, measure_singleline_text_px, pt_in_rect, rect, rect_dpi,
     ButtonStyle, Color, FluentBrushes, FluentCanvas, FluentFonts, FluentPalette,
-    FluentTooltipPopup, ICON_ADD, ICON_BACK, ICON_CLOUD, ICON_COPY, ICON_DELETE, ICON_FEEDBACK,
-    ICON_FOLDER_OPEN, ICON_GLOBE, ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK, ICON_PLAY, ICON_SETTINGS,
-    ICON_STOP, ICON_SYNC,
+    FluentTooltipPopup, ICON_ADD, ICON_BACK, ICON_CLOSE, ICON_CLOUD, ICON_COPY, ICON_DELETE,
+    ICON_FEEDBACK, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_HARD_DRIVE, ICON_INFO, ICON_LOCK, ICON_PLAY,
+    ICON_SETTINGS, ICON_STOP, ICON_SYNC,
 };
 use crate::i18n::{current_preference, current_selector_label, language_menu_options, t, tf};
 use crate::manager::{
@@ -55,6 +56,7 @@ use crate::manager::{
     prompt_show_profile_volumes_modal, prompt_tls_certificate_trust, reset_saved_tls_trust,
     show_tls_downgrade_blocked_alert, show_tls_expired_alert, test_profile_connection_detailed,
     ActivityLevel, ConnectFailure, ConnectionTestReport, MountManager, MountState,
+    BOOT_RETRY_BACKOFF_SECS,
 };
 use crate::popup_menu::{show_fluent_popup_menu, PopupMenuConfig, PopupMenuEntry};
 use crate::remote_browser::{
@@ -192,6 +194,40 @@ fn tls_trust_items() -> [&'static str; 3] {
     [t("tls.tofu"), t("tls.system"), t("tls.pin")]
 }
 
+const AUTO_MOUNT_DELAY_PRESETS: [u16; 6] = [0, 5, 10, 15, 30, 60];
+
+fn format_delay_chip(secs: u16) -> String {
+    let clamped = clamp_auto_mount_delay_secs(secs);
+    if clamped == 0 {
+        String::from(t("edit.opt.delay_immediate"))
+    } else {
+        let s = clamped.to_string();
+        tf("edit.opt.delay_secs", &[("secs", s.as_str())])
+    }
+}
+
+fn format_waiting_subtitle(ep_summary: &str, remaining_secs: u16, retry_attempt: u8) -> String {
+    let secs_s = remaining_secs.to_string();
+    if retry_attempt == 0 {
+        tf(
+            "dash.status_waiting_delay",
+            &[("secs", secs_s.as_str()), ("endpoint", ep_summary)],
+        )
+    } else {
+        let attempt_s = retry_attempt.to_string();
+        let max_s = BOOT_RETRY_BACKOFF_SECS.len().to_string();
+        tf(
+            "dash.status_waiting_retry",
+            &[
+                ("attempt", attempt_s.as_str()),
+                ("max", max_s.as_str()),
+                ("secs", secs_s.as_str()),
+                ("endpoint", ep_summary),
+            ],
+        )
+    }
+}
+
 fn backend_kind_to_index(kind: ProfileBackendKind) -> usize {
     match kind {
         ProfileBackendKind::Sftp => 0,
@@ -292,6 +328,7 @@ enum HotSpot {
     BtnOAuthConsole,
     BtnOAuthLogin,
     ToggleAutoMount,
+    DropAutoMountDelay,
     ToggleReadOnly,
     ToggleFileLock,
     BtnFileLockHelp,
@@ -474,6 +511,7 @@ struct SettingsState {
     val_win_startup: bool,
     val_notifications: NotificationMode,
     val_automount: bool,
+    val_automount_delay_secs: u16,
     val_readonly: bool,
     val_file_lock: bool,
     val_backend_opt: bool,
@@ -776,6 +814,7 @@ fn create_settings_window_inner(
         val_win_startup: is_windows_startup_enabled(),
         val_notifications: NotificationMode::ErrorsOnly,
         val_automount: false,
+        val_automount_delay_secs: 0,
         val_readonly: false,
         val_file_lock: false,
         val_backend_opt: false,
@@ -1276,12 +1315,13 @@ impl SettingsState {
 
     fn compute_form_fingerprint(&self) -> String {
         format!(
-            "b={}|d={}|a={}|hk={}|am={}|ro={}|fl={}|bo={}|dc={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
+            "b={}|d={}|a={}|hk={}|am={}|amd={}|ro={}|fl={}|bo={}|dc={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
             self.sel_backend_idx,
             self.sel_drive_idx,
             self.sel_auth_idx,
             self.sel_hostkey_idx,
             u8::from(self.val_automount),
+            self.val_automount_delay_secs,
             u8::from(self.val_readonly),
             u8::from(self.val_file_lock),
             u8::from(self.val_backend_opt),
@@ -1406,6 +1446,7 @@ impl SettingsState {
             .unwrap_or(0);
 
         self.val_automount = prof.auto_mount;
+        self.val_automount_delay_secs = clamp_auto_mount_delay_secs(prof.auto_mount_delay_secs);
         self.val_readonly = prof.read_only;
         self.val_file_lock = prof.file_lock_enabled;
         self.val_use_disk_cache = prof.use_disk_cache;
@@ -2604,13 +2645,20 @@ impl SettingsState {
 
         let rc_conn_card = rect_dpi(22, card1_top, 736, cur_y - card1_top, d);
 
-        // Card 2: Mount Options (Auto-mount | Read-only protection | Shared file lock)
+        // Card 2: Mount Options (Auto-mount [+ inline delay chip] | Read-only protection | Shared file lock)
         cur_y += 8;
         let rc_opts_card = rect_dpi(22, cur_y, 736, 42, d);
-        let rc_toggle_automount = rect_dpi(214, cur_y + 11, 40, 20, d);
-        let rc_toggle_readonly = rect_dpi(458, cur_y + 11, 40, 20, d);
-        let rc_help_filelock = rect_dpi(672, cur_y + 9, 24, 24, d);
-        let rc_toggle_filelock = rect_dpi(702, cur_y + 11, 40, 20, d);
+        let rc_toggle_automount = rect_dpi(198, cur_y + 11, 40, 20, d);
+        if self.val_automount {
+            dropdowns.push(DropdownSpec {
+                spot: HotSpot::DropAutoMountDelay,
+                value_text: format_delay_chip(self.val_automount_delay_secs),
+                box_rc: rect_dpi(246, cur_y + 8, 78, 26, d),
+            });
+        }
+        let rc_toggle_readonly = rect_dpi(494, cur_y + 11, 40, 20, d);
+        let rc_help_filelock = rect_dpi(674, cur_y + 9, 24, 24, d);
+        let rc_toggle_filelock = rect_dpi(704, cur_y + 11, 40, 20, d);
         cur_y += 50;
 
         // Card 3: Collapsible Advanced Expander
@@ -3546,6 +3594,13 @@ impl SettingsState {
                 let ep_summary = format_profile_endpoint_summary(prof);
                 let (sub_line, sub_col) = match st {
                     MountState::Mounted { .. } => self.format_mounted_card_status(prof, &ep_summary),
+                    MountState::Waiting {
+                        remaining_secs,
+                        retry_attempt,
+                    } => (
+                        format_waiting_subtitle(&ep_summary, *remaining_secs, *retry_attempt),
+                        p.warning_text,
+                    ),
                     MountState::Connecting => (
                         tf(
                             "dash.status_connecting",
@@ -3581,7 +3636,9 @@ impl SettingsState {
                                 p.success
                             }
                         }
-                        MountState::Connecting | MountState::Unmounting => p.warning,
+                        MountState::Waiting { .. }
+                        | MountState::Connecting
+                        | MountState::Unmounting => p.warning,
                         MountState::Error(_) => p.danger,
                         MountState::Stopped => p.text_muted,
                     };
@@ -4147,11 +4204,11 @@ impl SettingsState {
             }
         }
 
-        // Card 2 contents: Auto-Mount | Read-Only Protection | Shared File Lock
+        // Card 2 contents: Auto-Mount [+ delay chip] | Read-Only Protection | Shared File Lock
         let oy = plan.rc_opts_card.top;
         let oh = plan.rc_opts_card.bottom - oy;
         cv.draw_text(
-            rect(scale_dpi(36, d), oy, scale_dpi(174, d), oh),
+            rect(scale_dpi(34, d), oy, scale_dpi(160, d), oh),
             t("edit.opt.auto_mount"),
             self.fonts.body,
             p.text_primary,
@@ -4166,13 +4223,13 @@ impl SettingsState {
             d,
         );
         cv.draw_vline(
-            scale_dpi(266, d),
+            scale_dpi(334, d),
             oy + scale_dpi(9, d),
             oy + oh - scale_dpi(9, d),
             p.border_divider,
         );
         cv.draw_text(
-            rect(scale_dpi(280, d), oy, scale_dpi(174, d), oh),
+            rect(scale_dpi(346, d), oy, scale_dpi(144, d), oh),
             t("edit.opt.read_only"),
             self.fonts.body,
             p.text_primary,
@@ -4187,14 +4244,14 @@ impl SettingsState {
             d,
         );
         cv.draw_vline(
-            scale_dpi(512, d),
+            scale_dpi(546, d),
             oy + scale_dpi(9, d),
             oy + oh - scale_dpi(9, d),
             p.border_divider,
         );
         let lock_enabled_ui = !self.val_readonly && cur_kind != ProfileBackendKind::HttpDir;
         cv.draw_text(
-            rect(scale_dpi(526, d), oy, scale_dpi(142, d), oh),
+            rect(scale_dpi(558, d), oy, scale_dpi(112, d), oh),
             t("edit.opt.file_lock"),
             self.fonts.body,
             if lock_enabled_ui {
@@ -4411,10 +4468,20 @@ impl SettingsState {
             .iter()
             .filter(|(_, s)| matches!(s, MountState::Mounted { .. }))
             .count();
+        let waiting_cnt = self
+            .rows
+            .iter()
+            .filter(|(_, s)| matches!(s, MountState::Waiting { .. }))
+            .count();
         let connectable_cnt = self
             .rows
             .iter()
-            .filter(|(_, s)| matches!(s, MountState::Stopped | MountState::Error(_)))
+            .filter(|(_, s)| {
+                matches!(
+                    s,
+                    MountState::Stopped | MountState::Error(_) | MountState::Waiting { .. }
+                )
+            })
             .count();
 
         let cur_owner = self.manager.effective_lock_owner_label();
@@ -4424,7 +4491,7 @@ impl SettingsState {
                 .with_enabled(connectable_cnt > 0),
             PopupMenuEntry::item(11, t("dash.tools.disconnect_all"))
                 .with_icon(ICON_STOP)
-                .with_enabled(mounted_cnt > 0),
+                .with_enabled(mounted_cnt > 0 || waiting_cnt > 0),
             PopupMenuEntry::item(12, t("dash.tools.refresh_all"))
                 .with_icon(ICON_SYNC)
                 .with_enabled(mounted_cnt > 0),
@@ -4581,8 +4648,9 @@ impl SettingsState {
 
         // Menu IDs:
         // 1: Open in Explorer, 2: Connect/Disconnect, 3: Refresh Cache, 4: Manage Locks,
-        // 5: Settings, 6: Duplicate, 7: Move Up, 8: Move Down, 9: Delete, 10: Volume Capacity
-        let mut entries = Vec::with_capacity(13);
+        // 5: Settings, 6: Duplicate, 7: Move Up, 8: Move Down, 9: Delete, 10: Volume Capacity,
+        // 11: Cancel Pending Auto-Connect Wait
+        let mut entries = Vec::with_capacity(14);
         if let MountState::Mounted { ref drive } = st {
             entries.push(
                 PopupMenuEntry::item(
@@ -4611,6 +4679,14 @@ impl SettingsState {
                     .with_icon(ICON_LOCK),
                 );
             }
+            entries.push(PopupMenuEntry::Separator);
+        } else if matches!(st, MountState::Waiting { .. }) {
+            entries.push(
+                PopupMenuEntry::item(2, t("dash.ctx.connect_now")).with_icon(ICON_PLAY),
+            );
+            entries.push(
+                PopupMenuEntry::item(11, t("dash.ctx.cancel_wait")).with_icon(ICON_CLOSE),
+            );
             entries.push(PopupMenuEntry::Separator);
         } else if is_busy {
             entries.push(PopupMenuEntry::item(0, t("dash.btn_busy")).with_enabled(false));
@@ -4689,6 +4765,14 @@ impl SettingsState {
                         &prof.name,
                         drv,
                     );
+                }
+            }
+            11 => {
+                let _ = self.manager.cancel_pending_auto_mount(&prof.id);
+                self.rows = self.manager.snapshot();
+                self.sync_spinner_timer();
+                unsafe {
+                    InvalidateRect(hwnd, core::ptr::null(), 0);
                 }
             }
             5 => {
@@ -4816,6 +4900,8 @@ impl SettingsState {
                         if !is_busy && pt_in_rect(row.btn_mount, x, y) {
                             let tip = if let Some(drv) = st.mounted_drive() {
                                 tf("tip.dash.disconnect", &[("drive", drv)])
+                            } else if matches!(st, MountState::Waiting { .. }) {
+                                String::from(t("tip.dash.connect_now"))
                             } else {
                                 String::from(t("tip.dash.connect"))
                             };
@@ -4900,6 +4986,10 @@ impl SettingsState {
                                 MountState::Mounted { .. } => {
                                     self.format_mounted_card_status(prof, &ep).0
                                 }
+                                MountState::Waiting {
+                                    remaining_secs,
+                                    retry_attempt,
+                                } => format_waiting_subtitle(&ep, *remaining_secs, *retry_attempt),
                                 MountState::Connecting => {
                                     tf("dash.status_connecting", &[("endpoint", ep.as_str())])
                                 }
@@ -4963,6 +5053,19 @@ impl SettingsState {
                                 String::from(t("tip.edit.browse_remote")),
                             ));
                         }
+                    }
+                }
+                if let Some(delay_dd) = plan
+                    .dropdowns
+                    .iter()
+                    .find(|dd| dd.spot == HotSpot::DropAutoMountDelay)
+                {
+                    if pt_in_rect(delay_dd.box_rc, x, y) {
+                        return Some((
+                            TooltipKey::Hot(HotSpot::DropAutoMountDelay),
+                            delay_dd.box_rc,
+                            String::from(t("tip.edit.auto_mount_delay")),
+                        ));
                     }
                 }
                 if pt_in_rect(plan.rc_help_filelock, x, y) {
@@ -5120,7 +5223,10 @@ impl SettingsState {
                 if let Some((_, st)) = self.rows.get(idx).cloned() {
                     if let Some(drv) = st.mounted_drive() {
                         shell_open(&format!("{drv}\\"));
-                    } else if matches!(st, MountState::Stopped | MountState::Error(_)) {
+                    } else if matches!(
+                        st,
+                        MountState::Stopped | MountState::Error(_) | MountState::Waiting { .. }
+                    ) {
                         self.handle_hotspot_click(hwnd, HotSpot::DashRowMount(idx));
                     }
                 }
@@ -5137,7 +5243,12 @@ impl SettingsState {
             VK_DELETE => {
                 if let Some(idx) = self.selected_row {
                     if let Some((_, st)) = self.rows.get(idx) {
-                        if matches!(st, MountState::Stopped | MountState::Error(_)) {
+                        if matches!(
+                            st,
+                            MountState::Stopped
+                                | MountState::Error(_)
+                                | MountState::Waiting { .. }
+                        ) {
                             self.handle_hotspot_click(hwnd, HotSpot::DashRowDelete(idx));
                         }
                     }
@@ -5476,6 +5587,65 @@ impl SettingsState {
             }
             HotSpot::ToggleAutoMount => {
                 self.val_automount = !self.val_automount;
+                if !self.val_automount {
+                    let _ = self.dismiss_tooltip();
+                }
+            }
+            HotSpot::DropAutoMountDelay => {
+                let ViewMode::EditProfile { is_new } = self.view else {
+                    return;
+                };
+                let plan = self.compute_edit_layout(is_new);
+                let Some(dd) = plan
+                    .dropdowns
+                    .iter()
+                    .find(|d| d.spot == HotSpot::DropAutoMountDelay)
+                else {
+                    return;
+                };
+                let mut labels: Vec<String> = AUTO_MOUNT_DELAY_PRESETS
+                    .iter()
+                    .map(|&secs| {
+                        if secs == 0 {
+                            String::from(t("edit.opt.delay_menu_immediate"))
+                        } else {
+                            let s = secs.to_string();
+                            tf("edit.opt.delay_menu_secs", &[("secs", s.as_str())])
+                        }
+                    })
+                    .collect();
+                labels.push(String::from(t("edit.opt.delay_menu_custom")));
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let current_idx = AUTO_MOUNT_DELAY_PRESETS
+                    .iter()
+                    .position(|&s| s == self.val_automount_delay_secs)
+                    .unwrap_or(AUTO_MOUNT_DELAY_PRESETS.len());
+                if let Some(choice) =
+                    self.open_dropdown_menu(hwnd, dd.box_rc, &refs, current_idx, false)
+                {
+                    if let Some(&preset) = AUTO_MOUNT_DELAY_PRESETS.get(choice) {
+                        self.val_automount_delay_secs = preset;
+                    } else if let Some(raw) = prompt_text_modal(
+                        hwnd,
+                        self.app_icon,
+                        t("edit.opt.delay_modal_title"),
+                        t("edit.opt.delay_modal_desc"),
+                        &self.val_automount_delay_secs.to_string(),
+                    ) {
+                        match raw.trim().parse::<u16>() {
+                            Ok(secs) if secs <= MAX_AUTO_MOUNT_DELAY_SECS => {
+                                self.val_automount_delay_secs = secs;
+                            }
+                            _ => {
+                                self.set_banner(
+                                    BannerKind::Warning,
+                                    t("banner.delay_invalid"),
+                                    6,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             HotSpot::ToggleReadOnly => {
                 self.val_readonly = !self.val_readonly;
@@ -6083,6 +6253,7 @@ impl SettingsState {
             .unwrap_or_else(|| String::from("*"));
         p.volume_label = get_control_text(self.ed_label).trim().to_string();
         p.auto_mount = self.val_automount;
+        p.auto_mount_delay_secs = clamp_auto_mount_delay_secs(self.val_automount_delay_secs);
         p.read_only = self.val_readonly;
         p.file_lock_enabled =
             self.val_file_lock && !self.val_readonly && p.backend_kind != ProfileBackendKind::HttpDir;
@@ -6971,8 +7142,12 @@ unsafe extern "system" fn settings_wnd_proc(
                         if let Some((prof, mount_st)) = st.rows.get(idx).cloned() {
                             if let Some(drv) = mount_st.mounted_drive() {
                                 shell_open(&format!("{drv}\\"));
-                            } else if matches!(mount_st, MountState::Stopped | MountState::Error(_))
-                            {
+                            } else if matches!(
+                                mount_st,
+                                MountState::Stopped
+                                    | MountState::Error(_)
+                                    | MountState::Waiting { .. }
+                            ) {
                                 st.enter_edit_profile(prof, false);
                             }
                         }
@@ -8097,6 +8272,8 @@ mod tests {
 
         // 2. Switch to EditProfile view and test every locale × backend × banner × accordion state
         st.enter_edit_profile(DriveProfile::default(), true);
+        st.val_automount = true;
+        st.val_automount_delay_secs = 15;
         for lang_code in ["en", "ko"] {
             crate::i18n::set_language_preference(lang_code);
             for with_banner in [false, true] {
@@ -8155,6 +8332,20 @@ mod tests {
                                     btn.spot
                                 );
                             }
+                        }
+                        if let Some(delay_dd) = plan
+                            .dropdowns
+                            .iter()
+                            .find(|dd| dd.spot == HotSpot::DropAutoMountDelay)
+                        {
+                            assert!(
+                                !rects_overlap(delay_dd.box_rc, plan.rc_toggle_automount)
+                                    && !rects_overlap(delay_dd.box_rc, plan.rc_toggle_readonly)
+                                    && delay_dd.box_rc.right < scale_dpi(334, st.effective_dpi()),
+                                "Auto-mount delay dropdown must sit cleanly between toggle and divider"
+                            );
+                        } else {
+                            panic!("DropAutoMountDelay must be present when val_automount is true");
                         }
                         assert_eq!(is_ctrl_visible(st.ed_cache_mib), advanced);
                     }
@@ -8371,9 +8562,12 @@ mod tests {
                 8,
             );
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
-            check_text_fits(loc.code, rect_dpi(36, 0, 174, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
-            check_text_fits(loc.code, rect_dpi(280, 0, 174, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
-            check_text_fits(loc.code, rect_dpi(526, 0, 142, 42, d), t("edit.opt.file_lock"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(34, 0, 160, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(246, 0, 78, 26, d), t("edit.opt.delay_immediate"), st.fonts.body, 36);
+            let max_delay_lbl = format_delay_chip(MAX_AUTO_MOUNT_DELAY_SECS);
+            check_text_fits(loc.code, rect_dpi(246, 0, 78, 26, d), &max_delay_lbl, st.fonts.body, 36);
+            check_text_fits(loc.code, rect_dpi(346, 0, 144, 42, d), t("edit.opt.read_only"), st.fonts.body, 4);
+            check_text_fits(loc.code, rect_dpi(558, 0, 112, 42, d), t("edit.opt.file_lock"), st.fonts.body, 4);
             check_text_fits(loc.code, rect_dpi(368, 23, 122, 26, d), t("about.btn_check_update"), st.fonts.caption_bold, 8);
             check_text_fits(loc.code, rect_dpi(368, 23, 122, 26, d), t("about.btn_checking_update"), st.fonts.caption_bold, 8);
             check_text_fits(loc.code, rect_dpi(18, 292, 134, 34, d), t("about.btn_velomount_github"), st.fonts.body, 8);

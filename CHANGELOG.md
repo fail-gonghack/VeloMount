@@ -8,12 +8,20 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 ## [Unreleased]
 
 ### Added / 주요 기능 추가
+- **Per-Profile Startup Auto-Connect Delay & Silent Smart Boot Retry (`3s → 6s → 12s`) ([#7](https://github.com/fail-gonghack/VeloMount/issues/7)):**
+  - Added a per-profile `auto_mount_delay_secs` (`0–300s`, default `0s`) setting across all 11 protocols, exposed as an inline Fluent dropdown chip (`Now` / `5s` / `10s` / `15s` / `30s` / `60s` / `Custom...`) next to the **Auto-connect on startup** toggle (visible only when enabled, adding `0 px` height).
+  - Startup background auto-connect now automatically retries transient readiness errors (`Io` / `Timeout` — e.g. `MEGAcmd`, VPN, or Wi-Fi still starting) along a **`3s → 6s → 12s`** backoff schedule while **never** retrying auth, TLS, config, or not-found errors (`fail2ban`-safe) and emitting **zero** tray notifications during wait/retry attempts (at most **1** error notification only if all retries fail).
+  - Displays live `Waiting` countdowns in Dashboard & Tray menus with 1-click **Connect Now** (immediately skips wait) and **Cancel Auto-Connect Wait**, plus instant `< 1 ms` wake-up on shutdown/delete/edit via `Condvar` (zero idle tray refresh overhead when the window is closed).
 - **Local `MEGAcmd` Real Capacity Reporting for Loopback WebDAV Mounts ([#6](https://github.com/fail-gonghack/VeloMount/issues/6)):**
   - Automatically reports exact MEGA total and free space in both Windows File Explorer ("This PC") and the VeloMount Dashboard when mounting a local `MEGAcmd` WebDAV endpoint (`127.0.0.1` / `localhost` / `[::1]`) — with zero child-process spawning, zero credential re-entry, zero `unsafe` code, and zero added external crates.
   - Preserves strict RFC 4331 WebDAV quota precedence, verifies exact normalized URL matching against active `MEGAcmd` WebDAV locations over the local Windows Named Pipe before querying byte-exact `df` usage, uses 180s caching + 45s negative caching + Singleflight Stale-While-Revalidate (`2.3 MiB` resident tray RAM unchanged), and cleanly falls back to `1.00 PB` when `MEGAcmd` is stopped or accessed remotely.
   - Also displays detected volume capacity inside the pre-mount **Test Connection** dialog for WebDAV (including local MEGA) and Google Drive profiles, and documents the behavior in `docs/cloud-drive-setup*.md`.
 - **Tri-State Notification Toggle, Unified 12 Brand Drive Icons & Custom Explorer Drive Labels (`MountPoints2`):**
   - Added a 3-state notification toggle (`All` / `Errors Only` / `Off`), unified 12 crisp brand drive icons (including automatic MEGA icon detection) across Dashboard, protocol popup menus, and File Explorer, plus a custom Explorer drive label field (`MountPoints2`) and unified sub-window captions/titlebar polish.
+- **프로필별 시작 시 자동 연결 지연 및 무알림 스마트 부팅 재시도 (`3초 → 6초 → 12초`) ([#7](https://github.com/fail-gonghack/VeloMount/issues/7)):**
+  - 11개 전체 프로토콜에서 사용할 수 있는 프로필별 시작 자동 연결 지연(`auto_mount_delay_secs`, `0~300초`, 기본 `0초`)을 추가했습니다. 설정 창의 `시작 시 자동 연결` 토글을 켠 경우에만 바로 옆에 인라인 드롭다운(`즉시` / `5초` / `10초` / `15초` / `30초` / `60초` / `직접 입력...`)이 나타나며 창 세로 높이는 전혀 늘어나지 않습니다.
+  - 부팅 시 백그라운드 자동 연결이 `MEGAcmd`·VPN·Wi-Fi 미준비 같은 일시적 네트워크/타임아웃 오류(`Io`/`Timeout`)를 만나면 **`3초 → 6초 → 12초`** 간격으로 조용히 자동 재시도합니다. 인증 실패·TLS 거부·경로 오류 등 비일시 오류는 재시도하지 않으며(`fail2ban` 안전), 중간 재시도 중에는 트레이 알림을 전혀 울리지 않고 모든 재시도가 끝내 실패한 경우에만 단 **1회** 알립니다.
+  - 대시보드와 트레이 메뉴에서 남은 대기/재시도 카운트다운 표시, **지금 바로 연결**(대기 즉시 건너뛰기), **자동 연결 대기 취소**를 지원하며, 창이 닫혀 있을 때는 불필요한 트레이 갱신 없이 `Condvar`로 대기하다가 종료·삭제 시 `< 1 ms` 만에 즉시 깨어납니다.
 - **로컬 `MEGAcmd` WebDAV 실제 MEGA 용량 자동 표시 ([#6](https://github.com/fail-gonghack/VeloMount/issues/6)):**
   - 로컬 `MEGAcmd` WebDAV(`127.0.0.1` / `localhost` / `[::1]`) 마운트 시 외부 프로그램 실행·비밀번호 재입력·`unsafe`·외부 크레이트 추가 없이 로컬 Windows Named Pipe로 현재 서비스 중인 URL 일치 여부를 검증한 뒤 바이트 단위 실제 MEGA 총 용량·여유 공간을 Windows 탐색기('내 PC')와 VeloMount 대시보드, 그리고 `[연결 테스트]` 창에 자동 표시합니다.
   - 표준 RFC 4331 WebDAV 용량 속성을 항상 최우선 채택하며, 180초 캐시 + 45초 네거티브 캐시 + Singleflight Stale-While-Revalidate로 탐색기 지연과 상주 메모리 증가를 차단(`2.3 MiB` 유지)하고 원격 호스트 `MEGAcmd` 또는 미실행 시 `1.00 PB`로 안전 폴백합니다.

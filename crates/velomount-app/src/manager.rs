@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use velomount_core::{
@@ -32,10 +32,10 @@ use crate::about_wnd::{
 };
 use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
-    default_disk_cache_dir, default_known_hosts_path, default_known_tls_certs_path,
-    export_profiles_to_json_file, import_profiles_from_json_file, profile_staging_dir, AppConfig,
-    DiskCacheAppConfig, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
-    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    clamp_auto_mount_delay_secs, default_disk_cache_dir, default_known_hosts_path,
+    default_known_tls_certs_path, export_profiles_to_json_file, import_profiles_from_json_file,
+    profile_staging_dir, AppConfig, DiskCacheAppConfig, DriveProfile, FtpSecurityKind,
+    HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
 use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
 use crate::drive_icon::{
@@ -354,10 +354,20 @@ pub struct TrayNotice {
     pub action_url: Option<String>,
 }
 
+/// Exponential backoff schedule (in seconds) for transient boot auto-mount failures
+/// (e.g. MEGAcmd, VPN, or Wi-Fi still starting up after Windows logon).
+pub const BOOT_RETRY_BACKOFF_SECS: &[u16] = &[3, 6, 12];
+
 /// Live runtime status of a `DriveProfile`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MountState {
     Stopped,
+    /// Waiting before background auto-mount (`retry_attempt == 0`) or waiting between
+    /// transient boot auto-mount retries (`retry_attempt >= 1`).
+    Waiting {
+        remaining_secs: u16,
+        retry_attempt: u8,
+    },
     Connecting,
     Mounted { drive: String },
     Unmounting,
@@ -368,6 +378,24 @@ impl MountState {
     pub fn display_label(&self) -> String {
         match self {
             Self::Stopped => String::from(t("state.stopped")),
+            Self::Waiting {
+                remaining_secs,
+                retry_attempt: 0,
+            } => tf(
+                "state.waiting_delay",
+                &[("secs", &remaining_secs.to_string())],
+            ),
+            Self::Waiting {
+                remaining_secs,
+                retry_attempt,
+            } => tf(
+                "state.waiting_retry",
+                &[
+                    ("attempt", &retry_attempt.to_string()),
+                    ("max", &BOOT_RETRY_BACKOFF_SECS.len().to_string()),
+                    ("secs", &remaining_secs.to_string()),
+                ],
+            ),
             Self::Connecting => String::from(t("state.connecting")),
             Self::Mounted { drive } => tf("state.mounted", &[("drive", drive)]),
             Self::Unmounting => String::from(t("state.unmounting")),
@@ -398,6 +426,11 @@ pub struct ConnectionTestReport {
 pub struct ConnectFailure {
     pub message: String,
     pub tls_rejection: Option<TlsCertRejection>,
+    /// `true` strictly for transient transport/readiness failures (`BackendError::Io` or
+    /// `BackendError::Timeout`) that are safe to retry during non-interactive boot auto-mount.
+    /// Auth failures (`PermissionDenied`), TLS trust rejections, invalid paths, and missing
+    /// config values are NEVER retried (preventing `fail2ban` lockouts and useless loops).
+    pub retryable_on_boot: bool,
 }
 
 impl ConnectFailure {
@@ -405,23 +438,32 @@ impl ConnectFailure {
         Self {
             message: message.into(),
             tls_rejection: None,
+            retryable_on_boot: false,
         }
     }
 
     fn from_backend(proto_key: &'static str, proto_name: &str, err: BackendError) -> Self {
+        let retryable_on_boot = matches!(err, BackendError::Io(_) | BackendError::Timeout);
         if let BackendError::TlsUntrusted(rej) = err {
             Self {
                 message: format_tls_rejection_error(&rej),
                 tls_rejection: Some(rej),
+                retryable_on_boot: false,
             }
         } else {
             let err_s = err.to_string();
-            let msg = if proto_key == "err.http_connect_failed" {
+            let msg = if proto_key == "err.http_connect_failed"
+                || proto_key == "err.nfs_connect_failed"
+            {
                 tf(proto_key, &[("error", err_s.as_str())])
             } else {
                 tf(proto_key, &[("proto", proto_name), ("error", err_s.as_str())])
             };
-            Self::plain(msg)
+            Self {
+                message: msg,
+                tls_rejection: None,
+                retryable_on_boot,
+            }
         }
     }
 }
@@ -945,6 +987,13 @@ fn mount_vfs_host<B: StorageBackend + 'static>(
     ))
 }
 
+#[cfg(test)]
+type TestMountHook = Arc<
+    dyn Fn(&DriveProfile) -> Result<(String, Box<dyn ActiveMountHandle>), ConnectFailure>
+        + Send
+        + Sync,
+>;
+
 struct ManagerInner {
     config: AppConfig,
     states: HashMap<String, MountState>,
@@ -953,6 +1002,11 @@ struct ManagerInner {
     /// and active mounts so simultaneous mounts to the same host IP never collide with
     /// `STATUS_OBJECT_NAME_COLLISION`.
     active_share_tags: HashMap<String, String>,
+    /// Per-profile monotonic generation for background auto-mount wait/retry workers.
+    /// Bumping a profile's generation (or setting `shutting_down`) wakes `wait_cv` in < 1 ms
+    /// so sleeping wait threads cancel immediately without error notices.
+    wait_generations: HashMap<String, u64>,
+    shutting_down: bool,
     /// Lazily opened shared global L2 SSD block cache pool (`S3-FIFO` dual-zone slabs).
     disk_cache: Option<Arc<DiskBlockCache>>,
     pending_notices: VecDeque<TrayNotice>,
@@ -961,6 +1015,10 @@ struct ManagerInner {
     activity_seq: u64,
     last_notice_url: Option<String>,
     notify_hwnd: isize,
+    #[cfg(test)]
+    wait_tick_duration: Duration,
+    #[cfg(test)]
+    test_mount_hook: Option<TestMountHook>,
 }
 
 impl ManagerInner {
@@ -971,11 +1029,21 @@ impl ManagerInner {
             .insert(profile_id.to_string(), tag.clone());
         tag
     }
+
+    fn bump_wait_generation(&mut self, profile_id: &str) -> u64 {
+        let entry = self
+            .wait_generations
+            .entry(profile_id.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
 }
 
 /// Shared application controller coordinating saved profiles and live WinFsp mounts.
 pub struct MountManager {
     inner: Mutex<ManagerInner>,
+    wait_cv: Condvar,
 }
 
 impl MountManager {
@@ -986,6 +1054,8 @@ impl MountManager {
                 states: HashMap::new(),
                 active_hosts: HashMap::new(),
                 active_share_tags: HashMap::new(),
+                wait_generations: HashMap::new(),
+                shutting_down: false,
                 disk_cache: None,
                 pending_notices: VecDeque::new(),
                 pending_tls_prompts: VecDeque::new(),
@@ -993,7 +1063,12 @@ impl MountManager {
                 activity_seq: 0,
                 last_notice_url: None,
                 notify_hwnd: 0,
+                #[cfg(test)]
+                wait_tick_duration: Duration::from_secs(1),
+                #[cfg(test)]
+                test_mount_hook: None,
             }),
+            wait_cv: Condvar::new(),
         })
     }
 
@@ -1506,8 +1581,17 @@ impl MountManager {
             .len()
     }
 
-    pub fn upsert_profile(&self, profile: DriveProfile) -> Result<(), String> {
+    pub fn upsert_profile(&self, mut profile: DriveProfile) -> Result<(), String> {
+        profile.auto_mount_delay_secs = clamp_auto_mount_delay_secs(profile.auto_mount_delay_secs);
+        let mut notify_wait = false;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !profile.auto_mount
+            && matches!(guard.states.get(&profile.id), Some(MountState::Waiting { .. }))
+        {
+            guard.bump_wait_generation(&profile.id);
+            guard.states.insert(profile.id.clone(), MountState::Stopped);
+            notify_wait = true;
+        }
         if let Some(existing) = guard
             .config
             .profiles
@@ -1518,7 +1602,13 @@ impl MountManager {
         } else {
             guard.config.profiles.push(profile);
         }
-        guard.config.save_default()
+        let res = guard.config.save_default();
+        drop(guard);
+        if notify_wait {
+            self.wait_cv.notify_all();
+            self.post_ui_update();
+        }
+        res
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
@@ -1526,9 +1616,47 @@ impl MountManager {
         if guard.active_hosts.contains_key(profile_id) {
             return Err(String::from(t("err.delete_mounted")));
         }
+        guard.bump_wait_generation(profile_id);
         guard.config.profiles.retain(|p| p.id != profile_id);
         guard.states.remove(profile_id);
-        guard.config.save_default()
+        let res = guard.config.save_default();
+        drop(guard);
+        self.wait_cv.notify_all();
+        res
+    }
+
+    /// Cancels a pending delayed auto-mount or boot-retry countdown for `profile_id`,
+    /// returning `true` if a waiting operation was cancelled.
+    pub fn cancel_pending_auto_mount(&self, profile_id: &str) -> bool {
+        let pname_opt = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(
+                guard.states.get(profile_id),
+                Some(MountState::Waiting { .. })
+            ) {
+                return false;
+            }
+            guard.bump_wait_generation(profile_id);
+            guard
+                .states
+                .insert(profile_id.to_string(), MountState::Stopped);
+            let pname = guard
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| profile_id.to_string());
+            Some(pname)
+        };
+        self.wait_cv.notify_all();
+        if let Some(pname) = pname_opt {
+            self.record_activity(ActivityLevel::Info, pname, t("alog.ev.wait_cancelled"));
+            self.post_ui_update();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn duplicate_profile(&self, profile_id: &str) -> Result<DriveProfile, String> {
@@ -1602,20 +1730,34 @@ impl MountManager {
         count
     }
 
-    /// Starts asynchronous unmounts for all currently mounted profiles.
+    /// Starts asynchronous unmounts for all currently mounted profiles and cancels any pending
+    /// delayed auto-mount waits.
     pub fn disconnect_all_mounted_async(self: &Arc<Self>) -> usize {
-        let ids: Vec<String> = {
+        let (mounted_ids, waiting_ids): (Vec<String>, Vec<String>) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let mounted = guard
                 .config
                 .profiles
                 .iter()
                 .filter(|p| guard.active_hosts.contains_key(&p.id))
                 .map(|p| p.id.clone())
-                .collect()
+                .collect();
+            let waiting = guard
+                .config
+                .profiles
+                .iter()
+                .filter(|p| {
+                    matches!(guard.states.get(&p.id), Some(MountState::Waiting { .. }))
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            (mounted, waiting)
         };
-        let count = ids.len();
-        for id in ids {
+        let count = mounted_ids.len() + waiting_ids.len();
+        for id in waiting_ids {
+            self.cancel_pending_auto_mount(&id);
+        }
+        for id in mounted_ids {
             self.start_unmount_async(&id);
         }
         count
@@ -1633,15 +1775,83 @@ impl MountManager {
         self.start_mount_async_inner(profile_id, false);
     }
 
+    fn wait_interruptible_secs(
+        &self,
+        profile_id: &str,
+        wait_gen: u64,
+        total_secs: u16,
+        retry_attempt: u8,
+    ) -> bool {
+        if total_secs == 0 {
+            return true;
+        }
+        #[cfg(test)]
+        let tick = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.wait_tick_duration
+        };
+        #[cfg(not(test))]
+        let tick = Duration::from_secs(1);
+
+        for rem in (1..=total_secs).rev() {
+            let notify_ui = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down
+                    || guard.wait_generations.get(profile_id).copied() != Some(wait_gen)
+                {
+                    return false;
+                }
+                guard.states.insert(
+                    profile_id.to_string(),
+                    MountState::Waiting {
+                        remaining_secs: rem,
+                        retry_attempt,
+                    },
+                );
+                // Always post on initial entry (`rem == total_secs`), and on subsequent 1s ticks
+                // only when the Settings/Dashboard window is actually open (0 idle tray churn).
+                rem == total_secs || crate::settings_wnd::settings_window_hwnd() != 0
+            };
+            if notify_ui {
+                self.post_ui_update();
+            }
+
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _timeout_res) = self
+                .wait_cv
+                .wait_timeout_while(guard, tick, |g| {
+                    !g.shutting_down
+                        && g.wait_generations.get(profile_id).copied() == Some(wait_gen)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down
+                || guard.wait_generations.get(profile_id).copied() != Some(wait_gen)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn start_mount_async_inner(self: &Arc<Self>, profile_id: &str, interactive: bool) {
-        let (profile, lock_owner_override, share_tag) = {
+        let (prof_id, initial_name, initial_delay_secs, wait_gen, superseded_wait) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active_hosts.contains_key(profile_id)
+            if guard.shutting_down
+                || guard.active_hosts.contains_key(profile_id)
                 || matches!(
                     guard.states.get(profile_id),
                     Some(MountState::Connecting | MountState::Unmounting)
                 )
             {
+                return;
+            }
+            let was_waiting = matches!(
+                guard.states.get(profile_id),
+                Some(MountState::Waiting { .. })
+            );
+            // Background auto-mount must not duplicate an already-waiting background worker,
+            // whereas an explicit interactive user click immediately supersedes any pending wait!
+            if was_waiting && !interactive {
                 return;
             }
             let Some(prof) = guard
@@ -1653,66 +1863,208 @@ impl MountManager {
             else {
                 return;
             };
-            let owner = guard.config.lock_owner_name.clone();
-            let share_tag = guard.reserve_unique_share_tag(&prof.id, &prof);
-            guard
-                .states
-                .insert(prof.id.clone(), MountState::Connecting);
-            (prof, owner, share_tag)
+            let gen = guard.bump_wait_generation(&prof.id);
+            let delay_secs = if interactive {
+                0
+            } else {
+                clamp_auto_mount_delay_secs(prof.auto_mount_delay_secs)
+            };
+            if delay_secs > 0 {
+                guard.states.insert(
+                    prof.id.clone(),
+                    MountState::Waiting {
+                        remaining_secs: delay_secs,
+                        retry_attempt: 0,
+                    },
+                );
+            } else {
+                guard
+                    .states
+                    .insert(prof.id.clone(), MountState::Connecting);
+            }
+            (prof.id, prof.name, delay_secs, gen, was_waiting)
         };
+        if superseded_wait {
+            self.wait_cv.notify_all();
+        }
+        if initial_delay_secs > 0 {
+            self.record_activity(
+                ActivityLevel::Info,
+                initial_name,
+                tf(
+                    "alog.ev.wait_delay",
+                    &[("secs", &initial_delay_secs.to_string())],
+                ),
+            );
+        }
         self.post_ui_update();
 
         let mgr = self.clone();
         std::thread::Builder::new()
-            .name(format!("velomount-connect-{}", profile.id))
+            .name(format!("velomount-connect-{prof_id}"))
             .spawn(move || {
-                let upload_ok_hook = mgr.make_upload_success_hook(profile.name.clone());
-                let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
-                let conflict_hook = mgr.make_upload_conflict_hook(profile.name.clone());
-                let crash_recovery_hook = mgr.make_crash_recovery_hook(profile.name.clone());
-                let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
-                let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
-                let disk_cache = if profile.use_disk_cache
-                    && profile.backend_kind != ProfileBackendKind::LocalFolder
+                if initial_delay_secs > 0
+                    && !mgr.wait_interruptible_secs(&prof_id, wait_gen, initial_delay_secs, 0)
                 {
-                    mgr.ensure_disk_cache_handle()
+                    return;
+                }
+
+                let max_attempts = if interactive {
+                    1usize
                 } else {
-                    None
+                    1 + BOOT_RETRY_BACKOFF_SECS.len()
                 };
-                let res = build_and_mount_profile(
-                    &profile,
-                    Some(upload_ok_hook),
-                    Some(upload_hook),
-                    Some(conflict_hook),
-                    Some(crash_recovery_hook),
-                    Some(lock_hook),
-                    Some(od_refresh_hook),
-                    disk_cache,
-                    &lock_owner_override,
-                    &share_tag,
-                    true,
-                );
-                let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
-                let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut pending_tls_prompt: Option<PendingTlsPrompt> = None;
-                let (notice, log_ev) = match res {
-                    Ok((drive, handle)) => {
-                        let nh = guard.notify_hwnd;
-                        handle.trigger_volume_space_refresh_async(nh, false);
-                        guard.active_hosts.insert(profile.id.clone(), handle);
-                        guard.states.insert(
-                            profile.id.clone(),
-                            MountState::Mounted {
-                                drive: drive.clone(),
-                            },
-                        );
-                        let ro_note = if profile.read_only {
-                            t("notice.ro_suffix")
-                        } else {
-                            ""
+
+                for attempt in 0..max_attempts {
+                    // Re-fetch the latest saved profile and reserve share_tag right before
+                    // actually connecting (so edits during wait are honored cleanly).
+                    let (profile, lock_owner_override, share_tag) = {
+                        let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.shutting_down
+                            || guard.wait_generations.get(&prof_id).copied() != Some(wait_gen)
+                        {
+                            return;
+                        }
+                        if guard.active_hosts.contains_key(&prof_id) {
+                            return;
+                        }
+                        let Some(prof) = guard
+                            .config
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == prof_id)
+                            .cloned()
+                        else {
+                            guard.states.remove(&prof_id);
+                            return;
                         };
-                        (
-                            Some((
+                        let owner = guard.config.lock_owner_name.clone();
+                        let tag = guard.reserve_unique_share_tag(&prof.id, &prof);
+                        guard
+                            .states
+                            .insert(prof.id.clone(), MountState::Connecting);
+                        (prof, owner, tag)
+                    };
+                    mgr.post_ui_update();
+
+                    #[cfg(test)]
+                    let test_hook = {
+                        let guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.test_mount_hook.clone()
+                    };
+
+                    let res = {
+                        #[cfg(test)]
+                        if let Some(hook) = test_hook {
+                            hook(&profile)
+                        } else {
+                            let upload_ok_hook = mgr.make_upload_success_hook(profile.name.clone());
+                            let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
+                            let conflict_hook =
+                                mgr.make_upload_conflict_hook(profile.name.clone());
+                            let crash_recovery_hook =
+                                mgr.make_crash_recovery_hook(profile.name.clone());
+                            let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
+                            let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
+                            let disk_cache = if profile.use_disk_cache
+                                && profile.backend_kind != ProfileBackendKind::LocalFolder
+                            {
+                                mgr.ensure_disk_cache_handle()
+                            } else {
+                                None
+                            };
+                            build_and_mount_profile(
+                                &profile,
+                                Some(upload_ok_hook),
+                                Some(upload_hook),
+                                Some(conflict_hook),
+                                Some(crash_recovery_hook),
+                                Some(lock_hook),
+                                Some(od_refresh_hook),
+                                disk_cache,
+                                &lock_owner_override,
+                                &share_tag,
+                                true,
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            let upload_ok_hook = mgr.make_upload_success_hook(profile.name.clone());
+                            let upload_hook = mgr.make_upload_error_hook(profile.name.clone());
+                            let conflict_hook =
+                                mgr.make_upload_conflict_hook(profile.name.clone());
+                            let crash_recovery_hook =
+                                mgr.make_crash_recovery_hook(profile.name.clone());
+                            let lock_hook = mgr.make_file_lock_notice_hook(profile.name.clone());
+                            let od_refresh_hook = mgr.make_onedrive_refresh_hook(profile.id.clone());
+                            let disk_cache = if profile.use_disk_cache
+                                && profile.backend_kind != ProfileBackendKind::LocalFolder
+                            {
+                                mgr.ensure_disk_cache_handle()
+                            } else {
+                                None
+                            };
+                            build_and_mount_profile(
+                                &profile,
+                                Some(upload_ok_hook),
+                                Some(upload_hook),
+                                Some(conflict_hook),
+                                Some(crash_recovery_hook),
+                                Some(lock_hook),
+                                Some(od_refresh_hook),
+                                disk_cache,
+                                &lock_owner_override,
+                                &share_tag,
+                                true,
+                            )
+                        }
+                    };
+
+                    let (proto_tag, _, _, _) = backend_visual_spec(profile.backend_kind, true);
+                    match res {
+                        Ok((drive, handle)) => {
+                            let cancelled_handle = {
+                                let mut guard =
+                                    mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.shutting_down
+                                    || guard.wait_generations.get(&prof_id).copied()
+                                        != Some(wait_gen)
+                                {
+                                    guard.active_share_tags.remove(&prof_id);
+                                    Some(handle)
+                                } else {
+                                    let nh = guard.notify_hwnd;
+                                    handle.trigger_volume_space_refresh_async(nh, false);
+                                    guard.active_hosts.insert(profile.id.clone(), handle);
+                                    guard.states.insert(
+                                        profile.id.clone(),
+                                        MountState::Mounted {
+                                            drive: drive.clone(),
+                                        },
+                                    );
+                                    None
+                                }
+                            };
+                            if let Some(mut h) = cancelled_handle {
+                                h.flush_and_unmount();
+                                drop(h);
+                                return;
+                            }
+                            let ro_note = if profile.read_only {
+                                t("notice.ro_suffix")
+                            } else {
+                                ""
+                            };
+                            mgr.record_activity(
+                                ActivityLevel::Success,
+                                profile.name.clone(),
+                                tf(
+                                    "alog.ev.mount_ok",
+                                    &[("drive", drive.as_str()), ("proto", proto_tag)],
+                                ),
+                            );
+                            mgr.post_ui_update();
+                            mgr.push_notice(
                                 String::from(t("notice.mount_ok_title")),
                                 tf(
                                     "notice.mount_ok_body",
@@ -1723,44 +2075,115 @@ impl MountManager {
                                     ],
                                 ),
                                 NoticeLevel::Info,
-                            )),
-                            (
-                                ActivityLevel::Success,
-                                tf(
-                                    "alog.ev.mount_ok",
-                                    &[("drive", drive.as_str()), ("proto", proto_tag)],
-                                ),
-                            ),
-                        )
-                    }
-                    Err(fail) => {
-                        guard.active_share_tags.remove(&profile.id);
-                        if interactive {
-                            if let Some(rej) =
-                                fail.tls_rejection.filter(is_promptable_tls_rejection)
-                            {
-                                guard
-                                    .states
-                                    .insert(profile.id.clone(), MountState::Stopped);
-                                pending_tls_prompt = Some(PendingTlsPrompt {
-                                    profile_id: profile.id.clone(),
-                                    profile_name: profile.name.clone(),
-                                    rejection: rej,
-                                });
-                                (
-                                    None,
-                                    (
-                                        ActivityLevel::Warning,
+                            );
+                            return;
+                        }
+                        Err(fail) => {
+                            let cancelled = {
+                                let mut guard =
+                                    mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.active_share_tags.remove(&profile.id);
+                                guard.shutting_down
+                                    || guard.wait_generations.get(&prof_id).copied()
+                                        != Some(wait_gen)
+                            };
+                            if cancelled {
+                                return;
+                            }
+
+                            // Non-interactive boot auto-mount: silently retry transient readiness
+                            // errors (`3s -> 6s -> 12s`) with ZERO intermediate tray error notices.
+                            if !interactive && fail.retryable_on_boot {
+                                if let Some(&backoff_secs) = BOOT_RETRY_BACKOFF_SECS.get(attempt) {
+                                    let next_attempt = (attempt + 1) as u8;
+                                    mgr.record_activity(
+                                        ActivityLevel::Info,
+                                        profile.name.clone(),
                                         tf(
-                                            "alog.ev.mount_fail",
-                                            &[("error", fail.message.as_str())],
+                                            "alog.ev.mount_retry",
+                                            &[
+                                                ("attempt", &next_attempt.to_string()),
+                                                (
+                                                    "max",
+                                                    &BOOT_RETRY_BACKOFF_SECS.len().to_string(),
+                                                ),
+                                                ("secs", &backoff_secs.to_string()),
+                                                ("error", fail.message.as_str()),
+                                            ],
                                         ),
-                                    ),
-                                )
+                                    );
+                                    if !mgr.wait_interruptible_secs(
+                                        &prof_id,
+                                        wait_gen,
+                                        backoff_secs,
+                                        next_attempt,
+                                    ) {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.shutting_down
+                                || guard.wait_generations.get(&prof_id).copied() != Some(wait_gen)
+                            {
+                                return;
+                            }
+                            let mut pending_tls_prompt: Option<PendingTlsPrompt> = None;
+                            let (notice, log_ev) = if interactive {
+                                if let Some(rej) =
+                                    fail.tls_rejection.filter(is_promptable_tls_rejection)
+                                {
+                                    guard
+                                        .states
+                                        .insert(profile.id.clone(), MountState::Stopped);
+                                    pending_tls_prompt = Some(PendingTlsPrompt {
+                                        profile_id: profile.id.clone(),
+                                        profile_name: profile.name.clone(),
+                                        rejection: rej,
+                                    });
+                                    (
+                                        None,
+                                        (
+                                            ActivityLevel::Warning,
+                                            tf(
+                                                "alog.ev.mount_fail",
+                                                &[("error", fail.message.as_str())],
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    guard.states.insert(
+                                        profile.id.clone(),
+                                        MountState::Error(fail.message.clone()),
+                                    );
+                                    (
+                                        Some((
+                                            String::from(t("notice.mount_fail_title")),
+                                            tf(
+                                                "notice.mount_fail_body",
+                                                &[
+                                                    ("name", profile.name.as_str()),
+                                                    ("error", fail.message.as_str()),
+                                                ],
+                                            ),
+                                            NoticeLevel::Error,
+                                        )),
+                                        (
+                                            ActivityLevel::Error,
+                                            tf(
+                                                "alog.ev.mount_fail",
+                                                &[("error", fail.message.as_str())],
+                                            ),
+                                        ),
+                                    )
+                                }
                             } else {
-                                guard
-                                    .states
-                                    .insert(profile.id.clone(), MountState::Error(fail.message.clone()));
+                                guard.states.insert(
+                                    profile.id.clone(),
+                                    MountState::Error(fail.message.clone()),
+                                );
                                 (
                                     Some((
                                         String::from(t("notice.mount_fail_title")),
@@ -1781,38 +2204,18 @@ impl MountManager {
                                         ),
                                     ),
                                 )
+                            };
+                            drop(guard);
+                            mgr.record_activity(log_ev.0, profile.name.clone(), log_ev.1);
+                            mgr.post_ui_update();
+                            if let Some(prompt) = pending_tls_prompt {
+                                mgr.enqueue_tls_prompt(prompt);
+                            } else if let Some((title, body, level)) = notice {
+                                mgr.push_notice(title, body, level);
                             }
-                        } else {
-                            guard
-                                .states
-                                .insert(profile.id.clone(), MountState::Error(fail.message.clone()));
-                            (
-                                Some((
-                                    String::from(t("notice.mount_fail_title")),
-                                    tf(
-                                        "notice.mount_fail_body",
-                                        &[
-                                            ("name", profile.name.as_str()),
-                                            ("error", fail.message.as_str()),
-                                        ],
-                                    ),
-                                    NoticeLevel::Error,
-                                )),
-                                (
-                                    ActivityLevel::Error,
-                                    tf("alog.ev.mount_fail", &[("error", fail.message.as_str())]),
-                                ),
-                            )
+                            return;
                         }
                     }
-                };
-                drop(guard);
-                mgr.record_activity(log_ev.0, profile.name.clone(), log_ev.1);
-                mgr.post_ui_update();
-                if let Some(prompt) = pending_tls_prompt {
-                    mgr.enqueue_tls_prompt(prompt);
-                } else if let Some((title, body, level)) = notice {
-                    mgr.push_notice(title, body, level);
                 }
             })
             .ok();
@@ -2076,10 +2479,20 @@ impl MountManager {
         let (handle, prof_name) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(h) = guard.active_hosts.remove(profile_id) else {
+                let was_waiting = matches!(
+                    guard.states.get(profile_id),
+                    Some(MountState::Waiting { .. })
+                );
+                guard.bump_wait_generation(profile_id);
                 guard.active_share_tags.remove(profile_id);
                 guard
                     .states
                     .insert(profile_id.to_string(), MountState::Stopped);
+                drop(guard);
+                if was_waiting {
+                    self.wait_cv.notify_all();
+                    self.post_ui_update();
+                }
                 return;
             };
             let pname = guard
@@ -2311,9 +2724,17 @@ impl MountManager {
     pub fn unmount_all_blocking(&self) {
         let handles: Vec<(String, Box<dyn ActiveMountHandle>)> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutting_down = true;
+            guard.wait_generations.clear();
+            for st in guard.states.values_mut() {
+                if matches!(st, MountState::Waiting { .. }) {
+                    *st = MountState::Stopped;
+                }
+            }
             guard.active_share_tags.clear();
             guard.active_hosts.drain().collect()
         };
+        self.wait_cv.notify_all();
         for (id, mut h) in handles {
             h.flush_and_unmount();
             drop(h);
@@ -2653,8 +3074,7 @@ fn build_and_mount_profile(
             let (nfs_cfg, _default_share_tag) =
                 build_nfs_config_for_profile(prof, remote_root).map_err(ConnectFailure::plain)?;
             let backend = Arc::new(NfsBackend::connect(nfs_cfg).map_err(|e| {
-                let err = e.to_string();
-                ConnectFailure::plain(tf("err.nfs_connect_failed", &[("error", err.as_str())]))
+                ConnectFailure::from_backend("err.nfs_connect_failed", "NFS", e)
             })?);
             let vfs = VeloVfs::new(backend, vfs_cfg).map_err(|e| {
                 let err = e.to_string();
@@ -3905,6 +4325,7 @@ pub fn connect_remote_dir_session_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn test_profile_connection_verifies_local_folder_and_rejects_missing_paths() {
@@ -4163,5 +4584,327 @@ mod tests {
         mgr_all.push_notice("t", "w", NoticeLevel::Warning);
         mgr_all.push_notice("t", "e", NoticeLevel::Error);
         assert_eq!(mgr_all.drain_notices().len(), 3);
+    }
+
+    struct StubActiveMount {
+        unmounted: Arc<AtomicBool>,
+    }
+
+    impl ActiveMountHandle for StubActiveMount {
+        fn refresh_caches(&self) {}
+        fn active_locks(&self) -> Vec<LockSnapshotEntry> {
+            Vec::new()
+        }
+        fn pending_uploads(&self) -> usize {
+            0
+        }
+        fn transfer_snapshot(&self) -> VfsTransferSnapshot {
+            VfsTransferSnapshot::default()
+        }
+        fn volume_space_report(&self, _force_refresh: bool) -> Result<VolumeSpaceReport, String> {
+            Err(String::from("stub"))
+        }
+        fn cached_volume_space_report(&self) -> Option<(VolumeSpaceReport, Duration)> {
+            None
+        }
+        fn trigger_volume_space_refresh_async(&self, _notify_hwnd: isize, _force_backend: bool) {}
+        fn force_unlock_all(&self) -> usize {
+            0
+        }
+        fn flush_and_unmount(&mut self) {
+            self.unmounted.store(true, Ordering::Release);
+        }
+    }
+
+    fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    #[test]
+    fn connect_failure_boot_retry_classification_only_retries_transient_io_or_timeout() {
+        let io_fail = ConnectFailure::from_backend(
+            "err.connect_auth_failed",
+            "WebDAV",
+            BackendError::Io(String::from("connection refused")),
+        );
+        assert!(io_fail.retryable_on_boot);
+
+        let timeout_fail = ConnectFailure::from_backend(
+            "err.nfs_connect_failed",
+            "NFS",
+            BackendError::Timeout,
+        );
+        assert!(timeout_fail.retryable_on_boot);
+
+        for non_retryable in [
+            BackendError::PermissionDenied,
+            BackendError::NotFound,
+            BackendError::InvalidPath,
+            BackendError::Unsupported,
+            BackendError::TlsUntrusted(TlsCertRejection {
+                host: String::from("127.0.0.1"),
+                port: 4443,
+                actual_sha256: String::from("SHA256:TEST"),
+                is_private_network: true,
+                kind: TlsRejectKind::UntrustedNew,
+            }),
+        ] {
+            let f = ConnectFailure::from_backend("err.connect_auth_failed", "SFTP", non_retryable);
+            assert!(
+                !f.retryable_on_boot,
+                "non-transient error must never auto-retry on boot: {}",
+                f.message
+            );
+        }
+        assert!(!ConnectFailure::plain("config error").retryable_on_boot);
+    }
+
+    #[test]
+    fn boot_auto_mount_delay_cancel_and_immediate_override_work_without_error_notices() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let mut cfg = AppConfig::default();
+        cfg.set_notification_mode(NotificationMode::All);
+        let prof = DriveProfile {
+            id: String::from("mega-delay"),
+            name: String::from("MEGA"),
+            drive_letter: String::from("Z:"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("http://127.0.0.1:4443/"),
+            auto_mount: true,
+            auto_mount_delay_secs: 40,
+            ..DriveProfile::default()
+        };
+        cfg.profiles.push(prof.clone());
+
+        let mgr = MountManager::new(cfg);
+        let attempts = Arc::new(AtomicU64::new(0));
+        let unmounted = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = mgr.inner.lock().unwrap();
+            g.wait_tick_duration = Duration::from_millis(20);
+            let a = Arc::clone(&attempts);
+            let u = Arc::clone(&unmounted);
+            g.test_mount_hook = Some(Arc::new(move |_| {
+                a.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    String::from("Z:"),
+                    Box::new(StubActiveMount {
+                        unmounted: Arc::clone(&u),
+                    }),
+                ))
+            }));
+        }
+
+        // 1. Start delayed background auto-mount, verify Waiting state, then cancel cleanly (< 200ms)
+        mgr.start_mount_background_async(&prof.id);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                matches!(
+                    mgr.snapshot().first().map(|(_, s)| s),
+                    Some(MountState::Waiting {
+                        retry_attempt: 0,
+                        ..
+                    })
+                )
+            }),
+            "profile must enter initial delay Waiting state"
+        );
+        let cancel_t0 = Instant::now();
+        assert!(mgr.cancel_pending_auto_mount(&prof.id));
+        assert!(cancel_t0.elapsed() < Duration::from_millis(200));
+        assert_eq!(
+            mgr.snapshot().first().map(|(_, s)| s),
+            Some(&MountState::Stopped)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert!(
+            mgr.drain_notices().is_empty(),
+            "cancelling wait must emit zero tray notifications"
+        );
+
+        // 2. Start delayed background auto-mount again, then click Connect Now (interactive override)
+        mgr.start_mount_background_async(&prof.id);
+        assert!(wait_until(Duration::from_secs(2), || {
+            matches!(
+                mgr.snapshot().first().map(|(_, s)| s),
+                Some(MountState::Waiting { .. })
+            )
+        }));
+        let override_t0 = Instant::now();
+        mgr.start_mount_async(&prof.id);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                matches!(
+                    mgr.snapshot().first().map(|(_, s)| s),
+                    Some(MountState::Mounted { .. })
+                )
+            }),
+            "interactive Connect Now must supersede pending wait and mount immediately"
+        );
+        assert!(
+            override_t0.elapsed() < Duration::from_millis(300),
+            "interactive Connect Now should not wait for remaining delay ticks"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let notices = mgr.drain_notices();
+        assert!(
+            notices.iter().all(|n| n.level != NoticeLevel::Error),
+            "immediate connect override must not produce any error notice"
+        );
+
+        // Clean shutdown
+        mgr.unmount_all_blocking();
+        assert!(unmounted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn boot_auto_mount_smart_retry_3_6_12_is_silent_on_intermediate_failures_and_notifies_at_most_once() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        assert_eq!(BOOT_RETRY_BACKOFF_SECS, &[3, 6, 12]);
+
+        let make_mgr = |hook: TestMountHook| {
+            let mut cfg = AppConfig::default();
+            cfg.set_notification_mode(NotificationMode::ErrorsOnly);
+            let prof = DriveProfile {
+                id: String::from("mega-retry"),
+                name: String::from("MEGA"),
+                drive_letter: String::from("Z:"),
+                backend_kind: ProfileBackendKind::WebDav,
+                webdav_endpoint: String::from("http://127.0.0.1:4443/"),
+                auto_mount: true,
+                auto_mount_delay_secs: 0,
+                ..DriveProfile::default()
+            };
+            cfg.profiles.push(prof.clone());
+            let mgr = MountManager::new(cfg);
+            {
+                let mut g = mgr.inner.lock().unwrap();
+                g.wait_tick_duration = Duration::from_millis(10);
+                g.test_mount_hook = Some(hook);
+            }
+            (mgr, prof)
+        };
+
+        // Case A: Fails twice with transient Io (3s -> 6s), succeeds on 3rd attempt -> ZERO error notices!
+        let tries_a = Arc::new(AtomicU64::new(0));
+        let tries_a_hook = Arc::clone(&tries_a);
+        let (mgr_a, prof_a) = make_mgr(Arc::new(move |_| {
+            let n = tries_a_hook.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                Err(ConnectFailure::from_backend(
+                    "err.connect_auth_failed",
+                    "WebDAV",
+                    BackendError::Io(String::from("127.0.0.1:4443 connection refused")),
+                ))
+            } else {
+                Ok((
+                    String::from("Z:"),
+                    Box::new(StubActiveMount {
+                        unmounted: Arc::new(AtomicBool::new(false)),
+                    }),
+                ))
+            }
+        }));
+        mgr_a.start_mount_background_async(&prof_a.id);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                matches!(
+                    mgr_a.snapshot().first().map(|(_, s)| s),
+                    Some(MountState::Mounted { .. })
+                )
+            }),
+            "boot auto-mount must succeed on 3rd attempt after 3s + 6s retries"
+        );
+        assert_eq!(tries_a.load(Ordering::SeqCst), 3);
+        let notices_a = mgr_a.drain_notices();
+        assert!(
+            notices_a.is_empty(),
+            "transient retries that recover MUST emit 0 error notices, got: {}",
+            notices_a.len()
+        );
+        mgr_a.unmount_all_blocking();
+
+        // Case B: Exhausts all 4 attempts (initial + 3s + 6s + 12s) -> EXACTLY 1 error notice (zero spam!)
+        let tries_b = Arc::new(AtomicU64::new(0));
+        let tries_b_hook = Arc::clone(&tries_b);
+        let (mgr_b, prof_b) = make_mgr(Arc::new(move |_| {
+            tries_b_hook.fetch_add(1, Ordering::SeqCst);
+            Err(ConnectFailure::from_backend(
+                "err.connect_auth_failed",
+                "WebDAV",
+                BackendError::Io(String::from("still offline")),
+            ))
+        }));
+        mgr_b.start_mount_background_async(&prof_b.id);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                matches!(
+                    mgr_b.snapshot().first().map(|(_, s)| s),
+                    Some(MountState::Error(_))
+                )
+            }),
+            "boot auto-mount must end in Error after exhausting 3-6-12 retries"
+        );
+        assert_eq!(
+            tries_b.load(Ordering::SeqCst),
+            (1 + BOOT_RETRY_BACKOFF_SECS.len()) as u64
+        );
+        let notices_b = mgr_b.drain_notices();
+        assert_eq!(
+            notices_b.len(),
+            1,
+            "exhausted boot retries MUST emit exactly 1 error notice (no ding-ding-ding spam)"
+        );
+        assert_eq!(notices_b[0].level, NoticeLevel::Error);
+
+        // Case C: Non-retryable PermissionDenied on attempt 0 -> 1 attempt only (fail2ban-safe) + 1 notice
+        let tries_c = Arc::new(AtomicU64::new(0));
+        let tries_c_hook = Arc::clone(&tries_c);
+        let (mgr_c, prof_c) = make_mgr(Arc::new(move |_| {
+            tries_c_hook.fetch_add(1, Ordering::SeqCst);
+            Err(ConnectFailure::from_backend(
+                "err.connect_auth_failed",
+                "SFTP",
+                BackendError::PermissionDenied,
+            ))
+        }));
+        mgr_c.start_mount_background_async(&prof_c.id);
+        assert!(wait_until(Duration::from_secs(2), || {
+            matches!(
+                mgr_c.snapshot().first().map(|(_, s)| s),
+                Some(MountState::Error(_))
+            )
+        }));
+        assert_eq!(tries_c.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr_c.drain_notices().len(), 1);
+
+        // Case D: Explicit user click (`start_mount_async`) NEVER retries silently — 1 attempt, instant feedback
+        let tries_d = Arc::new(AtomicU64::new(0));
+        let tries_d_hook = Arc::clone(&tries_d);
+        let (mgr_d, prof_d) = make_mgr(Arc::new(move |_| {
+            tries_d_hook.fetch_add(1, Ordering::SeqCst);
+            Err(ConnectFailure::from_backend(
+                "err.connect_auth_failed",
+                "WebDAV",
+                BackendError::Io(String::from("refused")),
+            ))
+        }));
+        mgr_d.start_mount_async(&prof_d.id);
+        assert!(wait_until(Duration::from_secs(2), || {
+            matches!(
+                mgr_d.snapshot().first().map(|(_, s)| s),
+                Some(MountState::Error(_))
+            )
+        }));
+        assert_eq!(tries_d.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr_d.drain_notices().len(), 1);
     }
 }

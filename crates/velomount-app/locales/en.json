@@ -624,5 +624,27 @@
   "vol.inline_count": "{count} vols",
   "vol.tip_entry_active": "▸ {paths}  —  {free} free / {total} ({pct}%)",
   "vol.tip_entry": "• {paths}  —  {free} free / {total} ({pct}%)",
-  "vol.tip_click_hint": "(Click for full breakdown)"
+  "vol.tip_click_hint": "(Click for full breakdown)",
+
+  "state.waiting_delay": "Waiting ({secs}s)",
+  "state.waiting_retry": "Retry wait ({attempt}/{max} · {secs}s)",
+  "dash.status_waiting_delay": "● Auto-connect in {secs}s   ·   {endpoint}",
+  "dash.status_waiting_retry": "● Retrying ({attempt}/{max} in {secs}s)   ·   {endpoint}",
+  "tip.dash.connect_now": "Skip wait and connect immediately",
+  "dash.ctx.connect_now": "Connect Now",
+  "dash.ctx.cancel_wait": "Cancel Auto-Connect Wait",
+  "tray.menu.waiting_item": "{name} ({state}) — Connect Now",
+  "tray.menu.cancel_wait": "   └ Cancel Auto-Connect Wait",
+  "edit.opt.delay_immediate": "Now",
+  "edit.opt.delay_secs": "{secs}s",
+  "edit.opt.delay_menu_immediate": "Immediate (0s)",
+  "edit.opt.delay_menu_secs": "Delay {secs}s",
+  "edit.opt.delay_menu_custom": "Custom (0–300s)...",
+  "edit.opt.delay_modal_title": "Auto-Connect Startup Delay (seconds)",
+  "edit.opt.delay_modal_desc": "Enter the delay in seconds (0–300) before starting auto-connect on startup.\nUseful when MEGAcmd, VPN, or Wi-Fi needs a few seconds to initialize.",
+  "tip.edit.auto_mount_delay": "Delay before startup auto-connect (waits for MEGAcmd, VPN, or Wi-Fi)\nTransient boot failures also retry quietly after 3s → 6s → 12s.",
+  "alog.ev.wait_delay": "Waiting {secs}s before auto-connect",
+  "alog.ev.wait_cancelled": "Cancelled pending auto-connect wait",
+  "alog.ev.mount_retry": "Transient connect failure — retrying in {secs}s ({attempt}/{max}): {error}",
+  "banner.delay_invalid": "Please enter a number between 0 and 300 seconds."
 }
