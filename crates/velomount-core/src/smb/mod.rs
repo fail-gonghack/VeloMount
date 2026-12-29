@@ -484,68 +484,91 @@ impl StorageBackend for SmbBackend {
             return Ok(0);
         }
         let smb_path = self.to_share_backslash_path(rel_path)?;
-        let want_len = buf.len();
-        let data = self.rt.block_on(self.with_lane(true, |sess| {
-            let p = smb_path.clone();
-            Box::pin(async move {
-                if sess.retained_write.as_ref().is_some_and(|h| h.smb_path == p) {
-                    if let Some(hw) = sess.retained_write.take() {
-                        let _ = smb_close(sess, hw.fid).await;
-                    }
+        self.rt.block_on(async {
+            let mut guard = self.data_sess.lock().await;
+            for attempt in 0..2 {
+                if guard.is_none() {
+                    *guard = Some(dial_and_setup_smb_tree(&self.cfg).await?);
                 }
-
-                let fid = match &sess.retained_read {
-                    Some(hr) if hr.smb_path == p => hr.fid,
-                    _ => {
-                        if let Some(old) = sess.retained_read.take() {
-                            let _ = smb_close(sess, old.fid).await;
+                let sess = guard.as_mut().unwrap();
+                let res: Result<usize, SmbLaneErr> = async {
+                    if sess
+                        .retained_write
+                        .as_ref()
+                        .is_some_and(|h| h.smb_path == smb_path)
+                    {
+                        if let Some(hw) = sess.retained_write.take() {
+                            let _ = smb_close(sess, hw.fid).await;
                         }
-                        let (new_fid, md) = smb_create(
-                            sess,
-                            &p,
-                            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                            FILE_ATTRIBUTE_NORMAL_BIT,
-                            SHARE_ALL,
-                            FILE_OPEN,
-                            FILE_NON_DIRECTORY_FILE,
-                        )
-                        .await?;
-                        sess.retained_read = Some(RetainedHandle {
-                            smb_path: p.clone(),
-                            fid: new_fid,
-                            md,
-                        });
-                        new_fid
                     }
-                };
 
-                let mut out = Vec::with_capacity(want_len.min(256 * 1024));
-                let mut cur_off = offset;
-                while out.len() < want_len {
-                    let step = (want_len - out.len()).min(sess.max_read);
-                    match smb_read_chunk(sess, fid, cur_off, step as u32).await {
-                        Ok(chunk) => {
-                            if chunk.is_empty() {
-                                break;
+                    let fid = match &sess.retained_read {
+                        Some(hr) if hr.smb_path == smb_path => hr.fid,
+                        _ => {
+                            if let Some(old) = sess.retained_read.take() {
+                                let _ = smb_close(sess, old.fid).await;
                             }
-                            cur_off = cur_off.saturating_add(chunk.len() as u64);
-                            out.extend_from_slice(&chunk);
+                            let (new_fid, md) = smb_create(
+                                sess,
+                                &smb_path,
+                                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                FILE_ATTRIBUTE_NORMAL_BIT,
+                                SHARE_ALL,
+                                FILE_OPEN,
+                                FILE_NON_DIRECTORY_FILE,
+                            )
+                            .await?;
+                            sess.retained_read = Some(RetainedHandle {
+                                smb_path: smb_path.clone(),
+                                fid: new_fid,
+                                md,
+                            });
+                            new_fid
                         }
-                        Err(e) => {
-                            if let Some(hr) = sess.retained_read.take() {
-                                let _ = smb_close(sess, hr.fid).await;
+                    };
+
+                    let mut filled = 0usize;
+                    let mut cur_off = offset;
+                    while filled < buf.len() {
+                        let step = (buf.len() - filled).min(sess.max_read);
+                        match smb_read_chunk_into(
+                            sess,
+                            fid,
+                            cur_off,
+                            &mut buf[filled..filled + step],
+                        )
+                        .await
+                        {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                cur_off = cur_off.saturating_add(n as u64);
+                                filled += n;
                             }
+                            Err(e) => {
+                                if let Some(hr) = sess.retained_read.take() {
+                                    let _ = smb_close(sess, hr.fid).await;
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(filled)
+                }
+                .await;
+
+                match res {
+                    Ok(n) => return Ok(n),
+                    Err(SmbLaneErr::Protocol(e)) => return Err(e),
+                    Err(SmbLaneErr::Transport(e)) => {
+                        *guard = None;
+                        if attempt == 1 {
                             return Err(e);
                         }
                     }
                 }
-                Ok(out)
-            })
-        }))?;
-
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
-        Ok(n)
+            }
+            Err(BackendError::Io(String::from("SMB reconnect exhausted")))
+        })
     }
 
     fn create_dir(&self, rel_path: &str) -> BackendResult<RemoteMetadata> {
@@ -620,88 +643,109 @@ impl StorageBackend for SmbBackend {
             return Err(BackendError::PermissionDenied);
         }
         let smb_path = self.to_share_backslash_path(rel_path)?;
-        let payload = data.to_vec();
-        self.rt.block_on(self.with_lane(true, |sess| {
-            let p = smb_path.clone();
-            let bytes = payload.clone();
-            Box::pin(async move {
-                if sess.retained_read.as_ref().is_some_and(|h| h.smb_path == p) {
-                    if let Some(hr) = sess.retained_read.take() {
-                        let _ = smb_close(sess, hr.fid).await;
-                    }
+        self.rt.block_on(async {
+            let mut guard = self.data_sess.lock().await;
+            for attempt in 0..2 {
+                if guard.is_none() {
+                    *guard = Some(dial_and_setup_smb_tree(&self.cfg).await?);
                 }
-
-                let (fid, mut md) = match &sess.retained_write {
-                    Some(hw) if hw.smb_path == p => (hw.fid, hw.md.clone()),
-                    _ => {
-                        if let Some(old_w) = sess.retained_write.take() {
-                            let _ = smb_close(sess, old_w.fid).await;
-                        }
-                        let (new_fid, new_md) = smb_create(
-                            sess,
-                            &p,
-                            FILE_WRITE_DATA
-                                | FILE_APPEND_DATA
-                                | FILE_READ_ATTRIBUTES
-                                | FILE_WRITE_ATTRIBUTES
-                                | SYNCHRONIZE,
-                            FILE_ATTRIBUTE_NORMAL_BIT,
-                            SHARE_ALL,
-                            FILE_OPEN,
-                            FILE_NON_DIRECTORY_FILE,
-                        )
-                        .await?;
-                        sess.retained_write = Some(RetainedHandle {
-                            smb_path: p.clone(),
-                            fid: new_fid,
-                            md: new_md.clone(),
-                        });
-                        (new_fid, new_md)
-                    }
-                };
-
-                let mut pos = 0usize;
-                while pos < bytes.len() {
-                    let step = (bytes.len() - pos).min(sess.max_write);
-                    match smb_write_chunk(
-                        sess,
-                        fid,
-                        offset.saturating_add(pos as u64),
-                        &bytes[pos..pos + step],
-                    )
-                    .await
+                let sess = guard.as_mut().unwrap();
+                let res: Result<RemoteMetadata, SmbLaneErr> = async {
+                    if sess
+                        .retained_read
+                        .as_ref()
+                        .is_some_and(|h| h.smb_path == smb_path)
                     {
-                        Ok(written) => {
-                            if written == 0 {
+                        if let Some(hr) = sess.retained_read.take() {
+                            let _ = smb_close(sess, hr.fid).await;
+                        }
+                    }
+
+                    let (fid, mut md) = match &sess.retained_write {
+                        Some(hw) if hw.smb_path == smb_path => (hw.fid, hw.md.clone()),
+                        _ => {
+                            if let Some(old_w) = sess.retained_write.take() {
+                                let _ = smb_close(sess, old_w.fid).await;
+                            }
+                            let (new_fid, new_md) = smb_create(
+                                sess,
+                                &smb_path,
+                                FILE_WRITE_DATA
+                                    | FILE_APPEND_DATA
+                                    | FILE_READ_ATTRIBUTES
+                                    | FILE_WRITE_ATTRIBUTES
+                                    | SYNCHRONIZE,
+                                FILE_ATTRIBUTE_NORMAL_BIT,
+                                SHARE_ALL,
+                                FILE_OPEN,
+                                FILE_NON_DIRECTORY_FILE,
+                            )
+                            .await?;
+                            sess.retained_write = Some(RetainedHandle {
+                                smb_path: smb_path.clone(),
+                                fid: new_fid,
+                                md: new_md.clone(),
+                            });
+                            (new_fid, new_md)
+                        }
+                    };
+
+                    let mut pos = 0usize;
+                    while pos < data.len() {
+                        let step = (data.len() - pos).min(sess.max_write);
+                        match smb_write_chunk(
+                            sess,
+                            fid,
+                            offset.saturating_add(pos as u64),
+                            &data[pos..pos + step],
+                        )
+                        .await
+                        {
+                            Ok(written) => {
+                                if written == 0 {
+                                    if let Some(hw) = sess.retained_write.take() {
+                                        let _ = smb_close(sess, hw.fid).await;
+                                    }
+                                    return Err(SmbLaneErr::Protocol(BackendError::Io(
+                                        String::from("SMB2 WRITE returned 0 bytes"),
+                                    )));
+                                }
+                                pos += written;
+                            }
+                            Err(e) => {
                                 if let Some(hw) = sess.retained_write.take() {
                                     let _ = smb_close(sess, hw.fid).await;
                                 }
-                                return Err(SmbLaneErr::Protocol(BackendError::Io(
-                                    String::from("SMB2 WRITE returned 0 bytes"),
-                                )));
+                                return Err(e);
                             }
-                            pos += written;
                         }
-                        Err(e) => {
-                            if let Some(hw) = sess.retained_write.take() {
-                                let _ = smb_close(sess, hw.fid).await;
-                            }
+                    }
+
+                    let end_pos = offset.saturating_add(data.len() as u64);
+                    if end_pos > md.size {
+                        md.size = end_pos;
+                    }
+                    md.last_write_time = now_filetime();
+                    if let Some(ref mut hw) = sess.retained_write {
+                        hw.md = md.clone();
+                    }
+                    Ok(md)
+                }
+                .await;
+
+                match res {
+                    Ok(md) => return Ok(md),
+                    Err(SmbLaneErr::Protocol(e)) => return Err(e),
+                    Err(SmbLaneErr::Transport(e)) => {
+                        *guard = None;
+                        if attempt == 1 {
                             return Err(e);
                         }
                     }
                 }
-
-                let end_pos = offset.saturating_add(bytes.len() as u64);
-                if end_pos > md.size {
-                    md.size = end_pos;
-                }
-                md.last_write_time = now_filetime();
-                if let Some(ref mut hw) = sess.retained_write {
-                    hw.md = md.clone();
-                }
-                Ok(md)
-            })
-        }))
+            }
+            Err(BackendError::Io(String::from("SMB reconnect exhausted")))
+        })
     }
 
     fn set_len(&self, rel_path: &str, new_size: u64) -> BackendResult<RemoteMetadata> {
@@ -1165,35 +1209,29 @@ async fn smb_flush(sess: &mut SmbSession, fid: [u8; 16]) -> Result<(), SmbLaneEr
     Ok(())
 }
 
-async fn smb_read_chunk(
+async fn smb_read_chunk_into(
     sess: &mut SmbSession,
     fid: [u8; 16],
     offset: u64,
-    length: u32,
-) -> Result<Vec<u8>, SmbLaneErr> {
+    dst: &mut [u8],
+) -> Result<usize, SmbLaneErr> {
+    let length = dst.len() as u32;
     let charge = if sess.large_mtu {
         (((length as usize).saturating_sub(1)) / 65536 + 1) as u16
     } else {
         1
     };
 
-    let mut b = Vec::with_capacity(49);
-    b.extend_from_slice(&49u16.to_le_bytes());
-    b.push(0); // Padding
-    b.push(0); // Flags
-    b.extend_from_slice(&length.to_le_bytes());
-    b.extend_from_slice(&offset.to_le_bytes());
-    b.extend_from_slice(&fid);
-    b.extend_from_slice(&1u32.to_le_bytes()); // MinimumCount = 1
-    b.extend_from_slice(&0u32.to_le_bytes()); // Channel
-    b.extend_from_slice(&0u32.to_le_bytes()); // RemainingBytes
-    b.extend_from_slice(&0u16.to_le_bytes()); // ReadChannelInfoOffset
-    b.extend_from_slice(&0u16.to_le_bytes()); // ReadChannelInfoLength
-    b.push(0);
+    let mut b = [0u8; 49];
+    b[0..2].copy_from_slice(&49u16.to_le_bytes());
+    b[4..8].copy_from_slice(&length.to_le_bytes());
+    b[8..16].copy_from_slice(&offset.to_le_bytes());
+    b[16..32].copy_from_slice(&fid);
+    b[32..36].copy_from_slice(&1u32.to_le_bytes()); // MinimumCount = 1
 
     let (st, resp) = smb_roundtrip(sess, CMD_READ, charge, &b, true).await?;
     if st == STATUS_END_OF_FILE {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     if st != STATUS_SUCCESS || resp.len() < SMB2_HDR_LEN + 16 {
         return Err(SmbLaneErr::Protocol(map_smb_ntstatus(st)));
@@ -1206,7 +1244,9 @@ async fn smb_read_chunk(
             "invalid SMB2 READ data offset",
         ))));
     }
-    Ok(resp[data_off..data_off + data_len].to_vec())
+    let copy_len = data_len.min(dst.len());
+    dst[..copy_len].copy_from_slice(&resp[data_off..data_off + copy_len]);
+    Ok(copy_len)
 }
 
 async fn smb_write_chunk(
@@ -1221,20 +1261,14 @@ async fn smb_write_chunk(
         1
     };
 
-    let mut b = Vec::with_capacity(48 + data.len());
-    b.extend_from_slice(&49u16.to_le_bytes()); // StructureSize = 49
-    b.extend_from_slice(&((SMB2_HDR_LEN + 48) as u16).to_le_bytes()); // DataOffset = 112
-    b.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    b.extend_from_slice(&offset.to_le_bytes());
-    b.extend_from_slice(&fid);
-    b.extend_from_slice(&0u32.to_le_bytes()); // Channel
-    b.extend_from_slice(&0u32.to_le_bytes()); // RemainingBytes
-    b.extend_from_slice(&0u16.to_le_bytes()); // WriteChannelInfoOffset
-    b.extend_from_slice(&0u16.to_le_bytes()); // WriteChannelInfoLength
-    b.extend_from_slice(&0u32.to_le_bytes()); // Flags
-    b.extend_from_slice(data);
+    let mut hdr = [0u8; 48];
+    hdr[0..2].copy_from_slice(&49u16.to_le_bytes()); // StructureSize = 49
+    hdr[2..4].copy_from_slice(&((SMB2_HDR_LEN + 48) as u16).to_le_bytes()); // DataOffset = 112
+    hdr[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    hdr[8..16].copy_from_slice(&offset.to_le_bytes());
+    hdr[16..32].copy_from_slice(&fid);
 
-    let (st, resp) = smb_roundtrip(sess, CMD_WRITE, charge, &b, true).await?;
+    let (st, resp) = smb_roundtrip_parts(sess, CMD_WRITE, charge, &hdr, data, true).await?;
     if st != STATUS_SUCCESS || resp.len() < SMB2_HDR_LEN + 16 {
         return Err(SmbLaneErr::Protocol(map_smb_ntstatus(st)));
     }
@@ -1396,6 +1430,17 @@ async fn smb_roundtrip(
     body: &[u8],
     sign: bool,
 ) -> Result<(u32, Vec<u8>), SmbLaneErr> {
+    smb_roundtrip_parts(sess, command, credit_charge, body, &[], sign).await
+}
+
+async fn smb_roundtrip_parts(
+    sess: &mut SmbSession,
+    command: u16,
+    credit_charge: u16,
+    body_prefix: &[u8],
+    body_payload: &[u8],
+    sign: bool,
+) -> Result<(u32, Vec<u8>), SmbLaneErr> {
     let charge = if sess.large_mtu {
         credit_charge.max(1)
     } else {
@@ -1408,7 +1453,7 @@ async fn smb_roundtrip(
     let should_sign = sign && !matches!(sess.signing, SigningMode::None);
     let flags: u32 = if should_sign { SMB2_FLAGS_SIGNED } else { 0 };
 
-    let pkt_len = SMB2_HDR_LEN + body.len();
+    let pkt_len = SMB2_HDR_LEN + body_prefix.len() + body_payload.len();
     let mut frame = Vec::with_capacity(4 + pkt_len);
     frame.extend_from_slice(&(pkt_len as u32).to_be_bytes());
     frame[0] = 0x00;
@@ -1427,7 +1472,10 @@ async fn smb_roundtrip(
     frame.extend_from_slice(&sess.tree_id.to_le_bytes());
     frame.extend_from_slice(&sess.session_id.to_le_bytes());
     frame.extend_from_slice(&[0u8; 16]); // Signature placeholder
-    frame.extend_from_slice(body);
+    frame.extend_from_slice(body_prefix);
+    if !body_payload.is_empty() {
+        frame.extend_from_slice(body_payload);
+    }
 
     if should_sign {
         let sig = compute_smb_signature(&sess.signing, &frame[4..]);

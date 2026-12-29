@@ -115,6 +115,12 @@ pub struct HttpDirBackend {
     rt: Runtime,
 }
 
+enum ProbeOutcome {
+    File(u64),
+    Directory,
+    NotFound,
+}
+
 impl HttpDirBackend {
     pub fn connect(cfg: HttpDirConfig) -> BackendResult<Self> {
         let validated_ep = validate_http_endpoint(&cfg.endpoint)?;
@@ -274,8 +280,8 @@ impl HttpDirBackend {
         Ok(resp)
     }
 
-    async fn probe_exact_file_size(&self, file_url: &url::Url) -> BackendResult<Option<u64>> {
-        // 1. Fast `HEAD` -> `Content-Length`
+    async fn probe_resource(&self, file_url: &url::Url) -> BackendResult<ProbeOutcome> {
+        // 1. Fast `HEAD` -> `Content-Length` or trailing-slash directory redirect
         let head = self
             .send_authed(reqwest::Method::HEAD, file_url, None)
             .await?;
@@ -283,11 +289,12 @@ impl HttpDirBackend {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 return Err(BackendError::PermissionDenied);
             }
-            StatusCode::NOT_FOUND => return Ok(None),
+            StatusCode::NOT_FOUND => return Ok(ProbeOutcome::NotFound),
             st if st.is_success() => {
-                // If `HEAD` redirected to a trailing-slash directory URL, it's a directory, not a file!
+                // If `HEAD` redirected to a trailing-slash directory URL, confirm Directory in 1 RTT
+                // without issuing a redundant full HTML `GET`!
                 if head.url().path().ends_with('/') {
-                    return Ok(None);
+                    return Ok(ProbeOutcome::Directory);
                 }
                 if let Some(len) = head
                     .headers()
@@ -295,7 +302,7 @@ impl HttpDirBackend {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
                 {
-                    return Ok(Some(len));
+                    return Ok(ProbeOutcome::File(len));
                 }
             }
             _ => {}
@@ -316,14 +323,23 @@ impl HttpDirBackend {
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total)
             {
-                return Ok(Some(total));
+                return Ok(ProbeOutcome::File(total));
             }
         } else if rng.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             // 0-byte empty file returns 416 on `bytes=0-0`!
-            return Ok(Some(0));
+            return Ok(ProbeOutcome::File(0));
+        } else if rng.status().is_success() && rng.url().path().ends_with('/') {
+            return Ok(ProbeOutcome::Directory);
         }
 
-        Ok(None)
+        Ok(ProbeOutcome::NotFound)
+    }
+
+    async fn probe_exact_file_size(&self, file_url: &url::Url) -> BackendResult<Option<u64>> {
+        match self.probe_resource(file_url).await? {
+            ProbeOutcome::File(sz) => Ok(Some(sz)),
+            ProbeOutcome::Directory | ProbeOutcome::NotFound => Ok(None),
+        }
     }
 }
 
@@ -350,21 +366,45 @@ impl StorageBackend for HttpDirBackend {
         let dir_url = self.build_target_url(rel_path, true)?;
 
         self.rt.block_on(async {
-            if let Some(sz) = self.probe_exact_file_size(&file_url).await? {
-                return Ok(RemoteMetadata {
-                    kind: EntryKind::File,
-                    size: sz,
-                    read_only: true,
-                    creation_time: now,
-                    last_access_time: now,
-                    last_write_time: now,
-                    etag: None,
-                });
+            match self.probe_resource(&file_url).await? {
+                ProbeOutcome::File(sz) => {
+                    return Ok(RemoteMetadata {
+                        kind: EntryKind::File,
+                        size: sz,
+                        read_only: true,
+                        creation_time: now,
+                        last_access_time: now,
+                        last_write_time: now,
+                        etag: None,
+                    });
+                }
+                ProbeOutcome::Directory => {
+                    return Ok(RemoteMetadata {
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        read_only: true,
+                        creation_time: now,
+                        last_access_time: now,
+                        last_write_time: now,
+                        etag: None,
+                    });
+                }
+                ProbeOutcome::NotFound => {}
             }
 
-            let dresp = self
-                .send_authed(reqwest::Method::GET, &dir_url, None)
+            // Probe `dir_url` with `HEAD` first (0 HTML body download, preserves HTTP keep-alive);
+            // fall back to `GET` only if the server rejects `HEAD` (`405`/`501`).
+            let mut dresp = self
+                .send_authed(reqwest::Method::HEAD, &dir_url, None)
                 .await?;
+            if matches!(
+                dresp.status(),
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+            ) {
+                dresp = self
+                    .send_authed(reqwest::Method::GET, &dir_url, None)
+                    .await?;
+            }
             match dresp.status() {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
                 st if st.is_success() => Ok(RemoteMetadata {

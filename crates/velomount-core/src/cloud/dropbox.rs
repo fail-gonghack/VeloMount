@@ -983,16 +983,17 @@ impl DropboxBackend {
                 .await;
         }
 
-        let mut buf = vec![0u8; chunk_cap];
-
-        // 1. Read first chunk and open `/2/files/upload_session/start`
-        let first_len = read_chunk_full(&mut file, &mut buf).await?;
+        // 1. Read first chunk and open `/2/files/upload_session/start` (zero-copy `Bytes::from`)
+        let first_want = (total_size as usize).min(chunk_cap);
+        let mut first_buf = vec![0u8; first_want];
+        let first_len = read_chunk_full(&mut file, &mut first_buf).await?;
         if first_len == 0 || first_len as u64 >= total_size {
             drop(file);
             return self
                 .upload_simple_async(full_path, staged_path, total_size, on_progress)
                 .await;
         }
+        first_buf.truncate(first_len);
 
         let start_arg = to_dropbox_header_json(&serde_json::json!({ "close": false }))?;
         let start_url = format!("{}/files/upload_session/start", self.content_base);
@@ -1004,7 +1005,7 @@ impl DropboxBackend {
                     ("Dropbox-API-Arg", start_arg.as_str()),
                     (CONTENT_TYPE.as_str(), "application/octet-stream"),
                 ],
-                bytes::Bytes::copy_from_slice(&buf[..first_len]),
+                bytes::Bytes::from(first_buf),
             )
             .await?;
         if !sresp.status().is_success() {
@@ -1031,7 +1032,14 @@ impl DropboxBackend {
 
         // 2. Stream intermediate chunks via `append_v2` and commit final chunk via `finish`
         loop {
-            let filled = read_chunk_full(&mut file, &mut buf).await?;
+            let want = (total_size.saturating_sub(offset) as usize).min(chunk_cap);
+            let mut chunk_buf = if want > 0 { vec![0u8; want] } else { Vec::new() };
+            let filled = if want > 0 {
+                read_chunk_full(&mut file, &mut chunk_buf).await?
+            } else {
+                0
+            };
+            chunk_buf.truncate(filled);
             let is_final = filled == 0 || offset + filled as u64 >= total_size;
 
             if !is_final {
@@ -1050,7 +1058,7 @@ impl DropboxBackend {
                             ("Dropbox-API-Arg", append_arg.as_str()),
                             (CONTENT_TYPE.as_str(), "application/octet-stream"),
                         ],
-                        bytes::Bytes::copy_from_slice(&buf[..filled]),
+                        bytes::Bytes::from(chunk_buf),
                     )
                     .await?;
                 if !aresp.status().is_success() {
@@ -1079,7 +1087,7 @@ impl DropboxBackend {
                             ("Dropbox-API-Arg", finish_arg.as_str()),
                             (CONTENT_TYPE.as_str(), "application/octet-stream"),
                         ],
-                        bytes::Bytes::copy_from_slice(&buf[..filled]),
+                        bytes::Bytes::from(chunk_buf),
                     )
                     .await?;
                 if !fresp.status().is_success() {

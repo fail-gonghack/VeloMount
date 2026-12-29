@@ -259,6 +259,31 @@ impl<const MAX_CHARS: usize> DirInfoBuf<MAX_CHARS> {
         Some(&mut self.header)
     }
 
+    /// Directly UTF-16 encodes `name` into `self.name_buf` without an intermediate stack buffer
+    /// zero-fill or duplicate `memcpy`. Returns `None` if encoded UTF-16 exceeds `MAX_CHARS`.
+    pub fn write_entry_str(
+        &mut self,
+        name: &str,
+        info: &FSP_FSCTL_FILE_INFO,
+    ) -> Option<&mut FSP_FSCTL_DIR_INFO> {
+        let mut len = 0usize;
+        for unit in name.encode_utf16() {
+            if len >= MAX_CHARS {
+                return None;
+            }
+            self.name_buf[len] = unit;
+            len += 1;
+        }
+        let byte_size = size_of::<FSP_FSCTL_DIR_INFO>().checked_add(len * 2)?;
+        if byte_size > u16::MAX as usize {
+            return None;
+        }
+        self.header.size = byte_size as u16;
+        self.header.file_info = *info;
+        self.header.padding = [0u8; 24];
+        Some(&mut self.header)
+    }
+
     /// Returns the 8-byte aligned record footprint that WinFsp reserves inside a directory buffer.
     #[inline]
     pub const fn aligned_entry_size(name_utf16_len: usize) -> usize {
@@ -666,5 +691,40 @@ mod tests {
             core::slice::from_raw_parts((hdr as *const FSP_FSCTL_DIR_INFO as *const u8).add(104) as *const u16, name.len())
         };
         assert_eq!(tail_slice, name.as_slice());
+    }
+
+    #[test]
+    fn verify_dir_info_buf_write_entry_str_unicode_and_boundary() {
+        let mut buf = DirInfoBuf::<256>::default();
+        let info = FSP_FSCTL_FILE_INFO {
+            file_size: 4242,
+            ..FSP_FSCTL_FILE_INFO::default()
+        };
+
+        // Korean + astral emoji (surrogate pair in UTF-16)
+        let mixed = "보고서_🚀.pdf";
+        let expected: Vec<u16> = mixed.encode_utf16().collect();
+        let hdr = buf
+            .write_entry_str(mixed, &info)
+            .expect("unicode name fits");
+        assert_eq!(hdr.size as usize, 104 + expected.len() * 2);
+        assert_eq!(hdr.file_info.file_size, 4242);
+        let tail = unsafe {
+            core::slice::from_raw_parts(
+                (hdr as *const FSP_FSCTL_DIR_INFO as *const u8).add(104) as *const u16,
+                expected.len(),
+            )
+        };
+        assert_eq!(tail, expected.as_slice());
+
+        // Exact 256 UTF-16 unit boundary succeeds; 257 fails with None
+        let exact_256 = "a".repeat(256);
+        let hdr256 = buf
+            .write_entry_str(&exact_256, &info)
+            .expect("exact 256 units fits");
+        assert_eq!(hdr256.size as usize, 104 + 256 * 2);
+
+        let over_257 = "a".repeat(257);
+        assert!(buf.write_entry_str(&over_257, &info).is_none());
     }
 }

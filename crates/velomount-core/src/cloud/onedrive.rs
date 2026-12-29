@@ -1299,14 +1299,14 @@ impl OneDriveBackend {
         }
 
         let chunk_cap = self.upload_chunk_bytes.max(320 * 1024);
-        let mut buf = vec![0u8; chunk_cap];
         let mut offset = 0u64;
 
         while offset < total_size {
             let want = ((total_size - offset) as usize).min(chunk_cap);
+            let mut chunk_buf = vec![0u8; want];
             let mut filled = 0usize;
             while filled < want {
-                match file.read(&mut buf[filled..want]).await {
+                match file.read(&mut chunk_buf[filled..want]).await {
                     Ok(0) => break,
                     Ok(n) => filled += n,
                     Err(e) => {
@@ -1318,8 +1318,11 @@ impl OneDriveBackend {
             if filled == 0 {
                 break;
             }
+            chunk_buf.truncate(filled);
 
-            let chunk_bytes = bytes::Bytes::copy_from_slice(&buf[..filled]);
+            // Zero-copy conversion (`Bytes::from(Vec<u8>)`) halves peak upload RAM and avoids
+            // a 6.25 MiB `memcpy` per chunk.
+            let chunk_bytes = bytes::Bytes::from(chunk_buf);
             let chunk_end = offset + filled as u64 - 1;
             let content_range = format!("bytes {offset}-{chunk_end}/{total_size}");
 

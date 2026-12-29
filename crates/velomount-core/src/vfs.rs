@@ -1193,10 +1193,13 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
         }
 
-        // 2. Serve through L1 RAM -> L2 SSD -> Remote ChunkCache (+ Singleflight & Read-ahead)
+        // 2. Serve through L1 RAM -> L2 SSD -> Remote ChunkCache (+ Singleflight & Read-ahead).
+        // Use O(1) `resolve_open_canonical` on the already-open verified handle so 15s TTL expiry
+        // mid-stream runs a single `stat(canonical)` rather than cascading ancestor `list_dir`s.
         let canonical = Self::handle_path(context);
         let node = self
-            .resolve_node(&canonical)
+            .meta_cache
+            .resolve_open_canonical(&*self.backend, &canonical)
             .map_err(|e| e.to_ntstatus())?;
         let fp = ContentFingerprint::new(
             node.metadata.size,
@@ -1732,19 +1735,19 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 .map_err(|e| e.to_ntstatus())?;
 
             if let Some(st) = &self.staging {
+                let mut added_staged = false;
                 for (staged_path, staged_md) in st.list_active_children(&dir_node.canonical_path) {
                     let exists_ci = children
                         .iter()
                         .any(|c| c.canonical_path.eq_ignore_ascii_case(&staged_path));
                     if !exists_ci {
                         children.push(self.meta_cache.on_created(&staged_path, staged_md));
+                        added_staged = true;
                     }
                 }
-                children.sort_by(|a, b| {
-                    a.display_name
-                        .to_uppercase()
-                        .cmp(&b.display_name.to_uppercase())
-                });
+                if added_staged {
+                    children.sort_by_cached_key(|c| c.display_name.to_uppercase());
+                }
             }
 
             if self.file_lock.is_enabled() {

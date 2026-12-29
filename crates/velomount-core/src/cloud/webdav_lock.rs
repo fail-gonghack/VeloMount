@@ -21,8 +21,11 @@ use crate::backend::{
     BackendError, BackendResult, BackendSpace, EntryKind, NativeLockOutcome, RemoteLockInfo,
     RemoteMetadata, VolumeSpaceReport,
 };
-use crate::cloud::http_transport::{build_policy_reqwest_client, DigestAuthState};
+#[cfg(test)]
+use crate::cloud::http_transport::build_policy_reqwest_client;
+use crate::cloud::http_transport::DigestAuthState;
 use crate::security::{check_remote_entry_name, EntryNameCheck, SecretString};
+#[cfg(test)]
 use crate::tls::{TlsCertPolicy, TlsPeerFingerprintSlot};
 use crate::volume_space::{
     aggregate_statvfs_samples, is_skippable_discovery_dir, StatvfsSample,
@@ -67,11 +70,16 @@ pub(crate) struct WebDavDavClient {
     root_prefix: String,
     auth: WebDavAuth,
     supports_class2: AtomicBool,
+    /// Tracks whether at least one authenticated HTTP round-trip (e.g. mount-time `OPTIONS`)
+    /// has already probed whether the server requires Digest auth, avoiding a wasted `OPTIONS`
+    /// RTT before every `> 256 KiB` upload on Basic-Auth WebDAV servers.
+    digest_probed: AtomicBool,
     op_timeout: Duration,
     io_timeout: Duration,
 }
 
 impl WebDavDavClient {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         endpoint: &str,
@@ -85,7 +93,32 @@ impl WebDavDavClient {
     ) -> BackendResult<(Self, Arc<TlsPeerFingerprintSlot>)> {
         let (client, peer_slot) =
             build_policy_reqwest_client(endpoint, tls_policy, Duration::from_secs(15))?;
+        let dav = Self::new_with_shared(
+            client,
+            None,
+            endpoint,
+            root,
+            username,
+            password,
+            token,
+            op_timeout,
+            io_timeout,
+        )?;
+        Ok((dav, peer_slot))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_shared(
+        client: reqwest::Client,
+        shared_digest: Option<Arc<DigestAuthState>>,
+        endpoint: &str,
+        root: &str,
+        username: Option<&str>,
+        password: Option<&SecretString>,
+        token: Option<&SecretString>,
+        op_timeout: Duration,
+        io_timeout: Duration,
+    ) -> BackendResult<Self> {
         let auth = if let Some(tok) = token.filter(|t| !t.is_empty()) {
             WebDavAuth::Bearer(tok.clone())
         } else if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
@@ -96,9 +129,11 @@ impl WebDavDavClient {
             let b64 = base64::engine::general_purpose::STANDARD.encode(raw_pair.as_bytes());
             let basic_header = HeaderValue::from_str(&format!("Basic {b64}"))
                 .map_err(|e| BackendError::Io(format!("invalid Basic auth header: {e}")))?;
+            let digest = shared_digest
+                .unwrap_or_else(|| Arc::new(DigestAuthState::new(user.to_string(), pw_owned)));
             WebDavAuth::BasicOrDigest {
                 basic_header,
-                digest: Arc::new(DigestAuthState::new(user.to_string(), pw_owned)),
+                digest,
             }
         } else {
             WebDavAuth::None
@@ -112,18 +147,16 @@ impl WebDavDavClient {
             format!("/{}", encode_rel_segments(root_trim))
         };
 
-        Ok((
-            Self {
-                client,
-                endpoint_base,
-                root_prefix,
-                auth,
-                supports_class2: AtomicBool::new(false),
-                op_timeout,
-                io_timeout,
-            },
-            peer_slot,
-        ))
+        Ok(Self {
+            client,
+            endpoint_base,
+            root_prefix,
+            auth,
+            supports_class2: AtomicBool::new(false),
+            digest_probed: AtomicBool::new(false),
+            op_timeout,
+            io_timeout,
+        })
     }
 
     pub(crate) fn supports_class2(&self) -> bool {
@@ -246,6 +279,7 @@ impl WebDavDavClient {
         }
 
         let resp = req.send().await.map_err(map_reqwest_err)?;
+        self.digest_probed.store(true, Ordering::Release);
         if resp.status() != StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
@@ -549,10 +583,13 @@ impl WebDavDavClient {
         let uri_pq = Self::uri_path_and_query(url_str);
         let stall_timeout = self.io_timeout.max(WEBDAV_STALL_TIMEOUT_FLOOR);
 
-        // If Digest auth hasn't cached a server nonce yet, warm it with a 0-byte OPTIONS request
-        // before streaming gigabytes so we don't waste wire bandwidth on a first 401.
+        // If Digest auth hasn't been probed yet and no cached nonce exists, warm it once with a
+        // 0-byte OPTIONS request before streaming gigabytes. Once Basic auth is confirmed (e.g.
+        // by mount-time `probe_capabilities()`), skip the redundant `OPTIONS` RTT on every PUT.
         if let WebDavAuth::BasicOrDigest { digest, .. } = &self.auth {
-            if digest.preemptive_header("PUT", &uri_pq).is_none() {
+            if digest.preemptive_header("PUT", &uri_pq).is_none()
+                && !self.digest_probed.swap(true, Ordering::AcqRel)
+            {
                 let root_url = format!("{}{}/", self.endpoint_base, self.root_prefix);
                 let _ = self
                     .send_authed(

@@ -168,18 +168,16 @@ impl DirBufferWriter {
     }
 
     /// Appends a UTF-8 `&str` named entry to the directory buffer without heap allocation
-    /// for names up to 256 UTF-16 code units.
+    /// or intermediate stack copy for names up to 256 UTF-16 code units.
     pub fn push_str(&mut self, name: &str, info: &FSP_FSCTL_FILE_INFO) -> FspResult<bool> {
-        let mut utf16_buf = [0u16; 256];
-        let mut len = 0usize;
-        for unit in name.encode_utf16() {
-            if len >= utf16_buf.len() {
-                return Err(NtStatus::OBJECT_NAME_INVALID);
-            }
-            utf16_buf[len] = unit;
-            len += 1;
-        }
-        self.push_u16(&utf16_buf[..len], info)
+        let hdr = self
+            .scratch
+            .write_entry_str(name, info)
+            .ok_or(NtStatus::OBJECT_NAME_INVALID)?;
+        let mut status: NTSTATUS = NtStatus::SUCCESS.0;
+        let cont = unsafe { (self.api.fill_directory_buffer)(self.slot, hdr, &mut status) != 0 };
+        NtStatus(status).into_result()?;
+        Ok(cont)
     }
 
     /// Appends a pre-built `DirEntry` to the directory buffer.

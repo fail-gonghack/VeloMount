@@ -54,20 +54,40 @@ pub fn build_opendal_http_transporter(
     tls_policy: &TlsCertPolicy,
     digest_credentials: Option<(String, SecretString)>,
 ) -> BackendResult<(HttpTransporter, Arc<TlsPeerFingerprintSlot>)> {
+    let (transporter, _client, peer_slot, _digest) =
+        build_opendal_http_transporter_shared(endpoint, tls_policy, digest_credentials)?;
+    Ok((transporter, peer_slot))
+}
+
+/// Same as `build_opendal_http_transporter`, also returning the underlying `reqwest::Client`
+/// and shared `DigestAuthState` so companion clients (such as `WebDavDavClient`) reuse a single
+/// TCP/TLS connection pool, Anti-Split-MITM fingerprint slot, and Digest nonce cache.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_opendal_http_transporter_shared(
+    endpoint: &str,
+    tls_policy: &TlsCertPolicy,
+    digest_credentials: Option<(String, SecretString)>,
+) -> BackendResult<(
+    HttpTransporter,
+    reqwest::Client,
+    Arc<TlsPeerFingerprintSlot>,
+    Option<Arc<DigestAuthState>>,
+)> {
     let (client, peer_slot) =
         build_policy_reqwest_client(endpoint, tls_policy, Duration::from_secs(15))?;
-    let inner = ReqwestTransport::new(client);
+    let digest = digest_credentials.map(|(user, pass)| {
+        Arc::new(DigestAuthState {
+            username: user,
+            password: pass,
+            state: Mutex::new(None),
+        })
+    });
+    let inner = ReqwestTransport::new(client.clone());
     let transport = VeloHttpTransport {
         inner,
-        digest: digest_credentials.map(|(user, pass)| {
-            Arc::new(DigestAuthState {
-                username: user,
-                password: pass,
-                state: Mutex::new(None),
-            })
-        }),
+        digest: digest.clone(),
     };
-    Ok((HttpTransporter::new(transport), peer_slot))
+    Ok((HttpTransporter::new(transport), client, peer_slot, digest))
 }
 
 #[derive(Clone)]

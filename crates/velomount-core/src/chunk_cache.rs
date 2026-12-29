@@ -1469,13 +1469,6 @@ impl<B: StorageBackend> ChunkCache<B> {
             return Ok(0);
         }
 
-        let generation = self
-            .core
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .current_generation(file_id);
-
         let chunk_sz = self.config.chunk_size as u64;
         let max_readable = (known_file_size - offset).min(dst.len() as u64) as usize;
         let is_seq_hint = tracker.is_sequential_hint(
@@ -1488,21 +1481,80 @@ impl<B: StorageBackend> ChunkCache<B> {
             && self.config.sub_chunk_size < self.config.chunk_size
             && max_readable <= self.config.sub_chunk_size;
 
+        // Combined single-lock fast path: fetch `generation` and probe L1 RAM for the first block
+        // under ONE `store.lock()`, halving global mutex acquisitions on hot L1 reads.
+        let first_chunk_start = (offset / chunk_sz) * chunk_sz;
+        let first_sub_start = if self.core.sub_chunk_size < self.core.chunk_size {
+            let within = (offset - first_chunk_start) as usize;
+            let sub_rel = (within / self.core.sub_chunk_size) * self.core.sub_chunk_size;
+            Some((
+                first_chunk_start + sub_rel as u64,
+                self.core.sub_chunk_size.min(self.core.chunk_size - sub_rel),
+            ))
+        } else {
+            None
+        };
+
+        let (generation, mut first_l1_hit) = {
+            let mut store = self.core.store.lock().unwrap_or_else(|e| e.into_inner());
+            let gen = store.current_generation(file_id);
+            let full_key = CacheBlockKey {
+                file_id,
+                generation: gen,
+                start_offset: first_chunk_start,
+                is_full: true,
+            };
+            let hit = if let Some(bytes) = store.get(&full_key) {
+                self.core.cache_hits.fetch_add(1, Ordering::Relaxed);
+                Some(BlockReadResult {
+                    bytes,
+                    block_start: first_chunk_start,
+                    block_max_len: self.core.chunk_size,
+                    is_full: true,
+                    from_l1_ram: true,
+                })
+            } else if let Some((sub_start, sub_max_len)) = first_sub_start {
+                let sub_key = CacheBlockKey {
+                    file_id,
+                    generation: gen,
+                    start_offset: sub_start,
+                    is_full: false,
+                };
+                store.get(&sub_key).map(|bytes| {
+                    self.core.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    BlockReadResult {
+                        bytes,
+                        block_start: sub_start,
+                        block_max_len: sub_max_len,
+                        is_full: false,
+                        from_l1_ram: true,
+                    }
+                })
+            } else {
+                None
+            };
+            (gen, hit)
+        };
+
         let mut total_copied = 0usize;
         let mut last_served_from_sub = false;
 
         while total_copied < max_readable {
             let cur_offset = offset + total_copied as u64;
-            let fetched = self.core.fetch_or_get_block(
-                remote_path,
-                file_id,
-                generation,
-                cur_offset,
-                known_file_size,
-                fingerprint,
-                prefer_sub_chunk,
-                false,
-            )?;
+            let fetched = if let Some(hit) = first_l1_hit.take() {
+                hit
+            } else {
+                self.core.fetch_or_get_block(
+                    remote_path,
+                    file_id,
+                    generation,
+                    cur_offset,
+                    known_file_size,
+                    fingerprint,
+                    prefer_sub_chunk,
+                    false,
+                )?
+            };
             let within_block = (cur_offset - fetched.block_start) as usize;
             if within_block >= fetched.bytes.len() {
                 break; // Reached actual remote EOF earlier than cached size

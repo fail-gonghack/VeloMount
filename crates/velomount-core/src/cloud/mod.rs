@@ -40,7 +40,10 @@ use crate::backend::{
     NativeLockOutcome, RemoteEntry, RemoteLockInfo, RemoteMetadata, StorageBackend,
     VolumeSpaceEntry, VolumeSpaceReport, WriteStrategy,
 };
-use crate::cloud::http_transport::{build_opendal_http_transporter, build_policy_reqwest_client};
+use crate::cloud::http_transport::{
+    build_opendal_http_transporter, build_opendal_http_transporter_shared,
+    build_policy_reqwest_client,
+};
 use crate::cloud::webdav_lock::WebDavDavClient;
 use crate::security::{
     check_remote_entry_name, normalize_base_root, validate_http_endpoint, EntryNameCheck,
@@ -1259,15 +1262,17 @@ fn build_operator(
             }
 
             let op = Operator::new(b).map_err(map_opendal_err)?;
-            let (transporter, slot) = build_opendal_http_transporter(&ep, tls_policy, digest_creds)?;
+            let (transporter, shared_client, slot, shared_digest) =
+                build_opendal_http_transporter_shared(&ep, tls_policy, digest_creds)?;
             let ctx = op.base_context().clone().with_http_transport(transporter);
-            let (dav_client, _dav_slot) = WebDavDavClient::new(
+            let dav_client = WebDavDavClient::new_with_shared(
+                shared_client,
+                shared_digest,
                 &ep,
                 root,
                 username.as_deref(),
                 password.as_ref(),
                 token.as_ref(),
-                tls_policy,
                 op_timeout,
                 io_timeout,
             )?;

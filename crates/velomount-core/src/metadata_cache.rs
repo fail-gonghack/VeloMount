@@ -4,7 +4,7 @@
 //! TTL directory & entry metadata cache with Windows-to-remote case preservation
 //! and aggressive negative caching for Explorer shell probes (`desktop.ini`, `Thumbs.db`, etc.).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -110,20 +110,31 @@ pub fn join_rel_path(parent: &str, child_name: &str) -> String {
     }
 }
 
-/// Returns `true` for high-frequency Windows Explorer shell probe filenames.
+/// Returns `true` for high-frequency Windows Explorer shell probe filenames (zero-allocation).
 pub fn is_shell_probe_name(leaf_name: &str) -> bool {
-    matches!(
-        leaf_name.to_ascii_lowercase().as_str(),
-        "desktop.ini"
-            | "thumbs.db"
-            | "ehthumbs.db"
-            | "ehthumbs_vista.db"
-            | "autorun.inf"
-            | "folder.jpg"
-            | "folder.gif"
-            | "albumartsmall.jpg"
-            | ".ds_store"
-    )
+    leaf_name.eq_ignore_ascii_case("desktop.ini")
+        || leaf_name.eq_ignore_ascii_case("thumbs.db")
+        || leaf_name.eq_ignore_ascii_case("ehthumbs.db")
+        || leaf_name.eq_ignore_ascii_case("ehthumbs_vista.db")
+        || leaf_name.eq_ignore_ascii_case("autorun.inf")
+        || leaf_name.eq_ignore_ascii_case("folder.jpg")
+        || leaf_name.eq_ignore_ascii_case("folder.gif")
+        || leaf_name.eq_ignore_ascii_case("albumartsmall.jpg")
+        || leaf_name.eq_ignore_ascii_case(".ds_store")
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.is_char_boundary(s.len() - suffix.len())
+        && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// Returns `true` for well-known multi-user editor/cooperative lock companion files
@@ -134,14 +145,16 @@ pub fn is_app_lock_file_name(leaf_name: &str) -> bool {
     if leaf_name.starts_with("~$") {
         return true;
     }
-    let lower = leaf_name.to_ascii_lowercase();
-    if lower.starts_with(".velolock.") {
+    if starts_with_ignore_ascii_case(leaf_name, ".velolock.") {
         return true;
     }
-    if lower.starts_with(".~lock.") && lower.ends_with('#') {
+    if starts_with_ignore_ascii_case(leaf_name, ".~lock.") && leaf_name.ends_with('#') {
         return true;
     }
-    lower.ends_with(".dwl") || lower.ends_with(".dwl2") || lower.ends_with(".hwp.lock") || lower.ends_with(".hwpx.lock")
+    ends_with_ignore_ascii_case(leaf_name, ".dwl")
+        || ends_with_ignore_ascii_case(leaf_name, ".dwl2")
+        || ends_with_ignore_ascii_case(leaf_name, ".hwp.lock")
+        || ends_with_ignore_ascii_case(leaf_name, ".hwpx.lock")
 }
 
 /// Returns `true` if the leaf component of `rel_path` is a collaborative application lock file.
@@ -149,7 +162,7 @@ pub fn is_app_lock_rel_path(rel_path: &str) -> bool {
     split_parent_and_leaf(rel_path).is_some_and(|(_, leaf)| is_app_lock_file_name(leaf))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct FoldedKey(String);
 
 impl FoldedKey {
@@ -179,7 +192,7 @@ struct CachedEntry {
 #[derive(Clone, Debug)]
 struct CachedDirectory {
     canonical_dir_path: String,
-    child_keys: Vec<FoldedKey>,
+    child_keys: BTreeSet<FoldedKey>,
     expires_at: Instant,
 }
 
@@ -329,7 +342,7 @@ impl MetadataCache {
                     if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
                         let pk = FoldedKey::from_norm(parent_norm);
                         if let Some(pdir) = inner.complete_dirs.get_mut(&pk) {
-                            pdir.child_keys.retain(|ck| *ck != key);
+                            pdir.child_keys.remove(&key);
                         }
                     }
                     let ttl = self.negative_ttl_for_path(&norm);
@@ -515,6 +528,34 @@ impl MetadataCache {
         Err(BackendError::NotFound)
     }
 
+    /// Fast-path lookup for an already-open file handle whose case-preserved canonical path is known.
+    ///
+    /// Serves directly from the positive cache while fresh, and on TTL expiry issues a single O(1)
+    /// `stat(canonical_path)` (`resolve_fresh`) instead of cascading root-to-leaf ancestor `list_dir`
+    /// RPCs mid-stream. Falls back to full `resolve` only on `NotFound` (e.g., remote case-only rename).
+    pub fn resolve_open_canonical<B: StorageBackend>(
+        &self,
+        backend: &B,
+        canonical_path: &str,
+    ) -> BackendResult<ResolvedNode> {
+        let norm = normalize_rel_path(canonical_path);
+        let key = FoldedKey::from_norm(&norm);
+        let now = Instant::now();
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.entries.get(&key) {
+                if entry.expires_at > now {
+                    return Ok(entry.node.clone());
+                }
+            }
+        }
+        match self.resolve_fresh(backend, &norm) {
+            Ok(node) => Ok(node),
+            Err(BackendError::NotFound) if norm != "/" => self.resolve(backend, &norm),
+            Err(e) => Err(e),
+        }
+    }
+
     fn try_get_cached_dir(inner: &CacheInner, dir_key: &FoldedKey, now: Instant) -> Option<Vec<ResolvedNode>> {
         let cached_dir = inner.complete_dirs.get(dir_key)?;
         if cached_dir.expires_at <= now {
@@ -631,11 +672,11 @@ impl MetadataCache {
 
             let prev_child_keys = inner
                 .complete_dirs
-                .get(&dir_key)
-                .map(|cd| cd.child_keys.clone())
+                .remove(&dir_key)
+                .map(|cd| cd.child_keys)
                 .unwrap_or_default();
 
-            let mut child_keys = Vec::with_capacity(remote_children.len());
+            let mut child_keys = BTreeSet::new();
             let mut out_nodes = Vec::with_capacity(remote_children.len());
 
             for item in remote_children {
@@ -668,11 +709,11 @@ impl MetadataCache {
                         expires_at: entry_exp,
                     },
                 );
-                child_keys.push(ck);
+                child_keys.insert(ck);
                 out_nodes.push(node);
             }
 
-            // Detect entries that disappeared remotely so stale chunks/entries are evicted.
+            // Detect entries that disappeared remotely so stale chunks/entries are evicted (O(N log N)).
             for old_ck in prev_child_keys {
                 if !child_keys.contains(&old_ck) {
                     if let Some(removed) = inner.entries.remove(&old_ck) {
@@ -757,7 +798,7 @@ impl MetadataCache {
                 key.clone(),
                 CachedDirectory {
                     canonical_dir_path: norm.clone(),
-                    child_keys: Vec::new(),
+                    child_keys: BTreeSet::new(),
                     expires_at: now + self.config.dir_ttl,
                 },
             );
@@ -766,10 +807,7 @@ impl MetadataCache {
         if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
             let pk = FoldedKey::from_norm(parent_norm);
             if let Some(pdir) = inner.complete_dirs.get_mut(&pk) {
-                if !pdir.child_keys.contains(&key) {
-                    pdir.child_keys.push(key);
-                    pdir.child_keys.sort_by(|a, b| a.0.cmp(&b.0));
-                }
+                pdir.child_keys.insert(key);
             }
         }
         node
@@ -808,7 +846,7 @@ impl MetadataCache {
         if let Some((parent_norm, _)) = split_parent_and_leaf(&norm) {
             let pk = FoldedKey::from_norm(parent_norm);
             if let Some(pdir) = inner.complete_dirs.get_mut(&pk) {
-                pdir.child_keys.retain(|ck| *ck != key);
+                pdir.child_keys.remove(&key);
             }
         }
 
@@ -887,7 +925,7 @@ impl MetadataCache {
         if let Some((old_parent, _)) = split_parent_and_leaf(&old_norm) {
             let opk = FoldedKey::from_norm(old_parent);
             if let Some(pdir) = inner.complete_dirs.get_mut(&opk) {
-                pdir.child_keys.retain(|ck| *ck != old_key);
+                pdir.child_keys.remove(&old_key);
             }
         }
 
@@ -940,10 +978,7 @@ impl MetadataCache {
         if let Some((new_parent, _)) = split_parent_and_leaf(&new_norm) {
             let npk = FoldedKey::from_norm(new_parent);
             if let Some(pdir) = inner.complete_dirs.get_mut(&npk) {
-                if !pdir.child_keys.contains(&new_key) {
-                    pdir.child_keys.push(new_key);
-                    pdir.child_keys.sort_by(|a, b| a.0.cmp(&b.0));
-                }
+                pdir.child_keys.insert(new_key);
             }
         }
     }
@@ -1132,6 +1167,52 @@ mod tests {
         assert_eq!(
             cache.resolve(&backend, "/added_later.txt").unwrap().metadata.size,
             5
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_open_canonical_uses_single_stat_without_ancestor_list_dir_on_ttl_expiry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_meta_open_canon_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("A").join("B").join("C")).unwrap();
+        fs::write(tmp.join("A").join("B").join("C").join("video.mkv"), b"payload-v1").unwrap();
+
+        let local = LocalBackend::new(&tmp, WriteStrategy::DirectRandomWrite).unwrap();
+        let backend = InstrumentedBackend::new(local, Duration::ZERO, Duration::ZERO);
+        let cache = MetadataCache::new(MetadataCacheConfig {
+            entry_ttl: Duration::from_millis(20),
+            dir_ttl: Duration::from_millis(20),
+            ..MetadataCacheConfig::default()
+        });
+
+        let initial = cache.resolve(&backend, "/a/b/c/video.mkv").unwrap();
+        assert_eq!(initial.canonical_path, "/A/B/C/video.mkv");
+
+        // Wait for both entry and dir TTLs to expire
+        std::thread::sleep(Duration::from_millis(40));
+        let lists_before = backend.list_calls.load(Ordering::SeqCst);
+        let stats_before = backend.stat_calls.load(Ordering::SeqCst);
+
+        // Open-handle refresh with known canonical path must call stat once and 0 list_dir!
+        let refreshed = cache
+            .resolve_open_canonical(&backend, "/A/B/C/video.mkv")
+            .unwrap();
+        assert_eq!(refreshed.index_number, initial.index_number);
+        assert_eq!(refreshed.metadata.size, 10);
+        assert_eq!(
+            backend.list_calls.load(Ordering::SeqCst),
+            lists_before,
+            "resolve_open_canonical must not trigger ancestor list_dir walks"
+        );
+        assert_eq!(
+            backend.stat_calls.load(Ordering::SeqCst),
+            stats_before + 1,
+            "resolve_open_canonical must refresh via single direct stat"
         );
 
         let _ = fs::remove_dir_all(&tmp);
