@@ -25,7 +25,8 @@ use crate::win32_ui::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnableWindow, EndPaint, GetClientRect,
     GetDpiForSystem, GetDpiForWindow, GetMessageW, GetModuleHandleW, GetSystemMetrics,
     GetWindowLongPtrW, InvalidateRect, IsWindow, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, ReleaseCapture, SetCapture, SetCursor, SetFocus, SetForegroundWindow,
+    PostQuitMessage, RegisterClassExW, ReleaseCapture, SetCapture, SetCursor, SetFocus,
+    SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, ShowWindow, TrackMouseEvent, TranslateMessage, UpdateWindow,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, GWLP_USERDATA,
     IDC_ARROW, IDC_HAND, MSG, PAINTSTRUCT, RECT, SW_SHOW, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
@@ -1261,10 +1262,15 @@ pub fn prompt_remote_folder_modal(
         SetFocus(dlg);
     }
 
+    let mut quit_code: Option<i32> = None;
     let mut msg = MSG::default();
     while unsafe { IsWindow(dlg) } != 0 {
         let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-        if r <= 0 {
+        if r == 0 {
+            quit_code = Some(msg.w_param as i32);
+            break;
+        }
+        if r < 0 {
             break;
         }
         unsafe {
@@ -1275,9 +1281,18 @@ pub fn prompt_remote_folder_modal(
 
     let _ = cmd_tx.send(WorkerCmd::Quit);
     unsafe {
-        if owner_hwnd != 0 {
+        if IsWindow(dlg) != 0 {
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+            DestroyWindow(dlg);
+        }
+        if owner_hwnd != 0 && IsWindow(owner_hwnd) != 0 {
             EnableWindow(owner_hwnd, 1);
-            SetForegroundWindow(owner_hwnd);
+            if quit_code.is_none() {
+                SetForegroundWindow(owner_hwnd);
+            }
+        }
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
         }
     }
     modal_state.chosen_path

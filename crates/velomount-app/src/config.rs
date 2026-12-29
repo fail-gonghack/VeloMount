@@ -6,7 +6,8 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use velomount_core::{DiskCacheMasterKey, DiskCachePreset, SecretString};
 
 static PROFILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static CONFIG_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_profile_id() -> String {
     let ts = velomount_core::winfsp_dl::now_filetime();
@@ -732,10 +734,38 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())
+
+        // Write to a unique sibling temp file, fsync to disk, and atomically rename into place
+        // so sudden power loss or crash during save never truncates `profiles.json`.
+        let pid = std::process::id();
+        let seq = CONFIG_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("profiles.json");
+        let tmp_name = format!("{base_name}.tmp.{pid}.{seq}");
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let write_result = (|| -> Result<(), String> {
+            let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+            file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            fs::rename(&tmp_path, path).map_err(|e| e.to_string())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 }
 
@@ -1174,5 +1204,42 @@ mod tests {
         assert_eq!(round.profiles[0].auto_mount_delay_secs, 15);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn save_to_atomically_replaces_existing_file_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "velomount_atomic_cfg_{}",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("profiles.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.profiles.push(DriveProfile {
+            id: String::from("p1"),
+            name: String::from("First"),
+            ..DriveProfile::default()
+        });
+        cfg.save_to(&cfg_path).unwrap();
+
+        cfg.profiles[0].name = String::from("Updated Atomically");
+        cfg.save_to(&cfg_path).unwrap();
+
+        let loaded = AppConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].name, "Updated Atomically");
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "atomic save must not leave behind sibling temp files"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

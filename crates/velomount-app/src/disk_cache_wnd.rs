@@ -41,7 +41,8 @@ use crate::win32_ui::{
     EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDYES,
     MB_ICONINFORMATION, MB_OK, MB_YESNO, PAINTSTRUCT, RECT, SW_HIDE, SW_RESTORE, SW_SHOW,
     TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSELEAVE,
     WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE,
@@ -1716,6 +1717,18 @@ unsafe extern "system" fn disk_cache_wnd_proc(
                 }
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
+            WM_CTLCOLORSTATIC => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let hdc = w_param as isize;
+                    unsafe {
+                        SetBkColor(hdc, st.palette.bg_input_disabled.to_colorref());
+                        SetTextColor(hdc, st.palette.text_muted.to_colorref());
+                    }
+                    return st.brushes.input_disabled_bg;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
             WM_COMMAND => {
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
@@ -1732,9 +1745,12 @@ unsafe extern "system" fn disk_cache_wnd_proc(
             WM_TIMER => {
                 if !ptr.is_null() && w_param == TIMER_STATS_POLL {
                     let st = unsafe { &mut *ptr };
-                    st.live_stats = st.manager.disk_cache_stats(false);
-                    unsafe {
-                        InvalidateRect(hwnd, core::ptr::null(), 0);
+                    let next = st.manager.disk_cache_stats(false);
+                    if next != st.live_stats {
+                        st.live_stats = next;
+                        unsafe {
+                            InvalidateRect(hwnd, core::ptr::null(), 0);
+                        }
                     }
                 }
                 0
@@ -1748,6 +1764,11 @@ unsafe extern "system" fn disk_cache_wnd_proc(
                         st.brushes = FluentBrushes::new(&st.palette);
                         apply_win11_window_theme(hwnd, &st.palette);
                         unsafe {
+                            for eh in [st.ed_dir, st.ed_max_gib, st.ed_min_free] {
+                                if eh != 0 {
+                                    InvalidateRect(eh, core::ptr::null(), 1);
+                                }
+                            }
                             InvalidateRect(hwnd, core::ptr::null(), 0);
                         }
                     }

@@ -686,14 +686,18 @@ struct GdiPlusApi {
     delete_graphics: unsafe extern "system" fn(*mut c_void) -> i32,
     set_smoothing_mode: unsafe extern "system" fn(*mut c_void, i32) -> i32,
     create_path: unsafe extern "system" fn(i32, *mut *mut c_void) -> i32,
+    reset_path: unsafe extern "system" fn(*mut c_void) -> i32,
     delete_path: unsafe extern "system" fn(*mut c_void) -> i32,
     start_path_figure: unsafe extern "system" fn(*mut c_void) -> i32,
     close_path_figure: unsafe extern "system" fn(*mut c_void) -> i32,
     add_path_arc: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32, f32, f32) -> i32,
     add_path_line: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32) -> i32,
     create_solid_fill: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32,
+    set_solid_fill_color: unsafe extern "system" fn(*mut c_void, u32) -> i32,
     delete_brush: unsafe extern "system" fn(*mut c_void) -> i32,
     create_pen1: unsafe extern "system" fn(u32, f32, i32, *mut *mut c_void) -> i32,
+    set_pen_color: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    set_pen_width: unsafe extern "system" fn(*mut c_void, f32) -> i32,
     delete_pen: unsafe extern "system" fn(*mut c_void) -> i32,
     fill_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
     draw_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
@@ -748,14 +752,18 @@ fn gdiplus() -> Option<&'static GdiPlusApi> {
                 delete_graphics: sym(h, b"GdipDeleteGraphics\0")?,
                 set_smoothing_mode: sym(h, b"GdipSetSmoothingMode\0")?,
                 create_path: sym(h, b"GdipCreatePath\0")?,
+                reset_path: sym(h, b"GdipResetPath\0")?,
                 delete_path: sym(h, b"GdipDeletePath\0")?,
                 start_path_figure: sym(h, b"GdipStartPathFigure\0")?,
                 close_path_figure: sym(h, b"GdipClosePathFigure\0")?,
                 add_path_arc: sym(h, b"GdipAddPathArc\0")?,
                 add_path_line: sym(h, b"GdipAddPathLine\0")?,
                 create_solid_fill: sym(h, b"GdipCreateSolidFill\0")?,
+                set_solid_fill_color: sym(h, b"GdipSetSolidFillColor\0")?,
                 delete_brush: sym(h, b"GdipDeleteBrush\0")?,
                 create_pen1: sym(h, b"GdipCreatePen1\0")?,
+                set_pen_color: sym(h, b"GdipSetPenColor\0")?,
+                set_pen_width: sym(h, b"GdipSetPenWidth\0")?,
                 delete_pen: sym(h, b"GdipDeletePen\0")?,
                 fill_path: sym(h, b"GdipFillPath\0")?,
                 draw_path: sym(h, b"GdipDrawPath\0")?,
@@ -989,6 +997,40 @@ pub enum ButtonStyle {
     Ghost,
 }
 
+/// Encodes `text` into UTF-16 without heap allocation for strings up to 128 UTF-8 bytes
+/// (valid UTF-8 always produces `<= text.len()` UTF-16 code units).
+#[inline]
+fn with_utf16_slice<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if text.len() <= 128 {
+        let mut stack_buf = [0u16; 128];
+        let mut len = 0usize;
+        for u in text.encode_utf16() {
+            stack_buf[len] = u;
+            len += 1;
+        }
+        f(&stack_buf[..len])
+    } else {
+        let heap_buf: Vec<u16> = text.encode_utf16().collect();
+        f(&heap_buf)
+    }
+}
+
+struct ScratchDc(isize);
+
+impl Drop for ScratchDc {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH_DC: ScratchDc = ScratchDc(unsafe { CreateCompatibleDC(0) });
+}
+
 pub struct FluentCanvas {
     pub hdc: isize,
     pub width: i32,
@@ -998,6 +1040,9 @@ pub struct FluentCanvas {
     hbm: isize,
     old_bm: isize,
     gp: *mut c_void,
+    gp_brush: *mut c_void,
+    gp_pen: *mut c_void,
+    gp_path: *mut c_void,
 }
 
 impl FluentCanvas {
@@ -1035,10 +1080,16 @@ impl FluentCanvas {
         }
 
         let mut gp: *mut c_void = core::ptr::null_mut();
+        let mut gp_brush: *mut c_void = core::ptr::null_mut();
+        let mut gp_pen: *mut c_void = core::ptr::null_mut();
+        let mut gp_path: *mut c_void = core::ptr::null_mut();
         if let Some(api) = gdiplus() {
             unsafe {
                 if (api.create_from_hdc)(mem_dc, &mut gp) == 0 && !gp.is_null() {
                     let _ = (api.set_smoothing_mode)(gp, 4); // SmoothingModeAntiAlias
+                    let _ = (api.create_solid_fill)(0, &mut gp_brush);
+                    let _ = (api.create_pen1)(0, 1.0, 2, &mut gp_pen);
+                    let _ = (api.create_path)(0, &mut gp_path);
                 }
             }
         }
@@ -1052,7 +1103,33 @@ impl FluentCanvas {
             hbm,
             old_bm,
             gp,
+            gp_brush,
+            gp_pen,
+            gp_path,
         })
+    }
+
+    #[inline]
+    unsafe fn configure_brush(&self, api: &GdiPlusApi, color: Color) -> *mut c_void {
+        if self.gp_brush.is_null() {
+            return core::ptr::null_mut();
+        }
+        unsafe {
+            let _ = (api.set_solid_fill_color)(self.gp_brush, color.to_argb());
+        }
+        self.gp_brush
+    }
+
+    #[inline]
+    unsafe fn configure_pen(&self, api: &GdiPlusApi, color: Color, width: f32) -> *mut c_void {
+        if self.gp_pen.is_null() {
+            return core::ptr::null_mut();
+        }
+        unsafe {
+            let _ = (api.set_pen_color)(self.gp_pen, color.to_argb());
+            let _ = (api.set_pen_width)(self.gp_pen, width);
+        }
+        self.gp_pen
     }
 
     pub fn present_to(&self, target_hdc: isize) {
@@ -1125,10 +1202,9 @@ impl FluentCanvas {
         }
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
             unsafe {
-                let mut pen: *mut c_void = core::ptr::null_mut();
-                if (api.create_pen1)(color.to_argb(), 1.0, 2, &mut pen) == 0 && !pen.is_null() {
+                let pen = self.configure_pen(api, color, 1.0);
+                if !pen.is_null() {
                     let _ = (api.draw_line)(self.gp, pen, x1 as f32, y as f32, x2 as f32, y as f32);
-                    let _ = (api.delete_pen)(pen);
                     return;
                 }
             }
@@ -1142,10 +1218,9 @@ impl FluentCanvas {
         }
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
             unsafe {
-                let mut pen: *mut c_void = core::ptr::null_mut();
-                if (api.create_pen1)(color.to_argb(), 1.0, 2, &mut pen) == 0 && !pen.is_null() {
+                let pen = self.configure_pen(api, color, 1.0);
+                if !pen.is_null() {
                     let _ = (api.draw_line)(self.gp, pen, x as f32, y1 as f32, x as f32, y2 as f32);
-                    let _ = (api.delete_pen)(pen);
                     return;
                 }
             }
@@ -1154,6 +1229,7 @@ impl FluentCanvas {
     }
 
     fn build_rounded_path(
+        &self,
         api: &GdiPlusApi,
         x: f32,
         y: f32,
@@ -1161,9 +1237,12 @@ impl FluentCanvas {
         h: f32,
         radius: f32,
     ) -> *mut c_void {
-        let mut path: *mut c_void = core::ptr::null_mut();
+        if self.gp_path.is_null() {
+            return core::ptr::null_mut();
+        }
+        let path = self.gp_path;
         unsafe {
-            if (api.create_path)(0, &mut path) != 0 || path.is_null() {
+            if (api.reset_path)(path) != 0 {
                 return core::ptr::null_mut();
             }
             let r = radius.clamp(0.0, (w.min(h) * 0.5).max(0.0));
@@ -1189,16 +1268,13 @@ impl FluentCanvas {
             return;
         }
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
-            let path = Self::build_rounded_path(api, x, y, w, h, radius);
+            let path = self.build_rounded_path(api, x, y, w, h, radius);
             if !path.is_null() {
                 unsafe {
-                    let mut brush: *mut c_void = core::ptr::null_mut();
-                    if (api.create_solid_fill)(fill.to_argb(), &mut brush) == 0 && !brush.is_null()
-                    {
+                    let brush = self.configure_brush(api, fill);
+                    if !brush.is_null() {
                         let _ = (api.fill_path)(self.gp, brush, path);
-                        let _ = (api.delete_brush)(brush);
                     }
-                    let _ = (api.delete_path)(path);
                 }
                 return;
             }
@@ -1221,17 +1297,13 @@ impl FluentCanvas {
             return;
         }
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
-            let path = Self::build_rounded_path(api, x, y, w, h, radius);
+            let path = self.build_rounded_path(api, x, y, w, h, radius);
             if !path.is_null() {
                 unsafe {
-                    let mut pen: *mut c_void = core::ptr::null_mut();
-                    if (api.create_pen1)(stroke.to_argb(), thickness, 2, &mut pen) == 0
-                        && !pen.is_null()
-                    {
+                    let pen = self.configure_pen(api, stroke, thickness);
+                    if !pen.is_null() {
                         let _ = (api.draw_path)(self.gp, pen, path);
-                        let _ = (api.delete_pen)(pen);
                     }
-                    let _ = (api.delete_path)(path);
                 }
             }
         }
@@ -1266,8 +1338,8 @@ impl FluentCanvas {
         }
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
             unsafe {
-                let mut brush: *mut c_void = core::ptr::null_mut();
-                if (api.create_solid_fill)(fill.to_argb(), &mut brush) == 0 && !brush.is_null() {
+                let brush = self.configure_brush(api, fill);
+                if !brush.is_null() {
                     let _ = (api.fill_ellipse)(
                         self.gp,
                         brush,
@@ -1276,7 +1348,6 @@ impl FluentCanvas {
                         radius * 2.0,
                         radius * 2.0,
                     );
-                    let _ = (api.delete_brush)(brush);
                 }
             }
         }
@@ -1291,8 +1362,8 @@ impl FluentCanvas {
             return;
         }
         unsafe {
-            let mut pen: *mut c_void = core::ptr::null_mut();
-            if (api.create_pen1)(color.to_argb(), width, 2, &mut pen) == 0 && !pen.is_null() {
+            let pen = self.configure_pen(api, color, width);
+            if !pen.is_null() {
                 if down {
                     let _ = (api.draw_line)(
                         self.gp,
@@ -1328,7 +1399,6 @@ impl FluentCanvas {
                         cy + half,
                     );
                 }
-                let _ = (api.delete_pen)(pen);
             }
         }
     }
@@ -1346,10 +1416,8 @@ impl FluentCanvas {
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
             let stroke = (s * 0.088).max(1.8);
             unsafe {
-                let mut pen: *mut c_void = core::ptr::null_mut();
-                if (api.create_pen1)(Color::rgb(255, 255, 255).to_argb(), stroke, 2, &mut pen) == 0
-                    && !pen.is_null()
-                {
+                let pen = self.configure_pen(api, Color::rgb(255, 255, 255), stroke);
+                if !pen.is_null() {
                     let fx = x as f32;
                     let fy = y as f32;
                     let _ = (api.draw_line)(
@@ -1376,7 +1444,6 @@ impl FluentCanvas {
                         fx + s * 0.74,
                         fy + s * 0.76,
                     );
-                    let _ = (api.delete_pen)(pen);
                 }
             }
         }
@@ -1390,24 +1457,23 @@ impl FluentCanvas {
             return;
         };
         unsafe {
-            let mut pen: *mut c_void = core::ptr::null_mut();
-            if (api.create_pen1)(col.to_argb(), width, 2, &mut pen) == 0 && !pen.is_null() {
+            let pen = self.configure_pen(api, col, width);
+            if !pen.is_null() {
                 let _ = (api.draw_line)(self.gp, pen, x1, y1, x2, y2);
-                let _ = (api.delete_pen)(pen);
             }
         }
     }
 
     fn fill_diamond(&self, cx: f32, cy: f32, rx: f32, ry: f32, fill: Color) {
-        if fill.a == 0 || rx <= 0.0 || ry <= 0.0 || self.gp.is_null() {
+        if fill.a == 0 || rx <= 0.0 || ry <= 0.0 || self.gp.is_null() || self.gp_path.is_null() {
             return;
         }
         let Some(api) = gdiplus() else {
             return;
         };
         unsafe {
-            let mut path: *mut c_void = core::ptr::null_mut();
-            if (api.create_path)(0, &mut path) != 0 || path.is_null() {
+            let path = self.gp_path;
+            if (api.reset_path)(path) != 0 {
                 return;
             }
             let _ = (api.start_path_figure)(path);
@@ -1415,12 +1481,10 @@ impl FluentCanvas {
             let _ = (api.add_path_line)(path, cx + rx, cy, cx, cy + ry);
             let _ = (api.add_path_line)(path, cx, cy + ry, cx - rx, cy);
             let _ = (api.close_path_figure)(path);
-            let mut brush: *mut c_void = core::ptr::null_mut();
-            if (api.create_solid_fill)(fill.to_argb(), &mut brush) == 0 && !brush.is_null() {
+            let brush = self.configure_brush(api, fill);
+            if !brush.is_null() {
                 let _ = (api.fill_path)(self.gp, brush, path);
-                let _ = (api.delete_brush)(brush);
             }
-            let _ = (api.delete_path)(path);
         }
     }
 
@@ -1599,21 +1663,20 @@ impl FluentCanvas {
                     CornerArc { col: Color::rgb(52, 168, 83), a0: (mx, y1), a1: (x0 + r0, y1), arc: (x0, y1 - d, 90.0), b0: (x0, y1 - r0), b1: (x0, my) },
                 ];
                 for c in &corners {
+                    if self.gp_path.is_null() {
+                        break;
+                    }
                     unsafe {
-                        let mut path: *mut c_void = core::ptr::null_mut();
-                        if (api.create_path)(0, &mut path) == 0 && !path.is_null() {
+                        let path = self.gp_path;
+                        if (api.reset_path)(path) == 0 {
                             let _ = (api.start_path_figure)(path);
                             let _ = (api.add_path_line)(path, c.a0.0, c.a0.1, c.a1.0, c.a1.1);
                             let _ = (api.add_path_arc)(path, c.arc.0, c.arc.1, d, d, c.arc.2, 90.0);
                             let _ = (api.add_path_line)(path, c.b0.0, c.b0.1, c.b1.0, c.b1.1);
-                            let mut pen: *mut c_void = core::ptr::null_mut();
-                            if (api.create_pen1)(c.col.to_argb(), bw, 2, &mut pen) == 0
-                                && !pen.is_null()
-                            {
+                            let pen = self.configure_pen(api, c.col, bw);
+                            if !pen.is_null() {
                                 let _ = (api.draw_path)(self.gp, pen, path);
-                                let _ = (api.delete_pen)(pen);
                             }
-                            let _ = (api.delete_path)(path);
                         }
                     }
                 }
@@ -1677,10 +1740,8 @@ impl FluentCanvas {
                 let rad = 6.4 * u;
                 if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
                     unsafe {
-                        let mut pen: *mut c_void = core::ptr::null_mut();
-                        if (api.create_pen1)(fg.to_argb(), sw * 0.85, 2, &mut pen) == 0
-                            && !pen.is_null()
-                        {
+                        let pen = self.configure_pen(api, fg, sw * 0.85);
+                        if !pen.is_null() {
                             let _ = (api.draw_arc)(
                                 self.gp,
                                 pen,
@@ -1693,7 +1754,6 @@ impl FluentCanvas {
                             );
                             let _ = (api.draw_line)(self.gp, pen, cx - rad, cy, cx + rad, cy);
                             let _ = (api.draw_line)(self.gp, pen, cx, cy - rad, cx, cy + rad);
-                            let _ = (api.delete_pen)(pen);
                         }
                     }
                 }
@@ -2340,18 +2400,14 @@ impl FluentCanvas {
         let d = radius * 2.0;
         unsafe {
             if track_color.a > 0 {
-                let mut track_pen: *mut c_void = core::ptr::null_mut();
-                if (api.create_pen1)(track_color.to_argb(), stroke, 2, &mut track_pen) == 0
-                    && !track_pen.is_null()
-                {
+                let track_pen = self.configure_pen(api, track_color, stroke);
+                if !track_pen.is_null() {
                     let _ = (api.draw_arc)(self.gp, track_pen, x, y, d, d, 0.0, 360.0);
-                    let _ = (api.delete_pen)(track_pen);
                 }
             }
-            let mut pen: *mut c_void = core::ptr::null_mut();
-            if (api.create_pen1)(arc_color.to_argb(), stroke, 2, &mut pen) == 0 && !pen.is_null() {
+            let pen = self.configure_pen(api, arc_color, stroke);
+            if !pen.is_null() {
                 let _ = (api.draw_arc)(self.gp, pen, x, y, d, d, phase_deg % 360.0, 250.0);
-                let _ = (api.delete_pen)(pen);
             }
         }
     }
@@ -2400,8 +2456,8 @@ impl FluentCanvas {
 
         if let (Some(api), false) = (gdiplus(), self.gp.is_null()) {
             unsafe {
-                let mut pen: *mut c_void = core::ptr::null_mut();
-                if (api.create_pen1)(fg.to_argb(), stroke, 2, &mut pen) == 0 && !pen.is_null() {
+                let pen = self.configure_pen(api, fg, stroke);
+                if !pen.is_null() {
                     // Upper & lower almond eyelid arcs
                     let _ = (api.draw_arc)(
                         self.gp,
@@ -2434,7 +2490,6 @@ impl FluentCanvas {
                             cy - sl * 0.78,
                         );
                     }
-                    let _ = (api.delete_pen)(pen);
                 }
             }
         }
@@ -2528,47 +2583,51 @@ impl FluentCanvas {
         if text.is_empty() {
             return 0;
         }
-        let wide = to_wide(text);
-        let char_len = wide.len().saturating_sub(1) as i32;
-        let mut rc = RECT::default();
-        unsafe {
-            let prev_font = if font != 0 {
-                SelectObject(self.hdc, font)
-            } else {
-                0
-            };
-            DrawTextW(
-                self.hdc,
-                wide.as_ptr(),
-                char_len,
-                &mut rc,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            if prev_font != 0 {
-                SelectObject(self.hdc, prev_font);
+        with_utf16_slice(text, |wide| {
+            let mut rc = RECT::default();
+            unsafe {
+                let prev_font = if font != 0 {
+                    SelectObject(self.hdc, font)
+                } else {
+                    0
+                };
+                DrawTextW(
+                    self.hdc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if prev_font != 0 {
+                    SelectObject(self.hdc, prev_font);
+                }
             }
-        }
-        (rc.right - rc.left).max(0)
+            (rc.right - rc.left).max(0)
+        })
     }
 
     pub fn draw_text(&self, mut rc: RECT, text: &str, font: isize, color: Color, flags: u32) {
         if text.is_empty() || rc.right <= rc.left || rc.bottom <= rc.top {
             return;
         }
-        let wide = to_wide(text);
-        let char_len = wide.len().saturating_sub(1) as i32;
-        unsafe {
+        with_utf16_slice(text, |wide| unsafe {
             let prev_font = if font != 0 {
                 SelectObject(self.hdc, font)
             } else {
                 0
             };
             SetTextColor(self.hdc, color.to_colorref());
-            DrawTextW(self.hdc, wide.as_ptr(), char_len, &mut rc, flags | DT_NOPREFIX);
+            DrawTextW(
+                self.hdc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                flags | DT_NOPREFIX,
+            );
             if prev_font != 0 {
                 SelectObject(self.hdc, prev_font);
             }
-        }
+        });
     }
 
     /// Exports the offscreen DIB as an anti-aliased Win11 rounded-corner 32-bpp ARGB PNG (`#[cfg(test)]` doc asset helper).
@@ -2797,8 +2856,17 @@ impl FluentCanvas {
 impl Drop for FluentCanvas {
     fn drop(&mut self) {
         unsafe {
-            if !self.gp.is_null() {
-                if let Some(api) = gdiplus() {
+            if let Some(api) = gdiplus() {
+                if !self.gp_path.is_null() {
+                    let _ = (api.delete_path)(self.gp_path);
+                }
+                if !self.gp_pen.is_null() {
+                    let _ = (api.delete_pen)(self.gp_pen);
+                }
+                if !self.gp_brush.is_null() {
+                    let _ = (api.delete_brush)(self.gp_brush);
+                }
+                if !self.gp.is_null() {
                     let _ = (api.delete_graphics)(self.gp);
                 }
             }
@@ -2820,56 +2888,58 @@ pub fn measure_singleline_text_px(text: &str, font: isize) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let dc = unsafe { CreateCompatibleDC(0) };
-    if dc == 0 {
-        return 0;
-    }
-    let wide = to_wide(text);
-    let char_len = wide.len().saturating_sub(1) as i32;
-    let mut rc = RECT::default();
-    unsafe {
-        let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
-        DrawTextW(
-            dc,
-            wide.as_ptr(),
-            char_len,
-            &mut rc,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        if prev != 0 {
-            SelectObject(dc, prev);
+    SCRATCH_DC.with(|scratch| {
+        let dc = scratch.0;
+        if dc == 0 {
+            return 0;
         }
-        DeleteDC(dc);
-    }
-    (rc.right - rc.left).max(0)
+        with_utf16_slice(text, |wide| {
+            let mut rc = RECT::default();
+            unsafe {
+                let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
+                DrawTextW(
+                    dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if prev != 0 {
+                    SelectObject(dc, prev);
+                }
+            }
+            (rc.right - rc.left).max(0)
+        })
+    })
 }
 
 fn measure_multiline_text_px(text: &str, font: isize, max_width: i32) -> (i32, i32) {
     if text.is_empty() || max_width <= 0 {
         return (0, 0);
     }
-    let dc = unsafe { CreateCompatibleDC(0) };
-    if dc == 0 {
-        return (0, 0);
-    }
-    let wide = to_wide(text);
-    let char_len = wide.len().saturating_sub(1) as i32;
-    let mut rc = rect(0, 0, max_width, 0);
-    unsafe {
-        let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
-        DrawTextW(
-            dc,
-            wide.as_ptr(),
-            char_len,
-            &mut rc,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
-        if prev != 0 {
-            SelectObject(dc, prev);
+    SCRATCH_DC.with(|scratch| {
+        let dc = scratch.0;
+        if dc == 0 {
+            return (0, 0);
         }
-        DeleteDC(dc);
-    }
-    ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+        with_utf16_slice(text, |wide| {
+            let mut rc = rect(0, 0, max_width, 0);
+            unsafe {
+                let prev = if font != 0 { SelectObject(dc, font) } else { 0 };
+                DrawTextW(
+                    dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut rc,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                if prev != 0 {
+                    SelectObject(dc, prev);
+                }
+            }
+            ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+        })
+    })
 }
 
 // ─── Top-Level Non-Activating `WS_POPUP` Fluent Tooltip Window ───────────────

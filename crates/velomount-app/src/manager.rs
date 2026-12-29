@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use velomount_core::{
@@ -807,7 +807,7 @@ fn make_mount_options(
 }
 
 /// Polymorphic live mount guard erasing the concrete `StorageBackend` type.
-trait ActiveMountHandle: Send {
+trait ActiveMountHandle: Send + Sync {
     fn refresh_caches(&self);
     fn active_locks(&self) -> Vec<LockSnapshotEntry>;
     fn pending_uploads(&self) -> usize;
@@ -821,47 +821,72 @@ trait ActiveMountHandle: Send {
     /// When `force_backend` is `true`, invalidates the backend's internal TTL space cache first.
     fn trigger_volume_space_refresh_async(&self, notify_hwnd: isize, force_backend: bool);
     fn force_unlock_all(&self) -> usize;
-    fn flush_and_unmount(&mut self);
+    fn flush_and_unmount(&self);
 }
 
 struct HostedVfs<B: StorageBackend> {
-    host: FileSystemHost<VeloVfs<B>>,
+    host: RwLock<Option<FileSystemHost<VeloVfs<B>>>>,
     space_cache: Arc<Mutex<Option<(Instant, VolumeSpaceReport)>>>,
     space_refreshing: Arc<AtomicBool>,
     /// Kept AFTER `host` so Rust's declaration-order drop always unmounts WinFsp first
     /// and cleans up the per-drive Explorer icon registration immediately afterward.
-    /// Kept alive for the lifetime of the mount so `Drop` cleans up `DefaultIcon`.
-    #[allow(dead_code)]
-    drive_icon: Option<DriveIconGuard>,
+    drive_icon: Mutex<Option<DriveIconGuard>>,
     /// Kept alive for the lifetime of the mount so `Drop` cleans up `MountPoints2\_LabelFromReg`.
-    #[allow(dead_code)]
-    drive_label: Option<DriveLabelGuard>,
+    drive_label: Mutex<Option<DriveLabelGuard>>,
 }
 
 impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     fn refresh_caches(&self) {
-        self.host.fs().clear_caches();
+        if let Some(host) = self.host.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            host.fs().clear_caches();
+        }
         *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn active_locks(&self) -> Vec<LockSnapshotEntry> {
-        self.host.fs().active_locks_snapshot()
+        self.host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.fs().active_locks_snapshot())
+            .unwrap_or_default()
     }
 
     fn pending_uploads(&self) -> usize {
-        self.host.fs().pending_upload_count()
+        self.host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |h| h.fs().pending_upload_count())
     }
 
     fn transfer_snapshot(&self) -> VfsTransferSnapshot {
-        self.host.fs().transfer_snapshot()
+        self.host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.fs().transfer_snapshot())
+            .unwrap_or_default()
     }
 
     fn volume_space_report(&self, force_refresh: bool) -> Result<VolumeSpaceReport, String> {
-        let report = self
-            .host
-            .fs()
-            .volume_space_report(force_refresh)
-            .map_err(|e| e.to_string())?;
+        if !force_refresh {
+            let guard = self.space_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, rep)) = guard.as_ref() {
+                if ts.elapsed() < UI_SPACE_CACHE_TTL {
+                    return Ok(rep.clone());
+                }
+            }
+        }
+        let report = {
+            let guard = self.host.read().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = guard.as_ref() else {
+                return Err(String::from("drive is not mounted"));
+            };
+            host.fs()
+                .volume_space_report(force_refresh)
+                .map_err(|e| e.to_string())?
+        };
         *self.space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), report.clone()));
         Ok(report)
@@ -873,10 +898,18 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     }
 
     fn trigger_volume_space_refresh_async(&self, notify_hwnd: isize, force_backend: bool) {
+        let Some(backend) = self
+            .host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.fs().backend().clone())
+        else {
+            return;
+        };
         if self.space_refreshing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let backend = self.host.fs().backend().clone();
         let cache = self.space_cache.clone();
         let refreshing = self.space_refreshing.clone();
         let spawned = std::thread::Builder::new()
@@ -902,24 +935,40 @@ impl<B: StorageBackend> ActiveMountHandle for HostedVfs<B> {
     }
 
     fn force_unlock_all(&self) -> usize {
-        let locks = self.host.fs().active_locks_snapshot();
+        let guard = self.host.read().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = guard.as_ref() else {
+            return 0;
+        };
+        let locks = host.fs().active_locks_snapshot();
         let mut unlocked = 0usize;
         for entry in locks {
-            if self.host.fs().force_unlock(&entry.path).is_ok() {
+            if host.fs().force_unlock(&entry.path).is_ok() {
                 unlocked += 1;
             }
         }
         unlocked
     }
 
-    fn flush_and_unmount(&mut self) {
+    fn flush_and_unmount(&self) {
+        let taken = self.host.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut host) = taken {
+            let _ = host
+                .fs()
+                .flush_pending_uploads(Duration::from_secs(15));
+            host.fs().file_lock().release_all_owned();
+            host.unmount();
+            drop(host);
+        }
         let _ = self
-            .host
-            .fs()
-            .flush_pending_uploads(Duration::from_secs(15));
-        self.host.fs().file_lock().release_all_owned();
-        self.host.unmount();
-        self.drive_icon.take();
+            .drive_icon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let _ = self
+            .drive_label
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -930,7 +979,7 @@ fn mount_vfs_host<B: StorageBackend + 'static>(
     mp_arg: Option<&str>,
     drive_icon_index: Option<i32>,
     explorer_label: Option<(&str, &str)>,
-) -> Result<(String, Box<dyn ActiveMountHandle>), String> {
+) -> Result<(String, Arc<dyn ActiveMountHandle>), String> {
     let mut host = FileSystemHost::new(vfs, options).map_err(|e| {
         let err = e.to_string();
         tf("err.winfsp_host_failed", &[("error", err.as_str())])
@@ -977,19 +1026,19 @@ fn mount_vfs_host<B: StorageBackend + 'static>(
 
     Ok((
         actual_mp,
-        Box::new(HostedVfs {
-            host,
+        Arc::new(HostedVfs {
+            host: RwLock::new(Some(host)),
             space_cache: Arc::new(Mutex::new(None)),
             space_refreshing: Arc::new(AtomicBool::new(false)),
-            drive_icon,
-            drive_label,
+            drive_icon: Mutex::new(drive_icon),
+            drive_label: Mutex::new(drive_label),
         }),
     ))
 }
 
 #[cfg(test)]
 type TestMountHook = Arc<
-    dyn Fn(&DriveProfile) -> Result<(String, Box<dyn ActiveMountHandle>), ConnectFailure>
+    dyn Fn(&DriveProfile) -> Result<(String, Arc<dyn ActiveMountHandle>), ConnectFailure>
         + Send
         + Sync,
 >;
@@ -997,7 +1046,7 @@ type TestMountHook = Arc<
 struct ManagerInner {
     config: AppConfig,
     states: HashMap<String, MountState>,
-    active_hosts: HashMap<String, Box<dyn ActiveMountHandle>>,
+    active_hosts: HashMap<String, Arc<dyn ActiveMountHandle>>,
     /// Tracks WinFsp UNC `share_tag` reservations (`profile_id -> share_tag`) across connecting
     /// and active mounts so simultaneous mounts to the same host IP never collide with
     /// `STATUS_OBJECT_NAME_COLLISION`.
@@ -2045,7 +2094,7 @@ impl MountManager {
                                     None
                                 }
                             };
-                            if let Some(mut h) = cancelled_handle {
+                            if let Some(h) = cancelled_handle {
                                 h.flush_and_unmount();
                                 drop(h);
                                 return;
@@ -2514,9 +2563,8 @@ impl MountManager {
         std::thread::Builder::new()
             .name(format!("velomount-unmount-{id_owned}"))
             .spawn(move || {
-                let mut h = handle;
-                h.flush_and_unmount();
-                drop(h);
+                handle.flush_and_unmount();
+                drop(handle);
                 {
                     let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_share_tags.remove(&id_owned);
@@ -2549,7 +2597,7 @@ impl MountManager {
             }
         };
 
-        let Some(mut handle) = handle_opt else {
+        let Some(handle) = handle_opt else {
             self.start_mount_async(profile_id);
             return;
         };
@@ -2659,14 +2707,18 @@ impl MountManager {
             .map(|h| h.transfer_snapshot())
     }
 
-    /// Queries the live volume capacity breakdown for an actively mounted profile.
+    /// Queries the live volume capacity breakdown for an actively mounted profile
+    /// without holding `MountManager::inner` across remote backend RPCs.
     pub fn profile_volume_space_report(
         &self,
         profile_id: &str,
         force_refresh: bool,
     ) -> Result<VolumeSpaceReport, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.active_hosts.get(profile_id) {
+        let handle = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_hosts.get(profile_id).cloned()
+        };
+        match handle {
             Some(h) => h.volume_space_report(force_refresh),
             None => Err(String::from("drive is not mounted")),
         }
@@ -2692,15 +2744,12 @@ impl MountManager {
             .unwrap_or_default()
     }
 
-    /// Releases/force-unlocks all active locks currently tracked on a mounted profile.
+    /// Releases/force-unlocks all active locks currently tracked on a mounted profile
+    /// without holding `MountManager::inner` across remote unlock RPCs.
     pub fn force_unlock_profile_locks(&self, profile_id: &str) -> usize {
-        let (unlocked, prof_name) = {
+        let (handle, prof_name) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let cnt = guard
-                .active_hosts
-                .get(profile_id)
-                .map(|h| h.force_unlock_all())
-                .unwrap_or(0);
+            let h = guard.active_hosts.get(profile_id).cloned();
             let pname = guard
                 .config
                 .profiles
@@ -2708,8 +2757,9 @@ impl MountManager {
                 .find(|p| p.id == profile_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| profile_id.to_string());
-            (cnt, pname)
+            (h, pname)
         };
+        let unlocked = handle.map(|h| h.force_unlock_all()).unwrap_or(0);
         if unlocked > 0 {
             self.record_activity(
                 ActivityLevel::Warning,
@@ -2722,7 +2772,7 @@ impl MountManager {
 
     /// Flushes and unmounts ALL active drives synchronously (called on Tray `Exit` or `Unmount All`).
     pub fn unmount_all_blocking(&self) {
-        let handles: Vec<(String, Box<dyn ActiveMountHandle>)> = {
+        let handles: Vec<(String, Arc<dyn ActiveMountHandle>)> = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutting_down = true;
             guard.wait_generations.clear();
@@ -2735,7 +2785,7 @@ impl MountManager {
             guard.active_hosts.drain().collect()
         };
         self.wait_cv.notify_all();
-        for (id, mut h) in handles {
+        for (id, h) in handles {
             h.flush_and_unmount();
             drop(h);
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2863,7 +2913,7 @@ fn build_and_mount_profile(
     lock_owner_override: &str,
     share_tag_override: &str,
     apply_drive_icon: bool,
-) -> Result<(String, Box<dyn ActiveMountHandle>), ConnectFailure> {
+) -> Result<(String, Arc<dyn ActiveMountHandle>), ConnectFailure> {
     let chunk_bytes = prof.chunk_size_mib.clamp(1, 16) * 1024 * 1024;
     let max_cache_bytes = prof.max_cache_mib.max(prof.chunk_size_mib).clamp(16, 4096) * 1024 * 1024;
     let effective_disk_cache =
@@ -4611,7 +4661,7 @@ mod tests {
         fn force_unlock_all(&self) -> usize {
             0
         }
-        fn flush_and_unmount(&mut self) {
+        fn flush_and_unmount(&self) {
             self.unmounted.store(true, Ordering::Release);
         }
     }
@@ -4695,7 +4745,7 @@ mod tests {
                 a.fetch_add(1, Ordering::SeqCst);
                 Ok((
                     String::from("Z:"),
-                    Box::new(StubActiveMount {
+                    Arc::new(StubActiveMount {
                         unmounted: Arc::clone(&u),
                     }),
                 ))
@@ -4807,7 +4857,7 @@ mod tests {
             } else {
                 Ok((
                     String::from("Z:"),
-                    Box::new(StubActiveMount {
+                    Arc::new(StubActiveMount {
                         unmounted: Arc::new(AtomicBool::new(false)),
                     }),
                 ))
@@ -4906,5 +4956,94 @@ mod tests {
         }));
         assert_eq!(tries_d.load(Ordering::SeqCst), 1);
         assert_eq!(mgr_d.drain_notices().len(), 1);
+    }
+
+    #[test]
+    fn slow_space_and_unlock_rpcs_do_not_hold_manager_lock() {
+        use std::sync::Barrier;
+
+        struct BlockingRpcMount {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl ActiveMountHandle for BlockingRpcMount {
+            fn refresh_caches(&self) {}
+            fn active_locks(&self) -> Vec<LockSnapshotEntry> {
+                Vec::new()
+            }
+            fn pending_uploads(&self) -> usize {
+                0
+            }
+            fn transfer_snapshot(&self) -> VfsTransferSnapshot {
+                VfsTransferSnapshot::default()
+            }
+            fn volume_space_report(&self, _force_refresh: bool) -> Result<VolumeSpaceReport, String> {
+                self.entered.wait();
+                self.release.wait();
+                Ok(VolumeSpaceReport {
+                    summary: velomount_core::BackendSpace::default(),
+                    volumes: Vec::new(),
+                })
+            }
+            fn cached_volume_space_report(&self) -> Option<(VolumeSpaceReport, Duration)> {
+                None
+            }
+            fn trigger_volume_space_refresh_async(&self, _notify_hwnd: isize, _force_backend: bool) {}
+            fn force_unlock_all(&self) -> usize {
+                self.entered.wait();
+                self.release.wait();
+                1
+            }
+            fn flush_and_unmount(&self) {}
+        }
+
+        let mut cfg = AppConfig::default();
+        let prof = DriveProfile {
+            id: String::from("rpc-lock-test"),
+            name: String::from("SlowNAS"),
+            ..DriveProfile::default()
+        };
+        cfg.profiles.push(prof.clone());
+        let mgr = MountManager::new(cfg);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        {
+            let mut g = mgr.inner.lock().unwrap();
+            g.active_hosts.insert(
+                prof.id.clone(),
+                Arc::new(BlockingRpcMount {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+            );
+            g.states.insert(
+                prof.id.clone(),
+                MountState::Mounted {
+                    drive: String::from("Z:"),
+                },
+            );
+        }
+
+        // 1. Slow `profile_volume_space_report` must not block `MountManager::snapshot()`
+        let m1 = Arc::clone(&mgr);
+        let pid1 = prof.id.clone();
+        let t1 = std::thread::spawn(move || m1.profile_volume_space_report(&pid1, true));
+        entered.wait();
+        let snap1 = mgr.snapshot();
+        assert_eq!(snap1.len(), 1);
+        release.wait();
+        assert!(t1.join().unwrap().is_ok());
+
+        // 2. Slow `force_unlock_profile_locks` must not block `MountManager::snapshot()`
+        let m2 = Arc::clone(&mgr);
+        let pid2 = prof.id.clone();
+        let t2 = std::thread::spawn(move || m2.force_unlock_profile_locks(&pid2));
+        entered.wait();
+        let snap2 = mgr.snapshot();
+        assert_eq!(snap2.len(), 1);
+        release.wait();
+        assert_eq!(t2.join().unwrap(), 1);
     }
 }

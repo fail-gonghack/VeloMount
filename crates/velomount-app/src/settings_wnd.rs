@@ -70,7 +70,8 @@ use crate::win32_ui::{
     BeginPaint, ClientToScreen, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnableWindow, EndPaint, GetClientRect, GetDpiForSystem, GetDpiForWindow, GetFocus, GetKeyState,
     GetMessageW, GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW, InvalidateRect, IsChild,
-    IsWindow, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
+    IsWindow, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW,
     ReleaseCapture, ScreenToClient, SendMessageW, SetBkColor, SetCapture, SetCursor, SetFocus,
     SetForegroundWindow, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, TranslateMessage, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
@@ -509,6 +510,9 @@ struct SettingsState {
     sel_hostkey_idx: usize,
 
     val_win_startup: bool,
+    /// Cached WinFsp installation check (refreshed on open, `WM_ACTIVATE`, and after guide prompt)
+    /// to avoid querying `HKLM\SOFTWARE\WinFsp` + filesystem probes on every `WM_NCHITTEST`/`WM_PAINT`.
+    winfsp_missing: bool,
     val_notifications: NotificationMode,
     val_automount: bool,
     val_automount_delay_secs: u16,
@@ -812,6 +816,7 @@ fn create_settings_window_inner(
         sel_auth_idx: 0,
         sel_hostkey_idx: 0,
         val_win_startup: is_windows_startup_enabled(),
+        winfsp_missing: is_winfsp_missing(),
         val_notifications: NotificationMode::ErrorsOnly,
         val_automount: false,
         val_automount_delay_secs: 0,
@@ -2172,7 +2177,7 @@ impl SettingsState {
         let rc_toggle_startup = offset_rect_y(rect_dpi(212, 561, 40, 20, d), extra_h);
         let rc_notif_label = offset_rect_y(rect_dpi(282, 548, 142, 46, d), extra_h);
         let rc_toggle_notifs = offset_rect_y(rect_dpi(428, 561, 50, 20, d), extra_h);
-        let rc_winfsp_btn = if is_winfsp_missing() {
+        let rc_winfsp_btn = if self.winfsp_missing {
             Some(offset_rect_y(rect_dpi(504, 557, 116, 28, d), extra_h))
         } else {
             None
@@ -5488,6 +5493,7 @@ impl SettingsState {
             }
             HotSpot::WinFspInstallBtn => {
                 prompt_winfsp_install_guide(hwnd);
+                self.winfsp_missing = is_winfsp_missing();
             }
             HotSpot::DashLanguageDropdown => {
                 let plan = self.compute_dashboard_layout();
@@ -6718,8 +6724,19 @@ unsafe extern "system" fn settings_wnd_proc(
                     if !active {
                         let _ = st.dismiss_tooltip();
                     }
+                    let mut needs_repaint = false;
+                    if active {
+                        let missing = is_winfsp_missing();
+                        if missing != st.winfsp_missing {
+                            st.winfsp_missing = missing;
+                            needs_repaint = true;
+                        }
+                    }
                     if st.window_active != active {
                         st.window_active = active;
+                        needs_repaint = true;
+                    }
+                    if needs_repaint {
                         unsafe {
                             InvalidateRect(hwnd, core::ptr::null(), 0);
                         }
@@ -6838,6 +6855,24 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.brushes = FluentBrushes::new(&st.palette);
                     enable_win11_custom_titlebar(hwnd, &st.palette);
                     unsafe {
+                        for eh in [
+                            st.ed_name,
+                            st.ed_label,
+                            st.ed_host,
+                            st.ed_port,
+                            st.ed_user,
+                            st.ed_keypath,
+                            st.ed_secret,
+                            st.ed_hostkey_val,
+                            st.ed_path_or_root,
+                            st.ed_chunk_mib,
+                            st.ed_cache_mib,
+                            st.ed_concurrency,
+                        ] {
+                            if eh != 0 {
+                                InvalidateRect(eh, core::ptr::null(), 1);
+                            }
+                        }
                         InvalidateRect(hwnd, core::ptr::null(), 0);
                     }
                 }
@@ -7635,10 +7670,15 @@ fn prompt_modal_inner(
         SetFocus(ed_text);
     }
 
+    let mut quit_code: Option<i32> = None;
     let mut msg = MSG::default();
     while unsafe { IsWindow(dlg) } != 0 {
         let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-        if r <= 0 {
+        if r == 0 {
+            quit_code = Some(msg.w_param as i32);
+            break;
+        }
+        if r < 0 {
             break;
         }
         unsafe {
@@ -7648,9 +7688,18 @@ fn prompt_modal_inner(
     }
 
     unsafe {
-        if owner_hwnd != 0 {
+        if IsWindow(dlg) != 0 {
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+            DestroyWindow(dlg);
+        }
+        if owner_hwnd != 0 && IsWindow(owner_hwnd) != 0 {
             EnableWindow(owner_hwnd, 1);
-            SetForegroundWindow(owner_hwnd);
+            if quit_code.is_none() {
+                SetForegroundWindow(owner_hwnd);
+            }
+        }
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
         }
     }
     modal_state.result
@@ -7849,6 +7898,10 @@ unsafe extern "system" fn secret_modal_proc(
                 }
                 0
             }
+            WM_NCDESTROY => unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            },
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
         }
     })

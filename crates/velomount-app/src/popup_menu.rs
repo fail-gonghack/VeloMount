@@ -18,7 +18,8 @@ use crate::fluent_ui::{
 use crate::win32_ui::{
     catch_wndproc, scale_dpi, to_wide, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EndPaint, GetClientRect, GetMessageW, GetModuleHandleW, GetWindowLongPtrW,
-    InvalidateRect, IsWindow, LoadCursorW, PeekMessageW, RegisterClassExW, ReleaseCapture,
+    InvalidateRect, IsWindow, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    ReleaseCapture,
     SetCapture, SetFocus, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, TranslateMessage, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
     DT_VCENTER, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG, PAINTSTRUCT, POINT, RECT,
@@ -752,10 +753,15 @@ pub fn show_fluent_popup_menu(
         InvalidateRect(hwnd, core::ptr::null(), 0);
     }
 
+    let mut quit_code: Option<i32> = None;
     let mut msg = MSG::default();
     while !state.closed && unsafe { IsWindow(hwnd) } != 0 {
         let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-        if r <= 0 {
+        if r == 0 {
+            quit_code = Some(msg.w_param as i32);
+            break;
+        }
+        if r < 0 {
             break;
         }
         unsafe {
@@ -770,11 +776,15 @@ pub fn show_fluent_popup_menu(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
         }
-        // Drain residual activation messages so closing does not double-trigger parent clicks
-        let mut tmp = MSG::default();
-        let _ = PeekMessageW(&mut tmp, 0, 0, 0, 0);
-        if owner_hwnd != 0 && IsWindow(owner_hwnd) != 0 {
-            SetForegroundWindow(owner_hwnd);
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
+        } else {
+            // Drain residual activation messages so closing does not double-trigger parent clicks
+            let mut tmp = MSG::default();
+            let _ = PeekMessageW(&mut tmp, 0, 0, 0, 0);
+            if owner_hwnd != 0 && IsWindow(owner_hwnd) != 0 {
+                SetForegroundWindow(owner_hwnd);
+            }
         }
     }
     chosen
@@ -1069,7 +1079,10 @@ unsafe extern "system" fn popup_menu_wnd_proc(
                 }
                 0
             }
-            WM_NCDESTROY => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+            WM_NCDESTROY => unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            },
             _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
         }
     })
