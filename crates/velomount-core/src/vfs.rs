@@ -535,9 +535,10 @@ impl<B: StorageBackend> VeloVfs<B> {
         &self,
         ctx: &VfsHandle,
         canonical: &str,
-        verified_size: Option<u64>,
+        authoritative_md: Option<&RemoteMetadata>,
         consume: bool,
     ) {
+        let verified_size = authoritative_md.map(|m| m.size);
         let max_wt = self.chunk_cache.effective_write_through_limit();
         if max_wt == 0 {
             if consume {
@@ -597,16 +598,25 @@ impl<B: StorageBackend> VeloVfs<B> {
                 if !consume {
                     let mut guard = ctx.write_through.lock().unwrap_or_else(|e| e.into_inner());
                     if let WriteThroughState::Active {
-                        generation, dirty, ..
+                        generation,
+                        dirty,
+                        last_md: active_md,
+                        ..
                     } = &mut *guard
                     {
                         if *generation == expected_gen {
                             *generation = new_gen;
                             *dirty = false;
+                            if let Some(auth_md) = authoritative_md {
+                                *active_md = Some(auth_md.clone());
+                            }
                         }
                     }
                 }
-                if let Some(md) = last_md {
+                // Prefer authoritative server metadata from `flush_file` when available so we
+                // neither seed L2 SSD with a stale mtime nor overwrite fresh `meta_cache` entries.
+                let effective_md = authoritative_md.cloned().or(last_md);
+                if let Some(md) = effective_md {
                     if md.size == payload.len() as u64 {
                         let fp = ContentFingerprint::new(
                             md.size,
@@ -615,7 +625,9 @@ impl<B: StorageBackend> VeloVfs<B> {
                         );
                         self.chunk_cache.seed_l2_block(canonical, fp, 0, payload);
                     }
-                    self.meta_cache.on_updated(canonical, md);
+                    if authoritative_md.is_none() {
+                        self.meta_cache.on_updated(canonical, md);
+                    }
                 }
             }
         }
@@ -1010,10 +1022,15 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
             Some(staging) => {
                 let already = context.staged_counted.load(Ordering::Acquire);
-                let now = staging
-                    .overwrite_staged(context.file_id, &canonical, Some(&current_node.metadata), already)
+                let (now, newly_counted) = staging
+                    .overwrite_staged(
+                        context.file_id,
+                        &canonical,
+                        Some(&current_node.metadata),
+                        already,
+                    )
                     .map_err(|e| e.to_ntstatus())?;
-                if !already {
+                if newly_counted {
                     context.staged_counted.store(true, Ordering::Release);
                 }
                 if !context.staged_dirty_writer.swap(true, Ordering::AcqRel) {
@@ -1317,11 +1334,10 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     let canonical = Self::handle_path(ctx);
                     match self.backend.flush_file(&canonical) {
                         Ok(opt_md) => {
-                            let verified_size = opt_md.as_ref().map(|m| m.size);
-                            if let Some(md) = opt_md {
-                                self.meta_cache.on_updated(&canonical, md);
+                            if let Some(ref md) = opt_md {
+                                self.meta_cache.on_updated(&canonical, md.clone());
                             }
-                            self.try_publish_write_through(ctx, &canonical, verified_size, false);
+                            self.try_publish_write_through(ctx, &canonical, opt_md.as_ref(), false);
                         }
                         Err(e) => {
                             ctx.disable_write_through();

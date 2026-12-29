@@ -912,25 +912,35 @@ impl<B: StorageBackend> CacheCore<B> {
             let arc = Arc::new(raw);
 
             if !arc.is_empty() {
-                if let (Some(dc), Some(fp)) = (&self.disk_cache, fingerprint) {
-                    let l2_key = dc.block_key(
-                        &self.disk_cache_namespace,
-                        remote_path,
-                        fp,
-                        fetch_key.start_offset,
-                        fetch_key.is_full,
-                    );
-                    dc.put_async_for_namespace(
-                        &self.disk_cache_namespace,
-                        l2_key,
-                        fetch_key.is_full,
-                        arc.clone(),
-                    );
-                }
-                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                let inserted = store.insert(fetch_key, arc.clone());
-                if is_prefetch && inserted {
-                    self.prefetched_chunks.fetch_add(1, Ordering::Relaxed);
+                let (gen_current, inserted) = {
+                    let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = store.current_generation(fetch_key.file_id) == fetch_key.generation;
+                    let ins = if cur {
+                        store.insert(fetch_key, arc.clone())
+                    } else {
+                        false
+                    };
+                    (cur, ins)
+                };
+                if gen_current {
+                    if is_prefetch && inserted {
+                        self.prefetched_chunks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let (Some(dc), Some(fp)) = (&self.disk_cache, fingerprint) {
+                        let l2_key = dc.block_key(
+                            &self.disk_cache_namespace,
+                            remote_path,
+                            fp,
+                            fetch_key.start_offset,
+                            fetch_key.is_full,
+                        );
+                        dc.put_async_for_namespace(
+                            &self.disk_cache_namespace,
+                            l2_key,
+                            fetch_key.is_full,
+                            arc.clone(),
+                        );
+                    }
                 }
             }
             Ok(arc)
@@ -1171,12 +1181,15 @@ impl<B: StorageBackend> ChunkCache<B> {
                             start_offset: chunk_start,
                             is_full: true,
                         };
-                        let already_cached = worker_core
-                            .store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains(&key);
-                        if !already_cached {
+                        let should_skip = {
+                            let store = worker_core
+                                .store
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            store.current_generation(job.file_id) != job.generation
+                                || store.contains(&key)
+                        };
+                        if !should_skip {
                             let fp = if job.last_write_time > 0 || job.etag.is_some() {
                                 Some(ContentFingerprint::new(
                                     job.known_file_size,

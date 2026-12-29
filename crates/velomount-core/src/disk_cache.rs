@@ -1786,7 +1786,10 @@ impl DiskCacheCore {
         let file = match zone.get_or_open_slab(&self.config.cache_dir, slab_idx, false) {
             Ok(f) => f,
             Err(e) => {
-                if is_device_unavailable_error(&e) {
+                // Only flag degradation if this slot wasn't legitimately evicted/cleared mid-read.
+                if is_device_unavailable_error(&e)
+                    && self.slot_still_matches(zone, key, meta.slot_id, meta.write_seq)
+                {
                     self.mark_degraded(format!("Cache slab unreachable: {e}"));
                 }
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -1825,11 +1828,15 @@ impl DiskCacheCore {
         };
 
         if let Err(e) = seek_read_exact(&file, &mut raw[pad..pad + io_len], byte_offset) {
-            if is_device_unavailable_error(&e) {
-                self.mark_degraded(format!("Cache drive read failed: {e}"));
-            } else {
-                self.corrupt_reads.fetch_add(1, Ordering::Relaxed);
-                self.invalidate_corrupt_slot(zone, key, meta.slot_id, meta.write_seq);
+            // Re-verify slot ownership so concurrent cache clear / trailing slab shrink
+            // returns a clean L2 miss instead of falsely degrading a healthy SSD.
+            if self.slot_still_matches(zone, key, meta.slot_id, meta.write_seq) {
+                if is_device_unavailable_error(&e) {
+                    self.mark_degraded(format!("Cache drive read failed: {e}"));
+                } else {
+                    self.corrupt_reads.fetch_add(1, Ordering::Relaxed);
+                    self.invalidate_corrupt_slot(zone, key, meta.slot_id, meta.write_seq);
+                }
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -2152,7 +2159,9 @@ impl DiskCacheCore {
             .fetch_add(written_u64, Ordering::Relaxed);
         self.dirty_since_save.store(true, Ordering::Release);
 
-        // Periodic background manifest checkpoint (~60s) without stalling sibling writers
+        // Periodic background manifest checkpoint (~60s) without stalling sibling writers.
+        // Hold `_manifest_guard` across `save_manifest_unlocked()` and re-check elapsed time
+        // inside the lock so concurrent writers never race on `index.vmeta.tmp`.
         let should_save = {
             let last = self
                 .last_manifest_save
@@ -2160,8 +2169,18 @@ impl DiskCacheCore {
                 .unwrap_or_else(|e| e.into_inner());
             last.elapsed() >= Duration::from_secs(60)
         };
-        if should_save && self.manifest_lock.try_lock().is_ok() {
-            let _ = self.save_manifest_unlocked();
+        if should_save {
+            if let Ok(_manifest_guard) = self.manifest_lock.try_lock() {
+                let still_due = self
+                    .last_manifest_save
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .elapsed()
+                    >= Duration::from_secs(60);
+                if still_due {
+                    let _ = self.save_manifest_unlocked();
+                }
+            }
         }
     }
 
@@ -2361,9 +2380,8 @@ impl DiskCacheCore {
         f.write_all(&buf)?;
         f.sync_all()?;
         drop(f);
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
-        }
+        // Atomic replacement on Windows (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`) —
+        // never delete `final_path` before rename so a crash cannot leave the manifest missing.
         fs::rename(&tmp_path, &final_path)?;
 
         self.dirty_since_save.store(false, Ordering::Release);
