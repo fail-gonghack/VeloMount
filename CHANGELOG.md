@@ -5,7 +5,7 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
-## [Unreleased]
+## [v0.1.8] - 2026-12-30
 
 ### Added / 주요 기능 추가
 - **Per-Profile Startup Auto-Connect Delay & Silent Smart Boot Retry (`3s → 6s → 12s`) ([#7](https://github.com/fail-gonghack/VeloMount/issues/7)):**
@@ -16,7 +16,7 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
   - Automatically reports exact MEGA total and free space in both Windows File Explorer ("This PC") and the VeloMount Dashboard when mounting a local `MEGAcmd` WebDAV endpoint (`127.0.0.1` / `localhost` / `[::1]`) — with zero child-process spawning, zero credential re-entry, zero `unsafe` code, and zero added external crates.
   - Preserves strict RFC 4331 WebDAV quota precedence, verifies exact normalized URL matching against active `MEGAcmd` WebDAV locations over the local Windows Named Pipe before querying byte-exact `df` usage, uses 180s caching + 45s negative caching + Singleflight Stale-While-Revalidate (`2.3 MiB` resident tray RAM unchanged), and cleanly falls back to `1.00 PB` when `MEGAcmd` is stopped or accessed remotely.
   - Also displays detected volume capacity inside the pre-mount **Test Connection** dialog for WebDAV (including local MEGA) and Google Drive profiles, and documents the behavior in `docs/cloud-drive-setup*.md`.
-- **Tri-State Notification Toggle, Unified 12 Brand Drive Icons & Custom Explorer Drive Labels (`MountPoints2`):**
+- **Tri-State Notification Toggle ([#4](https://github.com/fail-gonghack/VeloMount/issues/4)), Unified 12 Brand Drive Icons ([#5](https://github.com/fail-gonghack/VeloMount/issues/5)) & Custom Explorer Drive Labels (`MountPoints2`):**
   - Added a 3-state notification toggle (`All` / `Errors Only` / `Off`), unified 12 crisp brand drive icons (including automatic MEGA icon detection) across Dashboard, protocol popup menus, and File Explorer, plus a custom Explorer drive label field (`MountPoints2`) and unified sub-window captions/titlebar polish.
 - **프로필별 시작 시 자동 연결 지연 및 무알림 스마트 부팅 재시도 (`3초 → 6초 → 12초`) ([#7](https://github.com/fail-gonghack/VeloMount/issues/7)):**
   - 11개 전체 프로토콜에서 사용할 수 있는 프로필별 시작 자동 연결 지연(`auto_mount_delay_secs`, `0~300초`, 기본 `0초`)을 추가했습니다. 설정 창의 `시작 시 자동 연결` 토글을 켠 경우에만 바로 옆에 인라인 드롭다운(`즉시` / `5초` / `10초` / `15초` / `30초` / `60초` / `직접 입력...`)이 나타나며 창 세로 높이는 전혀 늘어나지 않습니다.
@@ -25,7 +25,7 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 - **로컬 `MEGAcmd` WebDAV 실제 MEGA 용량 자동 표시 ([#6](https://github.com/fail-gonghack/VeloMount/issues/6)):**
   - 로컬 `MEGAcmd` WebDAV(`127.0.0.1` / `localhost` / `[::1]`) 마운트 시 외부 프로그램 실행·비밀번호 재입력·`unsafe`·외부 크레이트 추가 없이 로컬 Windows Named Pipe로 현재 서비스 중인 URL 일치 여부를 검증한 뒤 바이트 단위 실제 MEGA 총 용량·여유 공간을 Windows 탐색기('내 PC')와 VeloMount 대시보드, 그리고 `[연결 테스트]` 창에 자동 표시합니다.
   - 표준 RFC 4331 WebDAV 용량 속성을 항상 최우선 채택하며, 180초 캐시 + 45초 네거티브 캐시 + Singleflight Stale-While-Revalidate로 탐색기 지연과 상주 메모리 증가를 차단(`2.3 MiB` 유지)하고 원격 호스트 `MEGAcmd` 또는 미실행 시 `1.00 PB`로 안전 폴백합니다.
-- **3단계 알림 토글, 12종 브랜드 드라이브 아이콘 통합 및 탐색기 드라이브 이름 설정 (`MountPoints2`):**
+- **3단계 알림 토글 ([#4](https://github.com/fail-gonghack/VeloMount/issues/4)), 12종 브랜드 드라이브 아이콘 통합 ([#5](https://github.com/fail-gonghack/VeloMount/issues/5)) 및 탐색기 드라이브 이름 설정 (`MountPoints2`):**
   - 트레이 알림 3단계(`전체` / `오류만` / `끄기`), 대시보드·프로토콜 팝업·탐색기 전반의 12종 브랜드 아이콘 통합(MEGA 자동 감지 포함), 탐색기 표시 이름(볼륨 레이블) 입력칸 및 편집/서브 창 타이틀바 UI 정돈을 적용했습니다.
 
 ### Bug Fixes / 버그 수정

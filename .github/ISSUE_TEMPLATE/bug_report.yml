@@ -34,8 +34,8 @@ body:
     id: version
     attributes:
       label: "VeloMount Version / 버전"
-      description: "Shown in About VeloMount (e.g. v0.1.7)"
-      placeholder: "v0.1.7"
+      description: "Shown in About VeloMount (e.g. v0.1.8)"
+      placeholder: "v0.1.8"
     validations:
       required: true
 
