@@ -31,8 +31,8 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.8-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.8-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.9-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.9-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.8-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.9-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>

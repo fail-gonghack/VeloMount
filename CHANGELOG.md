@@ -5,6 +5,21 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [v0.1.9] - 2026-12-31
+
+### Bug Fixes / 버그 수정
+- **Fixed Folder Rename & Move Failing on All WebDAV / WebDAVS Servers and Google Drive ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - **Direct RFC 4918 WebDAV `MOVE` (`WebDavDavClient::move_resource`):** Routed all WebDAV file and directory renames/moves directly through `WebDavDavClient` in a single round-trip (replacing OpenDAL `Operator::rename`, which rejected trailing-slash directory paths with `ErrorKind::IsADirectory` before sending any HTTP request). Collection `MOVE` first attempts canonical RFC 4918 trailing-slash URIs (`/old/` → `Destination: .../new/`, required by Nginx and strict Apache setups) and automatically falls back once to slashless URIs (`/old` → `Destination: .../new`) for custom Spring/Tomcat WebDAV servers that reject trailing slashes. Also added RFC 3986 percent-encoding for `[` `]` `^` `|` path characters required by Tomcat/Spring Boot and preserved `Overwrite: T/F`, case-only renames, lock `If` tokens, and RFC 7616 Digest retries.
+  - **WebDAV Collection `PROPFIND` Fallback (`CloudBackend::stat_async`):** Added fallback to trailing-slash `PROPFIND /dir/` when slashless `PROPFIND /dir` receives a non-auth/non-timeout HTTP error (such as HTTP `400 Bad Request` on Digest `301` redirect URI mismatch or strict collection servers), eliminating `STATUS_UNSUCCESSFUL` (Win32 error 31 / *"A device attached to the system is not functioning"*) errors during folder renames.
+  - **Google Drive Folder Rename & Case-Only Directory Cache Coherence:** Passed slashless keys to `GdriveBackend::rename` so folder renames succeed via Google Drive API v3 `PATCH` without tripping OpenDAL's `EntryMode::FILE` facade guard, and invalidated cached descendants on case-only directory renames (`MetadataCache::on_renamed_with_meta`) for case-sensitive remote servers.
+  - **Regression Coverage:** Added unit tests for strict trailing-slash and slashless Spring/Tomcat WebDAV servers, CJK/bracket folder names, Google Drive folder rename, and case-only directory cache invalidation, plus live WinFsp folder-rename E2E verification across `cloud_mount --self-test` and all 10 protocols in `lan_testbed_suite`.
+- **WebDAV / WebDAVS 전체 서버 및 Google Drive 폴더 이름 변경·이동 실패 수정 ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - **WebDAV 직결 RFC 4918 `MOVE` 통합 (`WebDavDavClient::move_resource`):** OpenDAL `Operator::rename`이 트레일링 `/` 폴더 경로를 HTTP 전송 전에 `IsADirectory`로 차단하던 문제를 근본 해결해, 모든 WebDAV 파일·폴더 리네임을 `WebDavDavClient` 1-RTT 직접 `MOVE`로 통합했습니다. 폴더 `MOVE`는 Nginx/표준 RFC 4918용 트레일링 `/` URI를 우선 전송한 뒤, 트레일링 `/`를 거부하는 커스텀 Spring/Tomcat 계열 WebDAV 서버에서는 슬래시 없는 URI로 1회 자동 폴백하며, Tomcat/Spring 호환용 `[` `]` `^` `|` 퍼센트 인코딩, `Overwrite: T/F`, 대소문자 전용 리네임, Lock `If` 토큰, RFC 7616 Digest 재시도를 일괄 지원합니다.
+  - **WebDAV 디렉터리 `PROPFIND` 폴백 보강 (`CloudBackend::stat_async`):** Digest 인증 `301` 리다이렉트 `uri` 불일치(`HTTP 400`)나 슬래시 없는 디렉터리 `PROPFIND`를 거부하는 서버에서 `STATUS_UNSUCCESSFUL`(Win32 오류 31 / *"시스템에 부착된 장치가 작동하지 않습니다"*)을 반환하던 문제를 수정해 `PROPFIND /dir/`로 안전 폴백하도록 개선했습니다.
+  - **Google Drive 폴더 리네임 및 대소문자 전용 폴더 캐시 정합성 수정:** Google Drive 폴더 리네임 시 OpenDAL 파일 경로 검증에 걸리지 않도록 슬래시 없는 키로 `PATCH`를 수행하게 수정하고, 대소문자만 바꾸는 폴더 이름 변경 시 하위 캐시 항목을 정리해 대소문자 구분 서버와의 경로 불일치를 방지했습니다.
+
+---
+
 ## [v0.1.8] - 2026-12-30
 
 ### Added / 주요 기능 추가
