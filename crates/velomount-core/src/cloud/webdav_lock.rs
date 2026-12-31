@@ -31,7 +31,7 @@ use crate::volume_space::{
     aggregate_statvfs_samples, is_skippable_discovery_dir, StatvfsSample,
 };
 
-/// RFC 3986 path-segment percent-encoding set matching WebDAV / Apache `mod_dav` expectations.
+/// RFC 3986 path-segment percent-encoding set matching WebDAV / Apache `mod_dav` / Tomcat expectations.
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -41,9 +41,13 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'<')
     .add(b'>')
     .add(b'?')
+    .add(b'[')
     .add(b'\\')
+    .add(b']')
+    .add(b'^')
     .add(b'`')
     .add(b'{')
+    .add(b'|')
     .add(b'}')
     .add(b'+');
 
@@ -773,17 +777,17 @@ impl WebDavDavClient {
         }
     }
 
-    /// Performs an RFC 4918 `MOVE` carrying caller-owned lock tokens for source and/or destination.
-    pub(crate) async fn move_with_lock(
+    async fn send_move_once(
         &self,
         src_path: &str,
         dst_path: &str,
+        trailing_slash: bool,
         overwrite: bool,
         src_token: Option<&str>,
         dst_token: Option<&str>,
-    ) -> BackendResult<()> {
-        let src_url = self.build_url(src_path, false)?;
-        let dst_url = self.build_url(dst_path, false)?;
+    ) -> BackendResult<StatusCode> {
+        let src_url = self.build_url(src_path, trailing_slash)?;
+        let dst_url = self.build_url(dst_path, trailing_slash)?;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -815,8 +819,46 @@ impl WebDavDavClient {
         let resp = self
             .send_authed(move_method, &src_url, headers, Vec::new(), self.op_timeout)
             .await?;
+        Ok(resp.status())
+    }
 
-        match resp.status() {
+    /// Performs an RFC 4918 `MOVE` (supporting both files and collections) with optional
+    /// caller-owned lock tokens for source and/or destination.
+    ///
+    /// For directories (`is_dir == true`), tries canonical RFC 4918 trailing-slash URIs first
+    /// (`MOVE /old/ -> Destination: .../new/`, required by Nginx and strict Apache setups). If a
+    /// server rejects trailing-slash collection `MOVE` (e.g. custom Spring/Tomcat WebDAV servers
+    /// returning `400`/`404`/`405`/`409`/`502` or a redirect), automatically retries once without
+    /// trailing slashes (`MOVE /old -> Destination: .../new`).
+    pub(crate) async fn move_resource(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        is_dir: bool,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        let mut status = self
+            .send_move_once(src_path, dst_path, is_dir, overwrite, src_token, dst_token)
+            .await?;
+
+        if is_dir
+            && (matches!(
+                status,
+                StatusCode::BAD_REQUEST
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::CONFLICT
+                    | StatusCode::BAD_GATEWAY
+            ) || status.is_redirection())
+        {
+            status = self
+                .send_move_once(src_path, dst_path, false, overwrite, src_token, dst_token)
+                .await?;
+        }
+
+        match status {
             StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
             StatusCode::PRECONDITION_FAILED => Err(BackendError::AlreadyExists),
             StatusCode::LOCKED => {
@@ -833,6 +875,8 @@ impl WebDavDavClient {
             }
             StatusCode::NOT_FOUND => Err(BackendError::NotFound),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(BackendError::PermissionDenied),
+            StatusCode::INSUFFICIENT_STORAGE => Err(BackendError::DiskFull),
+            StatusCode::NOT_IMPLEMENTED => Err(BackendError::Unsupported),
             other => Err(BackendError::Io(format!("WebDAV MOVE failed with HTTP {other}"))),
         }
     }

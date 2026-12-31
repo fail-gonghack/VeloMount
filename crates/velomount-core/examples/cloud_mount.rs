@@ -291,10 +291,41 @@ async fn start_embedded_webdav() -> (String, Arc<Mutex<LiveWebDavStore>>) {
                                 .unwrap_or(dest_raw.as_str());
                             let src_k = clean_path.trim_end_matches('/').to_string();
                             let dst_k = dest_path.trim_end_matches('/').to_string();
+                            let src_dir = ensure_slash(clean_path);
+                            let dst_dir = ensure_slash(dest_path);
                             let moved = {
                                 let mut st = store_c.lock().unwrap();
                                 if let Some(v) = st.files.remove(&src_k) {
                                     st.files.insert(dst_k, v);
+                                    st.move_ops += 1;
+                                    true
+                                } else if st.dirs.contains(&src_dir) {
+                                    let moved_dirs: Vec<String> = st
+                                        .dirs
+                                        .iter()
+                                        .filter(|d| *d == &src_dir || d.starts_with(&src_dir))
+                                        .cloned()
+                                        .collect();
+                                    for d in &moved_dirs {
+                                        st.dirs.remove(d);
+                                    }
+                                    for d in moved_dirs {
+                                        let suffix = d.strip_prefix(&src_dir).unwrap_or("");
+                                        st.dirs.insert(format!("{dst_dir}{suffix}"));
+                                    }
+                                    let moved_files: Vec<(String, Vec<u8>)> = st
+                                        .files
+                                        .keys()
+                                        .filter(|f| f.starts_with(&src_dir))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .filter_map(|k| st.files.remove(&k).map(|v| (k, v)))
+                                        .collect();
+                                    for (k, v) in moved_files {
+                                        let suffix = k.strip_prefix(&src_dir).unwrap_or("");
+                                        st.files.insert(format!("{dst_dir}{suffix}"), v);
+                                    }
                                     st.move_ops += 1;
                                     true
                                 } else {
@@ -408,7 +439,7 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("[3/5] Verified staged write, Read-After-Write, and background WebDAV PUT upload");
 
-    // 4. Rename (WebDAV MOVE) + Delete (WebDAV DELETE)
+    // 4. File & Folder Rename (WebDAV MOVE) + Delete (WebDAV DELETE)
     fs::rename(
         root.join("CloudDocs").join("NewNote.txt"),
         root.join("CloudDocs").join("MovedNote.txt"),
@@ -424,7 +455,24 @@ fn run_self_test() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap()
         .files
         .contains_key("/CloudDocs/MovedNote.txt"));
-    println!("[4/5] Verified Windows rename (WebDAV MOVE) and 2-phase delete (WebDAV DELETE)");
+
+    // Real Windows WinFsp folder rename (`MoveFileExW` -> `IRP_MJ_SET_INFORMATION(FileRenameInformation)`)
+    fs::rename(root.join("CloudDocs"), root.join("RenamedDocs"))?;
+    host.fs().clear_caches();
+    assert!(!root.join("CloudDocs").exists());
+    assert!(root.join("RenamedDocs").is_dir());
+    {
+        let mut f = fs::File::open(root.join("RenamedDocs").join("Stream512K.bin"))?;
+        f.seek(SeekFrom::Start(200_000))?;
+        let mut slice = vec![0u8; 4096];
+        f.read_exact(&mut slice)?;
+        assert_eq!(&slice[..], &stream_payload[200_000..200_000 + 4096]);
+    }
+    // Case-only folder rename on live WinFsp mount
+    fs::rename(root.join("RenamedDocs"), root.join("renameddocs"))?;
+    host.fs().clear_caches();
+    assert!(store.lock().unwrap().dirs.contains("/renameddocs/"));
+    println!("[4/5] Verified Windows file+folder rename (WebDAV MOVE) and 2-phase delete (WebDAV DELETE)");
 
     host.unmount();
     println!("[5/5] Unmounted {mp}\\ cleanly.");

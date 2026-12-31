@@ -521,11 +521,27 @@ impl CloudBackend {
         }
 
         let file_key = Self::to_file_key(rel_path)?;
-        match self.op.stat(&file_key).await {
+        let first_err = match self.op.stat(&file_key).await {
             Ok(md) => return Ok(metadata_to_remote(&md)),
-            Err(err) if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::IsADirectory => {}
-            Err(err) => return Err(map_opendal_err(err)),
-        }
+            Err(err)
+                if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::IsADirectory =>
+            {
+                None
+            }
+            Err(err) => {
+                let mapped = map_opendal_err(err);
+                // Some strict/custom WebDAV servers (e.g. Tomcat/Spring) return HTTP 400/405
+                // rather than 404 when `PROPFIND` targets a collection without a trailing `/`.
+                // Retry with `dir_key` before surfacing non-auth/non-timeout errors.
+                if self.webdav_client.is_some()
+                    && !matches!(mapped, BackendError::PermissionDenied | BackendError::Timeout)
+                {
+                    Some(mapped)
+                } else {
+                    return Err(mapped);
+                }
+            }
+        };
 
         // Fall back to directory marker (`"path/"`)
         let dir_key = format!("{file_key}/");
@@ -534,6 +550,9 @@ impl CloudBackend {
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(map_opendal_err(err)),
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         // On object stores (S3), virtual folders may have children without an explicit zero-byte `"dir/"` object
@@ -710,6 +729,112 @@ impl CloudBackend {
         }
         let _ = self.op.delete(src_dir).await;
         Ok(())
+    }
+    async fn rename_async(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+        overwrite: bool,
+        src_token: Option<&str>,
+        dst_token: Option<&str>,
+    ) -> BackendResult<()> {
+        if src_path == "/" || dst_path == "/" {
+            return Err(BackendError::PermissionDenied);
+        }
+        let src_file_key = Self::to_file_key(src_path)?;
+        let dst_file_key = Self::to_file_key(dst_path)?;
+        if src_file_key == dst_file_key {
+            return Ok(());
+        }
+
+        let src_md = self.stat_async(src_path).await?;
+        let is_dir = src_md.is_dir();
+        // Case-only rename (`Report.txt` -> `report.txt`): on case-insensitive WebDAV servers
+        // (Windows IIS, macOS, Synology/QNAP case-insensitive shares), `stat(dst)` resolves to
+        // the same underlying file, so pre-existence `AlreadyExists` or pre-`delete(dst)` would
+        // either block F2 case-renames or permanently delete the source file!
+        let same_ci = src_file_key.to_uppercase() == dst_file_key.to_uppercase();
+
+        if !same_ci {
+            if let Ok(dst_md) = self.stat_async(dst_path).await {
+                if !overwrite {
+                    return Err(BackendError::AlreadyExists);
+                }
+                if is_dir || dst_md.is_dir() {
+                    return Err(BackendError::PermissionDenied);
+                }
+                if self.webdav_client.is_none() {
+                    let _ = self.op.delete(&dst_file_key).await;
+                }
+            }
+        }
+
+        // Route all WebDAV renames (files and collections, locked or unlocked) directly through
+        // `WebDavDavClient` RFC 4918 `MOVE`:
+        // 1. OpenDAL's `Operator::rename` facade rejects trailing-slash directory paths with
+        //    `ErrorKind::IsADirectory` before issuing any HTTP request.
+        // 2. Direct `MOVE` uses 1 RTT (instead of OpenDAL's 3-RTT PROPFIND+PROPFIND+MOVE),
+        //    honors `Overwrite: T/F` and lock `If` tokens, and handles strict trailing-slash vs
+        //    slashless collection URIs cleanly across Apache/Nginx/Nextcloud/Tomcat servers.
+        if let Some(ref dav) = self.webdav_client {
+            let eff_overwrite = overwrite || same_ci;
+            return dav
+                .move_resource(
+                    src_path,
+                    dst_path,
+                    is_dir,
+                    eff_overwrite,
+                    src_token,
+                    dst_token,
+                )
+                .await;
+        }
+
+        let cap = self.op.info().capability();
+        if is_dir {
+            if cap.rename() && !self.is_object_store {
+                // OpenDAL's `Operator::rename` facade validates `EntryMode::FILE` (forbids trailing
+                // `/`), while non-object-store services such as `GdriveBackend::rename` resolve and
+                // patch folders cleanly when given slashless keys.
+                self.op
+                    .rename(&src_file_key, &dst_file_key)
+                    .await
+                    .map_err(map_opendal_err)
+            } else {
+                let src_dir = format!("{src_file_key}/");
+                let dst_dir = format!("{dst_file_key}/");
+                self.rename_object_store_dir(&src_dir, &dst_dir).await
+            }
+        } else if cap.rename() {
+            self.op
+                .rename(&src_file_key, &dst_file_key)
+                .await
+                .map_err(map_opendal_err)
+        } else if cap.copy() {
+            self.op
+                .copy(&src_file_key, &dst_file_key)
+                .await
+                .map_err(map_opendal_err)?;
+            self.op
+                .delete(&src_file_key)
+                .await
+                .map_err(map_opendal_err)
+        } else {
+            // Fallback for services without native rename/copy (e.g., Memory)
+            let data = self
+                .op
+                .read(&src_file_key)
+                .await
+                .map_err(map_opendal_err)?;
+            self.op
+                .write(&dst_file_key, data)
+                .await
+                .map_err(map_opendal_err)?;
+            self.op
+                .delete(&src_file_key)
+                .await
+                .map_err(map_opendal_err)
+        }
     }
 }
 
@@ -901,79 +1026,8 @@ impl StorageBackend for CloudBackend {
     }
 
     fn rename(&self, src_path: &str, dst_path: &str, overwrite: bool) -> BackendResult<()> {
-        if src_path == "/" || dst_path == "/" {
-            return Err(BackendError::PermissionDenied);
-        }
-        let src_file_key = Self::to_file_key(src_path)?;
-        let dst_file_key = Self::to_file_key(dst_path)?;
-        if src_file_key == dst_file_key {
-            return Ok(());
-        }
-
-        self.rt.block_on(async {
-            let src_md = self.stat_async(src_path).await?;
-            let is_dir = src_md.is_dir();
-            // Case-only rename (`Report.txt` -> `report.txt`): on case-insensitive WebDAV servers
-            // (Windows IIS, macOS, Synology/QNAP case-insensitive shares), `stat(dst)` resolves to
-            // the same underlying file, so pre-existence `AlreadyExists` or pre-`delete(dst)` would
-            // either block F2 case-renames or permanently delete the source file!
-            let same_ci = src_file_key.to_uppercase() == dst_file_key.to_uppercase();
-
-            if !same_ci {
-                if let Ok(dst_md) = self.stat_async(dst_path).await {
-                    if !overwrite {
-                        return Err(BackendError::AlreadyExists);
-                    }
-                    if is_dir || dst_md.is_dir() {
-                        return Err(BackendError::PermissionDenied);
-                    }
-                    let _ = self.op.delete(&dst_file_key).await;
-                }
-            }
-
-            let cap = self.op.info().capability();
-            if is_dir {
-                let src_dir = format!("{src_file_key}/");
-                let dst_dir = format!("{dst_file_key}/");
-                if cap.rename() && !self.is_object_store {
-                    self.op
-                        .rename(&src_dir, &dst_dir)
-                        .await
-                        .map_err(map_opendal_err)
-                } else {
-                    self.rename_object_store_dir(&src_dir, &dst_dir).await
-                }
-            } else if cap.rename() {
-                self.op
-                    .rename(&src_file_key, &dst_file_key)
-                    .await
-                    .map_err(map_opendal_err)
-            } else if cap.copy() {
-                self.op
-                    .copy(&src_file_key, &dst_file_key)
-                    .await
-                    .map_err(map_opendal_err)?;
-                self.op
-                    .delete(&src_file_key)
-                    .await
-                    .map_err(map_opendal_err)
-            } else {
-                // Fallback for services without native rename/copy (e.g., Memory)
-                let data = self
-                    .op
-                    .read(&src_file_key)
-                    .await
-                    .map_err(map_opendal_err)?;
-                self.op
-                    .write(&dst_file_key, data)
-                    .await
-                    .map_err(map_opendal_err)?;
-                self.op
-                    .delete(&src_file_key)
-                    .await
-                    .map_err(map_opendal_err)
-            }
-        })
+        self.rt
+            .block_on(self.rename_async(src_path, dst_path, overwrite, None, None))
     }
 
     fn put_staged_file(
@@ -1191,14 +1245,13 @@ impl StorageBackend for CloudBackend {
         src_token: Option<&str>,
         dst_token: Option<&str>,
     ) -> BackendResult<()> {
-        if let Some(ref dav) = self.webdav_client {
-            if src_token.is_some() || dst_token.is_some() {
-                return self.rt.block_on(
-                    dav.move_with_lock(src_path, dst_path, overwrite, src_token, dst_token),
-                );
-            }
-        }
-        self.rename(src_path, dst_path, overwrite)
+        self.rt.block_on(self.rename_async(
+            src_path,
+            dst_path,
+            overwrite,
+            src_token,
+            dst_token,
+        ))
     }
 
     fn remove_file_with_lock(
@@ -1580,6 +1633,16 @@ mod tests {
 
     // ─── Minimal Real HTTP/1.1 Mock WebDAV Server for End-to-End Verification ───
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum MockDirMoveSlashPolicy {
+        #[default]
+        Any,
+        /// Strict RFC 4918 / Nginx `ngx_http_dav_module`: collection MOVE must carry trailing `/`.
+        RequireTrailingSlash,
+        /// Custom Tomcat/Spring WebDAV servers: collection MOVE rejects trailing `/` with 400.
+        RejectTrailingSlash,
+    }
+
     #[derive(Default)]
     struct MockWebDavStore {
         files: BTreeMap<String, Vec<u8>>,
@@ -1588,6 +1651,57 @@ mod tests {
         auth_failures: usize,
         /// Optional RFC 4331 `(quota_used_bytes, quota_available_bytes)` returned on root PROPFIND.
         rfc4331_quota: Option<(u64, u64)>,
+        dir_move_slash_policy: MockDirMoveSlashPolicy,
+        /// Simulates servers that reject `PROPFIND /dir` (without trailing `/`) with HTTP 400.
+        reject_slashless_dir_propfind: bool,
+        /// Simulates Tomcat/Spring Boot rejecting unencoded `[` `]` `^` `|` in request target/Destination.
+        reject_unencoded_brackets: bool,
+        /// Recorded `(raw_target, raw_destination, overwrite_header)` for `MOVE` requests.
+        move_requests: Vec<(String, String, Option<String>)>,
+    }
+
+    fn decode_mock_dav_path(raw: &str) -> String {
+        let decoded = percent_encoding::percent_decode_str(raw)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded.is_empty() {
+            String::from("/")
+        } else {
+            decoded
+        }
+    }
+
+    fn encode_mock_dav_href(path: &str) -> String {
+        const HREF_ENC: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+            .add(b' ')
+            .add(b'"')
+            .add(b'#')
+            .add(b'%')
+            .add(b'<')
+            .add(b'>')
+            .add(b'?')
+            .add(b'[')
+            .add(b']')
+            .add(b'^')
+            .add(b'`')
+            .add(b'{')
+            .add(b'|')
+            .add(b'}');
+        let out = path
+            .split('/')
+            .map(|seg| percent_encoding::utf8_percent_encode(seg, HREF_ENC).to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        if out.is_empty() {
+            String::from("/")
+        } else {
+            out
+        }
+    }
+
+    fn has_tomcat_forbidden_raw_chars(raw: &str) -> bool {
+        raw.bytes()
+            .any(|b| matches!(b, b'[' | b']' | b'^' | b'|'))
     }
 
     async fn spawn_mock_webdav_server(
@@ -1626,21 +1740,71 @@ mod tests {
                             continue;
                         }
 
-                        let req_path = target.split('?').next().unwrap_or("/");
-                        let clean_path = if req_path.is_empty() { "/" } else { req_path };
+                        let req_path_raw = target.split('?').next().unwrap_or("/");
+                        let reject_brackets = store_conn.lock().unwrap().reject_unencoded_brackets;
+                        if reject_brackets
+                            && (has_tomcat_forbidden_raw_chars(req_path_raw)
+                                || headers
+                                    .get("destination")
+                                    .is_some_and(|d| has_tomcat_forbidden_raw_chars(d)))
+                        {
+                            let _ = write_http_response(
+                                &mut sock,
+                                400,
+                                "Bad Request",
+                                &[],
+                                b"Invalid character found in the request target",
+                            )
+                            .await;
+                            continue;
+                        }
+                        let clean_path_owned = decode_mock_dav_path(req_path_raw);
+                        let clean_path = clean_path_owned.as_str();
 
                         match method.as_str() {
+                            "OPTIONS" => {
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    200,
+                                    "OK",
+                                    &[
+                                        ("DAV", "1, 2"),
+                                        ("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, COPY, MOVE, LOCK, UNLOCK"),
+                                    ],
+                                    b"",
+                                )
+                                .await;
+                            }
                             "PROPFIND" => {
                                 let depth = headers
                                     .get("depth")
                                     .map(String::as_str)
                                     .unwrap_or("1");
-                                let xml_opt = {
+                                let propfind_res = {
                                     let st = store_conn.lock().unwrap();
-                                    build_webdav_propfind(&st, clean_path, depth)
+                                    let dir_candidate = ensure_trailing_slash(clean_path);
+                                    if st.reject_slashless_dir_propfind
+                                        && !req_path_raw.ends_with('/')
+                                        && clean_path != "/"
+                                        && st.dirs.contains(&dir_candidate)
+                                    {
+                                        Err(400u16)
+                                    } else {
+                                        Ok(build_webdav_propfind(&st, clean_path, depth))
+                                    }
                                 };
-                                match xml_opt {
-                                    Some(xml) => {
+                                match propfind_res {
+                                    Err(400) => {
+                                        let _ = write_http_response(
+                                            &mut sock,
+                                            400,
+                                            "Bad Request",
+                                            &[],
+                                            b"Collection PROPFIND requires trailing slash",
+                                        )
+                                        .await;
+                                    }
+                                    Ok(Some(xml)) => {
                                         let _ = write_http_response(
                                             &mut sock,
                                             207,
@@ -1650,7 +1814,7 @@ mod tests {
                                         )
                                         .await;
                                     }
-                                    None => {
+                                    Ok(None) | Err(_) => {
                                         let _ = write_http_response(
                                             &mut sock,
                                             404,
@@ -1735,41 +1899,105 @@ mod tests {
                                     .get("destination")
                                     .cloned()
                                     .unwrap_or_default();
-                                let dest_path = dest_raw
+                                let overwrite_hdr = headers.get("overwrite").cloned();
+                                let allow_overwrite = !overwrite_hdr
+                                    .as_deref()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("F"));
+                                let dest_path_raw = dest_raw
                                     .split("://")
                                     .nth(1)
                                     .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
                                     .unwrap_or(dest_raw.as_str());
+                                let dest_path_decoded = decode_mock_dav_path(dest_path_raw);
                                 let src_k = clean_path.trim_end_matches('/').to_string();
-                                let dst_k = dest_path.trim_end_matches('/').to_string();
-                                let moved = {
+                                let dst_k = dest_path_decoded.trim_end_matches('/').to_string();
+                                let src_dir = ensure_trailing_slash(clean_path);
+                                let dst_dir = ensure_trailing_slash(&dest_path_decoded);
+
+                                let outcome: u16 = {
                                     let mut st = store_conn.lock().unwrap();
-                                    if let Some(v) = st.files.remove(&src_k) {
-                                        st.files.insert(dst_k, v);
-                                        true
+                                    st.move_requests.push((
+                                        req_path_raw.to_string(),
+                                        dest_raw.clone(),
+                                        overwrite_hdr.clone(),
+                                    ));
+                                    if st.files.contains_key(&src_k) {
+                                        let dst_exists = st.files.contains_key(&dst_k)
+                                            || st.dirs.contains(&dst_dir);
+                                        if dst_exists && !allow_overwrite {
+                                            412
+                                        } else {
+                                            let v = st.files.remove(&src_k).unwrap();
+                                            let overwritten = st.files.insert(dst_k, v).is_some();
+                                            if overwritten { 204 } else { 201 }
+                                        }
+                                    } else if st.dirs.contains(&src_dir) {
+                                        let slash_ok = match st.dir_move_slash_policy {
+                                            MockDirMoveSlashPolicy::Any => true,
+                                            MockDirMoveSlashPolicy::RequireTrailingSlash => {
+                                                req_path_raw.ends_with('/')
+                                                    && dest_path_raw.ends_with('/')
+                                            }
+                                            MockDirMoveSlashPolicy::RejectTrailingSlash => {
+                                                !req_path_raw.ends_with('/')
+                                                    && !dest_path_raw.ends_with('/')
+                                            }
+                                        };
+                                        if !slash_ok {
+                                            400
+                                        } else if (st.dirs.contains(&dst_dir)
+                                            || st.files.contains_key(&dst_k))
+                                            && !allow_overwrite
+                                        {
+                                            412
+                                        } else {
+                                            let moved_dirs: Vec<String> = st
+                                                .dirs
+                                                .iter()
+                                                .filter(|d| *d == &src_dir || d.starts_with(&src_dir))
+                                                .cloned()
+                                                .collect();
+                                            for d in &moved_dirs {
+                                                st.dirs.remove(d);
+                                            }
+                                            for d in moved_dirs {
+                                                let suffix = d.strip_prefix(&src_dir).unwrap_or("");
+                                                st.dirs.insert(format!("{dst_dir}{suffix}"));
+                                            }
+                                            let moved_files: Vec<(String, Vec<u8>)> = st
+                                                .files
+                                                .keys()
+                                                .filter(|f| f.starts_with(&src_dir))
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .into_iter()
+                                                .filter_map(|k| st.files.remove(&k).map(|v| (k, v)))
+                                                .collect();
+                                            for (k, v) in moved_files {
+                                                let suffix = k.strip_prefix(&src_dir).unwrap_or("");
+                                                st.files.insert(format!("{dst_dir}{suffix}"), v);
+                                            }
+                                            201
+                                        }
                                     } else {
-                                        false
+                                        404
                                     }
                                 };
-                                if moved {
-                                    let _ = write_http_response(
-                                        &mut sock,
-                                        201,
-                                        "Created",
-                                        &[],
-                                        b"",
-                                    )
-                                    .await;
-                                } else {
-                                    let _ = write_http_response(
-                                        &mut sock,
-                                        404,
-                                        "Not Found",
-                                        &[],
-                                        b"",
-                                    )
-                                    .await;
-                                }
+                                let reason = match outcome {
+                                    201 => "Created",
+                                    204 => "No Content",
+                                    400 => "Bad Request",
+                                    412 => "Precondition Failed",
+                                    _ => "Not Found",
+                                };
+                                let _ = write_http_response(
+                                    &mut sock,
+                                    outcome,
+                                    reason,
+                                    &[],
+                                    b"",
+                                )
+                                .await;
                             }
                             "DELETE" => {
                                 {
@@ -1825,8 +2053,9 @@ mod tests {
 
         let mut items = String::new();
         if let Some(bytes) = st.files.get(file_key) {
+            let href = encode_mock_dav_href(file_key);
             items.push_str(&format!(
-                "<D:response><D:href>{file_key}</D:href><D:propstat><D:prop>\
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop>\
                  <D:getcontentlength>{}</D:getcontentlength>\
                  <D:getlastmodified>Thu, 24 Dec 2026 00:00:00 GMT</D:getlastmodified>\
                  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
@@ -1845,8 +2074,9 @@ mod tests {
             } else {
                 String::new()
             };
+            let dir_href = encode_mock_dav_href(&dir_key);
             items.push_str(&format!(
-                "<D:response><D:href>{dir_key}</D:href><D:propstat><D:prop>\
+                "<D:response><D:href>{dir_href}</D:href><D:propstat><D:prop>\
                  <D:resourcetype><D:collection/></D:resourcetype>{quota_xml}\
                  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
             ));
@@ -1858,8 +2088,9 @@ mod tests {
                     if let Some(rem) = d.strip_prefix(&dir_key) {
                         let trimmed = rem.trim_end_matches('/');
                         if !trimmed.is_empty() && !trimmed.contains('/') {
+                            let child_href = encode_mock_dav_href(d);
                             items.push_str(&format!(
-                                "<D:response><D:href>{d}</D:href><D:propstat><D:prop>\
+                                "<D:response><D:href>{child_href}</D:href><D:propstat><D:prop>\
                                  <D:resourcetype><D:collection/></D:resourcetype>\
                                  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                             ));
@@ -1869,8 +2100,9 @@ mod tests {
                 for (f, data) in &st.files {
                     if let Some(rem) = f.strip_prefix(&dir_key) {
                         if !rem.is_empty() && !rem.contains('/') {
+                            let file_href = encode_mock_dav_href(f);
                             items.push_str(&format!(
-                                "<D:response><D:href>{f}</D:href><D:propstat><D:prop>\
+                                "<D:response><D:href>{file_href}</D:href><D:propstat><D:prop>\
                                  <D:getcontentlength>{}</D:getcontentlength>\
                                  <D:getlastmodified>Thu, 24 Dec 2026 00:00:00 GMT</D:getlastmodified>\
                                  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
@@ -3069,5 +3301,272 @@ mod tests {
             map_opendal_err(err_conflict),
             BackendError::Conflict(_)
         ));
+    }
+
+    #[test]
+    fn webdav_folder_rename_works_across_trailing_slash_and_slashless_servers() {
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Strict RFC 4918 / Nginx server: requires trailing `/` on collection MOVE
+        let (ep_strict, store_strict) = server_rt.block_on(spawn_mock_webdav_server(
+            "Basic YWxpY2U6c2VjcmV0MTIz".to_string(),
+        ));
+        {
+            let mut st = store_strict.lock().unwrap();
+            st.dir_move_slash_policy = MockDirMoveSlashPolicy::RequireTrailingSlash;
+            st.reject_unencoded_brackets = true;
+            st.dirs.insert("/Projects/".to_string());
+            st.dirs.insert("/Projects/sub/".to_string());
+            st.dirs.insert("/Existing/".to_string());
+            st.files.insert(
+                "/Projects/sub/doc.txt".to_string(),
+                b"nested payload".to_vec(),
+            );
+            st.dirs.insert("/中文 [폴더]/".to_string());
+            st.files.insert(
+                "/中文 [폴더]/memo.txt".to_string(),
+                b"cjk bracket payload".to_vec(),
+            );
+        }
+
+        let strict_backend = CloudBackend::connect(CloudConfig::new(CloudProvider::WebDav {
+            endpoint: ep_strict,
+            username: Some("alice".into()),
+            password: Some(SecretString::new("secret123")),
+            token: None,
+            disable_depth_infinity: true,
+        }))
+        .unwrap();
+
+        strict_backend
+            .rename("/Projects", "/Projects_Renamed", false)
+            .expect("WebDAV folder rename must succeed on trailing-slash-required servers");
+        assert_eq!(strict_backend.stat("/Projects"), Err(BackendError::NotFound));
+        assert!(strict_backend.stat("/Projects_Renamed").unwrap().is_dir());
+        let mut buf1 = vec![0u8; b"nested payload".len()];
+        let n = strict_backend
+            .read_at("/Projects_Renamed/sub/doc.txt", 0, &mut buf1)
+            .unwrap();
+        assert_eq!(&buf1[..n], b"nested payload");
+
+        // CJK + Tomcat-sensitive bracket characters must be percent-encoded cleanly
+        strict_backend
+            .rename("/中文 [폴더]", "/中文 [重命名]", false)
+            .expect("WebDAV folder rename with CJK + brackets must succeed");
+        let mut buf2 = vec![0u8; b"cjk bracket payload".len()];
+        let n2 = strict_backend
+            .read_at("/中文 [重命名]/memo.txt", 0, &mut buf2)
+            .unwrap();
+        assert_eq!(&buf2[..n2], b"cjk bracket payload");
+
+        // Case-only folder rename must succeed (`Overwrite: T`)
+        strict_backend
+            .rename("/Projects_Renamed", "/projects_renamed", false)
+            .expect("WebDAV case-only folder rename must succeed");
+        assert!(strict_backend.stat("/projects_renamed").unwrap().is_dir());
+
+        // Collision checks on existing folder
+        assert_eq!(
+            strict_backend.rename("/projects_renamed", "/Existing", false),
+            Err(BackendError::AlreadyExists)
+        );
+        assert_eq!(
+            strict_backend.rename("/projects_renamed", "/Existing", true),
+            Err(BackendError::PermissionDenied)
+        );
+
+        // 2. Spring/Tomcat (`DC WebDAV`) quirky server: rejects trailing `/` on collection MOVE
+        //    with HTTP 400 AND rejects slashless `PROPFIND /Capsules` with HTTP 400!
+        let (ep_quirky, store_quirky) = server_rt.block_on(spawn_mock_webdav_server(
+            "Basic YWxpY2U6c2VjcmV0MTIz".to_string(),
+        ));
+        {
+            let mut st = store_quirky.lock().unwrap();
+            st.dir_move_slash_policy = MockDirMoveSlashPolicy::RejectTrailingSlash;
+            st.reject_slashless_dir_propfind = true;
+            st.reject_unencoded_brackets = true;
+            st.dirs.insert("/Capsules/".to_string());
+            st.files.insert(
+                "/Capsules/data.bin".to_string(),
+                b"cstcloud-capsule".to_vec(),
+            );
+        }
+
+        let quirky_backend = Arc::new(
+            CloudBackend::connect(CloudConfig::new(CloudProvider::WebDav {
+                endpoint: ep_quirky,
+                username: Some("alice".into()),
+                password: Some(SecretString::new("secret123")),
+                token: None,
+                disable_depth_infinity: true,
+            }))
+            .unwrap(),
+        );
+
+        // `stat` must fall back from slashless HTTP 400 PROPFIND to trailing-slash `PROPFIND /Capsules/`
+        assert!(quirky_backend.stat("/Capsules").unwrap().is_dir());
+        // Exercise the exact `VeloVfs::rename` path invoked by WinFsp / Windows Explorer F2!
+        let vfs = VeloVfs::new(quirky_backend.clone(), VeloVfsConfig::default()).unwrap();
+        let w_old: Vec<u16> = r"\Capsules".encode_utf16().collect();
+        let w_new: Vec<u16> = r"\Capsules_V2".encode_utf16().collect();
+        let p_old = winfsp_dl::FspPath::from_u16_slice(&w_old);
+        let p_new = winfsp_dl::FspPath::from_u16_slice(&w_new);
+        let (dir_ctx, dir_info) = winfsp_dl::FileSystem::open(&vfs, &p_old, 0, 0).unwrap();
+        assert_ne!(dir_info.file_attributes & winfsp_dl::FILE_ATTRIBUTE_DIRECTORY, 0);
+        winfsp_dl::FileSystem::rename(&vfs, &dir_ctx, &p_old, &p_new, false)
+            .expect("VeloVfs WebDAV folder rename must fall back to slashless MOVE on Tomcat/Spring servers");
+        winfsp_dl::FileSystem::close(&vfs, dir_ctx);
+
+        assert!(quirky_backend.stat("/Capsules_V2").unwrap().is_dir());
+        let mut buf3 = vec![0u8; b"cstcloud-capsule".len()];
+        let n3 = quirky_backend
+            .read_at("/Capsules_V2/data.bin", 0, &mut buf3)
+            .unwrap();
+        assert_eq!(&buf3[..n3], b"cstcloud-capsule");
+        let moves = store_quirky.lock().unwrap().move_requests.clone();
+        assert_eq!(moves.len(), 2, "expected 1st trailing-slash MOVE + 2nd slashless fallback MOVE");
+        assert!(moves[0].0.ends_with('/'));
+        assert!(!moves[1].0.ends_with('/'));
+    }
+
+    #[test]
+    fn gdrive_folder_rename_bypasses_opendal_trailing_slash_rejection() {
+        use http::{Request, Response};
+        use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
+        use opendal_http_transport_reqwest::ReqwestTransport;
+
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let folder_name = Arc::new(Mutex::new(String::from("Work")));
+        let patch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fn_srv = Arc::clone(&folder_name);
+        let pc_srv = Arc::clone(&patch_count);
+
+        let local_base = server_rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let fn_c = Arc::clone(&fn_srv);
+                    let pc_c = Arc::clone(&pc_srv);
+                    tokio::spawn(async move {
+                        loop {
+                            let Some((method, target, _headers, body)) =
+                                read_http_request(&mut sock).await
+                            else {
+                                break;
+                            };
+                            let (status, reason, json) = if method == "GET"
+                                && target.contains("/files?")
+                            {
+                                let cur_name = fn_c.lock().unwrap().clone();
+                                let decoded_target = decode_mock_dav_path(&target);
+                                if decoded_target.contains(&format!("name = '{cur_name}'")) {
+                                    (
+                                        200,
+                                        "OK",
+                                        format!(
+                                            r#"{{"files":[{{"id":"folder-id-1","name":"{cur_name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+                                        ),
+                                    )
+                                } else {
+                                    (200, "OK", String::from(r#"{"files":[]}"#))
+                                }
+                            } else if method == "GET" && target.contains("/files/folder-id-1") {
+                                let cur_name = fn_c.lock().unwrap().clone();
+                                (
+                                    200,
+                                    "OK",
+                                    format!(
+                                        r#"{{"id":"folder-id-1","name":"{cur_name}","mimeType":"application/vnd.google-apps.folder"}}"#
+                                    ),
+                                )
+                            } else if method == "PATCH" && target.contains("/files/folder-id-1") {
+                                let val: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap_or_default();
+                                let new_name = val
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                *fn_c.lock().unwrap() = new_name.clone();
+                                pc_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                (
+                                    200,
+                                    "OK",
+                                    format!(
+                                        r#"{{"id":"folder-id-1","name":"{new_name}","mimeType":"application/vnd.google-apps.folder"}}"#
+                                    ),
+                                )
+                            } else {
+                                (404, "Not Found", String::from("{}"))
+                            };
+                            let _ = write_http_response(
+                                &mut sock,
+                                status,
+                                reason,
+                                &[("Content-Type", "application/json")],
+                                json.as_bytes(),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        });
+
+        #[derive(Clone)]
+        struct LocalRewriteTransport {
+            inner: ReqwestTransport,
+            local_base: String,
+        }
+
+        impl HttpTransport for LocalRewriteTransport {
+            async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+                let (mut parts, body) = req.into_parts();
+                let pq = parts
+                    .uri
+                    .path_and_query()
+                    .map(|p| p.as_str())
+                    .unwrap_or("/");
+                parts.uri = format!("{}{pq}", self.local_base).parse().unwrap();
+                self.inner.fetch(Request::from_parts(parts, body)).await
+            }
+        }
+
+        ensure_cloud_runtime_initialized();
+        let transport = LocalRewriteTransport {
+            inner: ReqwestTransport::new(reqwest::Client::new()),
+            local_base,
+        };
+        let op = Operator::new(
+            opendal::services::Gdrive::default()
+                .root("/")
+                .access_token("mock-gd-token"),
+        )
+        .unwrap();
+        let ctx = op
+            .base_context()
+            .clone()
+            .with_http_transport(HttpTransporter::new(transport));
+        let backend = CloudBackend::from_operator(op.with_context(ctx), false).unwrap();
+
+        assert!(backend.stat("/Work").unwrap().is_dir());
+        backend
+            .rename("/Work", "/Work_2026", false)
+            .expect("Google Drive folder rename must succeed without OpenDAL IsADirectory error");
+        assert_eq!(patch_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(folder_name.lock().unwrap().as_str(), "Work_2026");
+        assert!(backend.stat("/Work_2026").unwrap().is_dir());
+        assert_eq!(backend.stat("/Work"), Err(BackendError::NotFound));
     }
 }

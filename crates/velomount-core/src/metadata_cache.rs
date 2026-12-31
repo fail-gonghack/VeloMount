@@ -191,7 +191,6 @@ struct CachedEntry {
 
 #[derive(Clone, Debug)]
 struct CachedDirectory {
-    canonical_dir_path: String,
     child_keys: BTreeSet<FoldedKey>,
     expires_at: Instant,
 }
@@ -725,7 +724,6 @@ impl MetadataCache {
             inner.complete_dirs.insert(
                 dir_key.clone(),
                 CachedDirectory {
-                    canonical_dir_path: canonical_dir,
                     child_keys,
                     expires_at: dir_exp,
                 },
@@ -797,7 +795,6 @@ impl MetadataCache {
             inner.complete_dirs.insert(
                 key.clone(),
                 CachedDirectory {
-                    canonical_dir_path: norm.clone(),
                     child_keys: BTreeSet::new(),
                     expires_at: now + self.config.dir_ttl,
                 },
@@ -887,13 +884,16 @@ impl MetadataCache {
                 .map(|(_, l)| l.to_string())
                 .unwrap_or_default();
             let mut drop_stale_file = false;
+            let mut is_dir_entry = false;
             if let Some(entry) = inner.entries.get_mut(&old_key) {
+                is_dir_entry = entry.node.metadata.is_dir();
                 entry.node.canonical_path = new_norm.clone();
                 entry.node.display_name = new_leaf;
                 if let Some(md) = fresh_meta {
+                    is_dir_entry = md.is_dir();
                     entry.node.metadata = md;
                     entry.expires_at = now + self.config.entry_ttl;
-                } else if !entry.node.metadata.is_dir() && invalidate_file_meta_if_unknown {
+                } else if !is_dir_entry && invalidate_file_meta_if_unknown {
                     drop_stale_file = true;
                 } else {
                     entry.expires_at = now + self.config.entry_ttl;
@@ -902,8 +902,14 @@ impl MetadataCache {
             if drop_stale_file {
                 inner.entries.remove(&old_key);
             }
-            if let Some(cdir) = inner.complete_dirs.get_mut(&old_key) {
-                cdir.canonical_dir_path = new_norm;
+            if is_dir_entry || inner.complete_dirs.contains_key(&old_key) {
+                // Invalidate cached descendants so child `canonical_path` values re-populate
+                // with the updated parent casing on case-sensitive remote servers (Linux/WebDAV).
+                let old_prefix = format!("{}/", old_key.0);
+                inner.entries.retain(|k, _| !k.0.starts_with(&old_prefix));
+                inner
+                    .complete_dirs
+                    .retain(|k, _| *k != old_key && !k.0.starts_with(&old_prefix));
             }
             return;
         }
@@ -1214,6 +1220,38 @@ mod tests {
             stats_before + 1,
             "resolve_open_canonical must refresh via single direct stat"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn case_only_directory_rename_invalidates_stale_child_canonical_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_meta_ci_dir_rename_{}",
+            winfsp_dl::now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Alpha")).unwrap();
+        fs::write(tmp.join("Alpha").join("note.txt"), b"hello").unwrap();
+
+        let backend = LocalBackend::new(&tmp, WriteStrategy::DirectRandomWrite).unwrap();
+        let cache = MetadataCache::new(MetadataCacheConfig::default());
+
+        let child = cache.resolve(&backend, "/alpha/note.txt").unwrap();
+        assert_eq!(child.canonical_path, "/Alpha/note.txt");
+
+        // Simulate remote case-only folder rename `/Alpha` -> `/alpha`
+        cache.on_renamed("/Alpha", "/alpha");
+
+        // Parent entry reflects new casing immediately; cached children were cleared so next
+        // listing/resolve repopulates with the new parent prefix instead of stale `/Alpha/note.txt`.
+        let inner = cache.inner.lock().unwrap();
+        let dir_key = FoldedKey::from_norm("/alpha");
+        let child_key = FoldedKey::from_norm("/alpha/note.txt");
+        assert_eq!(inner.entries[&dir_key].node.canonical_path, "/alpha");
+        assert!(!inner.entries.contains_key(&child_key));
+        assert!(!inner.complete_dirs.contains_key(&dir_key));
+        drop(inner);
 
         let _ = fs::remove_dir_all(&tmp);
     }
