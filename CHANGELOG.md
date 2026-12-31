@@ -5,6 +5,26 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [v0.1.10] - 2026-12-31
+
+### Added / 주요 기능 추가
+- **Per-Profile Mount Mode — Network Drive (`WinFsp.Net`) vs. Local Disk (`WinFsp.Disk`) ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - Added a per-profile **Mount Mode** selector right beside the drive letter in Drive Settings (`Network Drive` default vs. `Local Disk`, with hover explanation tooltip and a `[Local Disk]` badge on Dashboard cards), maintaining 100% backward compatibility with existing `profiles.json` files (`#[serde(default)]`).
+  - **Local Disk Mode (`WinFsp.Disk`):** Mounts directly as a fixed local drive (`GetDriveTypeW == DRIVE_FIXED`) under Windows Explorer *"Devices and drives"* without requiring Administrator/UAC privileges — improving compatibility with apps, indexers, and tools that reject `DRIVE_REMOTE` network drives. Preserves custom protocol brand drive icons (`DriveIconGuard`), displays native single-line volume labels via `GetVolumeInfo` (skipping `MountPoints2`), assigns a deterministic unique 32-bit volume serial number per profile (`MountOptions::with_volume_serial_number`) so multiple concurrent local disks never collide, extends negative shell-probe caching (`$RECYCLE.BIN`, `System Volume Information`, `RECYCLER`, `Recycled`), and blocks root creation/moves into Windows OS recycle/system directories (`VeloVfsConfig::block_windows_system_dirs`) so remote clouds and NAS volumes are never polluted with hidden local Recycle Bin folders.
+- **Simplified Chinese (`zh-CN` / `简体中文`) UI Localization & Locale-Aware Native Win11 Fonts ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - Added a complete Simplified Chinese translation (`crates/velomount-app/locales/zh-CN.json`, 625 keys with 100% key/placeholder parity and pixel-verified zero-clipping layout tests across every window and backend).
+  - Automatically detects Simplified Chinese Windows (`LANG_CHINESE` + `SUBLANG_CHINESE_SIMPLIFIED` / `SUBLANG_CHINESE_SINGAPORE`) via `GetUserDefaultUILanguage()`, while preserving English fallback for Traditional Chinese (`zh-TW` / `zh-HK` / `zh-MO`) and allowing instant in-app switching (`Auto / English / 한국어 / 简体中文`).
+  - **Locale-Aware Native UI Typeface & Live Font Switching:** Replaced hardcoded `Malgun Gothic` font creation with runtime `GetGlyphIndicesW` font probing (`Microsoft YaHei UI` for `zh-CN`, `Malgun Gothic` for `ko`, `Segoe UI` for `en`), automatically rebuilding `FluentFonts` and updating child Win32 `EDIT` controls across all open windows on live language switch without restarting.
+- **프로필별 마운트 방식 선택 — 네트워크 드라이브(`WinFsp.Net`) / 로컬 디스크(`WinFsp.Disk`) ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - 드라이브 설정 화면의 드라이브 문자 바로 옆에 **마운트 방식** 드롭다운(`네트워크 드라이브` 기본값 / `로컬 디스크`, 호버 안내 툴팁 및 대시보드 `[로컬 디스크]` 표시)을 추가했습니다. 기존 `profiles.json`과 100% 하위 호환됩니다.
+  - **로컬 디스크 모드(`WinFsp.Disk`):** 관리자(UAC) 권한 없이도 탐색기 *장치 및 드라이브*에 고정 디스크(`DRIVE_FIXED`)로 마운트되어 네트워크 드라이브를 거부하는 앱·도구 호환성을 높입니다. 프로토콜별 드라이브 아이콘 유지, `GetVolumeInfo` 기반 깔끔한 볼륨 이름 표시(`MountPoints2` 생략), 프로필별 결정적 고유 볼륨 시리얼 번호 부여, 로컬 디스크 OS 프로브(`$RECYCLE.BIN`, `System Volume Information`, `RECYCLER`, `Recycled`) 네거티브 캐시 및 원격 클라우드/NAS 오염 방지를 위한 시스템 폴더 생성·이동 차단을 함께 적용했습니다.
+- **중국어 간체 (`zh-CN` / `简体中文`) UI 번역 및 로캘별 네이티브 Win11 폰트 자동 적용 ([#8](https://github.com/fail-gonghack/VeloMount/issues/8)):**
+  - 전체 625개 키의 중국어 간체 UI 번역(`crates/velomount-app/locales/zh-CN.json`)을 추가하고, 모든 키·플레이스홀더 일치 및 전 화면 픽셀 단위 텍스트 클리핑 0건 검증을 완료했습니다.
+  - 중국어 간체 Windows(`zh-CN` / `zh-SG`)를 자동 감지하며(번체 `zh-TW`/`zh-HK`/`zh-MO`는 영어 기본 폴백), 대시보드 하단에서 재시작 없이 즉시 언어를 전환할 수 있습니다.
+  - 기존 `"Malgun Gothic"` 고정 폰트를 `GetGlyphIndicesW` 기반 로캘별 네이티브 Win11 폰트 자동 선택(`zh-CN` → `Microsoft YaHei UI`, `ko` → `Malgun Gothic`, `en` → `Segoe UI`)으로 개선하고, 실시간 언어 전환 시 열려 있는 모든 창과 입력칸 폰트를 즉시 교체하도록 고도화했습니다.
+
+---
+
 ## [v0.1.9] - 2026-12-31
 
 ### Bug Fixes / 버그 수정
