@@ -780,6 +780,8 @@ fn gdiplus() -> Option<&'static GdiPlusApi> {
 // ─── Typography & Verified `Segoe Fluent Icons` Set ──────────────────────────
 
 pub struct FluentFonts {
+    /// Active UI locale code (`"en"`, `"ko"`, `"zh-CN"`, ...) for which these font handles were built.
+    pub locale: &'static str,
     pub hero: isize,
     pub section: isize,
     pub body: isize,
@@ -794,6 +796,10 @@ pub struct FluentFonts {
 
 impl FluentFonts {
     pub fn new(dpi: u32) -> Self {
+        Self::new_for_locale(dpi, crate::i18n::current_locale_code())
+    }
+
+    pub fn new_for_locale(dpi: u32, locale: &'static str) -> Self {
         let icon_family = detect_system_icon_font_family();
         let (icon_sm, icon_md, icon_lg) = match icon_family {
             Some(face) => (
@@ -803,16 +809,30 @@ impl FluentFonts {
             ),
             None => (0, 0, 0),
         };
+        let ui_face = resolve_ui_font_family(locale);
         Self {
-            hero: make_named_font("Malgun Gothic", 13, 600, dpi),
-            section: make_named_font("Malgun Gothic", 10, 600, dpi),
-            body: make_named_font("Malgun Gothic", 9, 400, dpi),
-            body_bold: make_named_font("Malgun Gothic", 9, 600, dpi),
-            caption: make_named_font("Malgun Gothic", 8, 400, dpi),
-            caption_bold: make_named_font("Malgun Gothic", 8, 600, dpi),
+            locale,
+            hero: make_named_font(ui_face, 13, 600, dpi),
+            section: make_named_font(ui_face, 10, 600, dpi),
+            body: make_named_font(ui_face, 9, 400, dpi),
+            body_bold: make_named_font(ui_face, 9, 600, dpi),
+            caption: make_named_font(ui_face, 8, 400, dpi),
+            caption_bold: make_named_font(ui_face, 8, 600, dpi),
             icon_sm,
             icon_md,
             icon_lg,
+        }
+    }
+
+    /// Rebuilds the font handles in-place if the active UI locale has changed since creation.
+    /// Returns `true` when rebuilt so callers can re-apply `WM_SETFONT` to child Win32 `EDIT` controls.
+    pub fn refresh_if_locale_changed(&mut self, dpi: u32) -> bool {
+        let cur = crate::i18n::current_locale_code();
+        if self.locale != cur {
+            *self = Self::new_for_locale(dpi, cur);
+            true
+        } else {
+            false
         }
     }
 }
@@ -840,6 +860,78 @@ impl Drop for FluentFonts {
 }
 
 static ICON_FONT_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+static UI_FONT_ZH_CN: OnceLock<&'static str> = OnceLock::new();
+static UI_FONT_KO: OnceLock<&'static str> = OnceLock::new();
+static UI_FONT_DEFAULT: OnceLock<&'static str> = OnceLock::new();
+
+/// Probes candidate Windows font families with `GetGlyphIndicesW(..., GGI_MARK_NONEXISTING_GLYPHS)`
+/// and returns the first installed typeface containing all `probe_glyphs`.
+fn probe_font_family_with_glyphs(
+    candidates: &[&'static str],
+    probe_glyphs: &[u16; 4],
+    fallback: &'static str,
+) -> &'static str {
+    unsafe {
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 {
+            return fallback;
+        }
+        let mut found = fallback;
+        for &candidate in candidates {
+            let f = make_named_font(candidate, 9, 400, 96);
+            if f != 0 {
+                let prev = SelectObject(dc, f);
+                let mut gi: [u16; 4] = [0xFFFF; 4];
+                let n = GetGlyphIndicesW(dc, probe_glyphs.as_ptr(), 4, gi.as_mut_ptr(), 1);
+                SelectObject(dc, prev);
+                DeleteObject(f);
+                if n == 4 && gi.iter().all(|&g| g != 0xFFFF && g != 0) {
+                    found = candidate;
+                    break;
+                }
+            }
+        }
+        DeleteDC(dc);
+        found
+    }
+}
+
+/// Returns the best native Windows 10/11 ClearType UI font family for `locale`.
+/// - `zh-CN` → `Microsoft YaHei UI` (fallback `Microsoft YaHei` → `SimSun` → `Segoe UI`)
+/// - `ko` → `Malgun Gothic` (fallback `Segoe UI`)
+/// - `en` / others → `Segoe UI` (fallback `Malgun Gothic` → `Microsoft YaHei UI`)
+pub fn resolve_ui_font_family(locale: &str) -> &'static str {
+    match locale {
+        "zh-CN" => UI_FONT_ZH_CN.get_or_init(|| {
+            // Probe Simplified-only characters (`简`, `体`, `设`, `驱`) so non-SC fonts never falsely match.
+            probe_font_family_with_glyphs(
+                &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"],
+                &[0x7B80, 0x4F53, 0x8BBE, 0x9A71],
+                "Microsoft YaHei UI",
+            )
+        }),
+        "ko" => UI_FONT_KO.get_or_init(|| {
+            // Probe Hangul syllables (`가`, `나`, `한`, `글`).
+            probe_font_family_with_glyphs(
+                &["Malgun Gothic", "Segoe UI"],
+                &[0xAC00, 0xB098, 0xD55C, 0xAE00],
+                "Malgun Gothic",
+            )
+        }),
+        _ => UI_FONT_DEFAULT.get_or_init(|| {
+            probe_font_family_with_glyphs(
+                &["Segoe UI", "Malgun Gothic", "Microsoft YaHei UI"],
+                &['A' as u16, 'g' as u16, 'W' as u16, '0' as u16],
+                "Segoe UI",
+            )
+        }),
+    }
+}
+
+/// Returns the native UI font family matching the currently active UI locale.
+pub fn active_ui_font_family() -> &'static str {
+    resolve_ui_font_family(crate::i18n::current_locale_code())
+}
 
 /// Probes `Segoe Fluent Icons` (Windows 11) and `Segoe MDL2 Assets` (Windows 10/11)
 /// using `GetGlyphIndicesW(..., GGI_MARK_NONEXISTING_GLYPHS)` so we never render missing `□` boxes.

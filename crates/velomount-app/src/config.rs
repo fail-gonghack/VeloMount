@@ -223,6 +223,18 @@ pub const fn clamp_auto_mount_delay_secs(secs: u16) -> u16 {
     }
 }
 
+/// Windows WinFsp volume presentation mode for a mounted drive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveMountMode {
+    /// Network drive (`WinFsp.Net`, `DRIVE_REMOTE`) shown under Network Locations in Explorer.
+    /// Recommended default: minimizes Explorer, Defender, and Search Indexer background probes.
+    #[default]
+    Network,
+    /// Local fixed disk (`WinFsp.Disk`, `DRIVE_FIXED`) shown under Devices and Drives in Explorer.
+    /// Improves compatibility with applications and tools that reject remote/network drives.
+    LocalDisk,
+}
+
 /// Persisted remote drive profile.
 ///
 /// Plaintext passwords/passphrases are NEVER serialized; only `encrypted_secret_hex`
@@ -234,6 +246,9 @@ pub struct DriveProfile {
     pub backend_kind: ProfileBackendKind,
     /// `"*"` for automatic drive letter assignment, or `"X:"` .. `"Z:"`.
     pub drive_letter: String,
+    /// Whether this drive mounts as a Network Drive (`WinFsp.Net`) or Local Disk (`WinFsp.Disk`).
+    #[serde(default)]
+    pub mount_mode: DriveMountMode,
     pub volume_label: String,
     pub auto_mount: bool,
     /// Optional startup delay in seconds before background auto-mount (`0` = immediate, `0..=300`).
@@ -372,6 +387,7 @@ impl Default for DriveProfile {
             name: String::from(crate::i18n::t("common.default_drive_name")),
             backend_kind: ProfileBackendKind::Sftp,
             drive_letter: String::from("*"),
+            mount_mode: DriveMountMode::Network,
             volume_label: String::new(),
             auto_mount: false,
             auto_mount_delay_secs: 0,
@@ -1322,6 +1338,35 @@ mod tests {
             clamped.settings_window_height_logical,
             Some(MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL)
         );
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mount_mode_defaults_to_network_for_legacy_profiles_and_round_trips_local_disk() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_mount_mode_{}.json",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+
+        let mut prof = DriveProfile::default();
+        assert_eq!(prof.mount_mode, DriveMountMode::Network);
+
+        // Strip `mount_mode` to verify legacy profiles.json deserializes cleanly as Network
+        let mut val = serde_json::to_value(&prof).unwrap();
+        val.as_object_mut().unwrap().remove("mount_mode");
+        let legacy: DriveProfile = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.mount_mode, DriveMountMode::Network);
+
+        // Persist LocalDisk and verify full round-trip
+        prof.mount_mode = DriveMountMode::LocalDisk;
+        let cfg = AppConfig {
+            profiles: vec![prof],
+            ..AppConfig::default()
+        };
+        cfg.save_to(&tmp).unwrap();
+        let reloaded = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(reloaded.profiles[0].mount_mode, DriveMountMode::LocalDisk);
 
         let _ = fs::remove_file(&tmp);
     }

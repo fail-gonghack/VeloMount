@@ -28,8 +28,8 @@ use crate::file_lock::{
     LockAcquireOutcome, LockSnapshotEntry,
 };
 use crate::metadata_cache::{
-    is_app_lock_rel_path, join_rel_path, normalize_fsp_path, MetadataCache, MetadataCacheConfig,
-    ResolvedNode,
+    is_app_lock_rel_path, is_windows_local_system_dir_path, join_rel_path, normalize_fsp_path,
+    MetadataCache, MetadataCacheConfig, ResolvedNode,
 };
 use crate::staging::{ActiveUploadProgress, StagingConfig, StagingManager};
 
@@ -86,6 +86,11 @@ pub struct VeloVfsConfig {
     pub volume_label: String,
     /// Mount volume strictly read-only, rejecting all mutating callbacks with `STATUS_MEDIA_WRITE_PROTECTED`.
     pub read_only: bool,
+    /// When `true` (used for `WinFsp.Disk` local-disk mounts), rejects creation or rename
+    /// into root-level Windows OS metadata directories (`$RECYCLE.BIN`, `System Volume Information`,
+    /// `RECYCLER`, `Recycled`) with `STATUS_ACCESS_DENIED` so Explorer does not pollute remote
+    /// clouds/NAS volumes with hidden local Recycle Bin / indexing directories.
+    pub block_windows_system_dirs: bool,
     /// Maximum concurrent remote chunk reads (Explorer thumbnail storm throttle; default: 8).
     pub max_concurrent_reads: usize,
     pub metadata_cache: MetadataCacheConfig,
@@ -100,6 +105,7 @@ impl Default for VeloVfsConfig {
         Self {
             volume_label: String::from("VeloDrive"),
             read_only: false,
+            block_windows_system_dirs: false,
             max_concurrent_reads: 8,
             metadata_cache: MetadataCacheConfig::default(),
             chunk_cache: ChunkCacheConfig::default(),
@@ -282,6 +288,7 @@ impl VfsHandle {
 pub struct VeloVfs<B: StorageBackend> {
     backend: Arc<B>,
     read_only: bool,
+    block_windows_system_dirs: bool,
     volume_label: Mutex<String>,
     read_semaphore: Arc<IoSemaphore>,
     meta_cache: Arc<MetadataCache>,
@@ -300,6 +307,7 @@ pub struct VeloVfs<B: StorageBackend> {
 impl<B: StorageBackend> VeloVfs<B> {
     pub fn new(backend: Arc<B>, config: VeloVfsConfig) -> std::io::Result<Self> {
         let read_only = config.read_only;
+        let block_windows_system_dirs = config.block_windows_system_dirs;
         let read_semaphore = Arc::new(IoSemaphore::new(config.max_concurrent_reads));
         let meta_cache = Arc::new(MetadataCache::new(config.metadata_cache));
         let chunk_cache = Arc::new(ChunkCache::new(
@@ -353,6 +361,7 @@ impl<B: StorageBackend> VeloVfs<B> {
         Ok(Self {
             backend,
             read_only,
+            block_windows_system_dirs,
             volume_label: Mutex::new(config.volume_label),
             read_semaphore,
             meta_cache,
@@ -766,6 +775,9 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         }
 
         let norm = normalize_fsp_path(path).map_err(|e| e.to_ntstatus())?;
+        if self.block_windows_system_dirs && is_windows_local_system_dir_path(&norm) {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
         if self.resolve_node(&norm).is_ok() {
             return Err(NtStatus::OBJECT_NAME_COLLISION);
         }
@@ -1572,6 +1584,9 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
 
         let old_norm = normalize_fsp_path(old_path).map_err(|e| e.to_ntstatus())?;
         let new_norm = normalize_fsp_path(new_path).map_err(|e| e.to_ntstatus())?;
+        if self.block_windows_system_dirs && is_windows_local_system_dir_path(&new_norm) {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
 
         let src_node = self
             .resolve_node(&old_norm)
@@ -2953,5 +2968,78 @@ mod tests {
             assert_eq!(remote_files.len(), 1);
             assert_eq!(remote_files.get("/a.bin").unwrap().0, v2);
         }
+    }
+
+    #[test]
+    fn local_disk_mode_blocks_windows_system_dir_creation_and_recycle_bin_moves() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_sysdir_guard_{}",
+            now_filetime()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let backend = Arc::new(
+            crate::backend::LocalBackend::new(&tmp, WriteStrategy::DirectRandomWrite).unwrap(),
+        );
+        let vfs = VeloVfs::new(
+            backend,
+            VeloVfsConfig {
+                block_windows_system_dirs: true,
+                ..VeloVfsConfig::default()
+            },
+        )
+        .unwrap();
+
+        for blocked in [
+            r"\$RECYCLE.BIN",
+            r"\$Recycle.Bin\S-1-5-21",
+            r"\System Volume Information",
+            r"\System Volume Information\WPSettings.dat",
+            r"\RECYCLER",
+            r"\Recycled",
+        ] {
+            let w = wide_path(blocked);
+            let p = FspPath::from_u16_slice(&w);
+            let err = vfs
+                .create(
+                    &p,
+                    CreateRequest {
+                        create_options: FILE_DIRECTORY_FILE,
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                        security_descriptor: None,
+                        allocation_size: 0,
+                        granted_access: ACCESS_FILE_WRITE_DATA,
+                    },
+                )
+                .err()
+                .expect("system dir creation must be rejected");
+            assert_eq!(err, NtStatus::ACCESS_DENIED, "path={blocked}");
+        }
+
+        // Normal file creation succeeds, while moving it into \$RECYCLE.BIN is rejected cleanly
+        let w_ok = wide_path(r"\report.txt");
+        let p_ok = FspPath::from_u16_slice(&w_ok);
+        let (ctx, _) = vfs
+            .create(
+                &p_ok,
+                CreateRequest {
+                    create_options: FILE_NON_DIRECTORY_FILE,
+                    file_attributes: FILE_ATTRIBUTE_ARCHIVE,
+                    security_descriptor: None,
+                    allocation_size: 0,
+                    granted_access: ACCESS_FILE_READ_DATA | ACCESS_FILE_WRITE_DATA,
+                },
+            )
+            .unwrap();
+        let w_trash = wide_path(r"\$RECYCLE.BIN\$R12345.txt");
+        let p_trash = FspPath::from_u16_slice(&w_trash);
+        let rename_err = vfs.rename(&ctx, &p_ok, &p_trash, true).unwrap_err();
+        assert_eq!(rename_err, NtStatus::ACCESS_DENIED);
+        vfs.cleanup(&ctx, None, CleanupFlags::NONE);
+        vfs.close(ctx);
+
+        assert!(!tmp.join("$RECYCLE.BIN").exists());
+        assert!(!tmp.join("System Volume Information").exists());
+        assert!(tmp.join("report.txt").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

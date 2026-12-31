@@ -129,6 +129,11 @@ impl MountOptions {
         self.dispatcher_threads = threads;
         self
     }
+
+    pub fn with_volume_serial_number(mut self, serial: u32) -> Self {
+        self.volume_serial_number = serial;
+        self
+    }
 }
 
 /// Errors produced when creating, mounting, or starting a `FileSystemHost`.

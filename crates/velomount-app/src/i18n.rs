@@ -40,6 +40,11 @@ pub const SUPPORTED_LOCALES: &[LocaleMeta] = &[
         native_name: "한국어",
         raw_json: include_str!("../locales/ko.json"),
     },
+    LocaleMeta {
+        code: "zh-CN",
+        native_name: "简体中文",
+        raw_json: include_str!("../locales/zh-CN.json"),
+    },
 ];
 
 type CatalogMap = HashMap<&'static str, HashMap<String, String>>;
@@ -76,14 +81,24 @@ fn active_state() -> &'static RwLock<ActiveLang> {
     })
 }
 
+/// Maps a Win32 `LANGID` (`GetUserDefaultUILanguage`) to the best matching compiled-in locale code.
+///
+/// Only Simplified Chinese (`SUBLANG_CHINESE_SIMPLIFIED` 0x02 / `SUBLANG_CHINESE_SINGAPORE` 0x04)
+/// maps to `"zh-CN"`; Traditional Chinese locales (`zh-TW` / `zh-HK` / `zh-MO`) fall back to `"en"`.
+pub(crate) fn locale_code_for_win32_lang_id(lang_id: u16) -> &'static str {
+    let primary = lang_id & 0x03FF;
+    let sub = (lang_id >> 10) & 0x3F;
+    match primary {
+        0x12 => "ko", // LANG_KOREAN
+        0x04 if matches!(sub, 0x02 | 0x04) => "zh-CN", // LANG_CHINESE (Simplified PRC / Singapore)
+        _ => FALLBACK_LOCALE,
+    }
+}
+
 /// Detects the best matching compiled-in locale code from the current Windows user's UI language.
 pub fn detect_system_locale_code() -> &'static str {
     let lang_id = unsafe { GetUserDefaultUILanguage() };
-    let primary = lang_id & 0x03FF;
-    match primary {
-        0x12 => "ko", // LANG_KOREAN
-        _ => FALLBACK_LOCALE,
-    }
+    locale_code_for_win32_lang_id(lang_id)
 }
 
 /// Normalizes a persisted language preference (`"auto"` or a known locale code; unknown falls back to `"auto"`).
@@ -286,10 +301,29 @@ mod tests {
             "VeloMount (활성 마운트: 3개)"
         );
 
+        assert_eq!(set_language_preference("zh-CN"), "zh-CN");
+        assert_eq!(t("dash.add_drive"), "添加驱动器");
+        assert_eq!(
+            tf("tray.menu.header", &[("count", "3")]),
+            "VeloMount（已挂载：3 个）"
+        );
+
         // Missing key safely falls back to key name without panicking
         assert_eq!(t("nonexistent.demo.key"), "nonexistent.demo.key");
 
         // Restore previous preference
         set_language_preference(&prev);
+    }
+
+    #[test]
+    fn win32_lang_id_auto_detection_distinguishes_simplified_and_traditional_chinese() {
+        assert_eq!(locale_code_for_win32_lang_id(0x0412), "ko"); // ko-KR
+        assert_eq!(locale_code_for_win32_lang_id(0x0804), "zh-CN"); // zh-CN (PRC)
+        assert_eq!(locale_code_for_win32_lang_id(0x1004), "zh-CN"); // zh-SG (Singapore)
+        assert_eq!(locale_code_for_win32_lang_id(0x0404), "en"); // zh-TW -> English fallback
+        assert_eq!(locale_code_for_win32_lang_id(0x0C04), "en"); // zh-HK -> English fallback
+        assert_eq!(locale_code_for_win32_lang_id(0x1404), "en"); // zh-MO -> English fallback
+        assert_eq!(locale_code_for_win32_lang_id(0x0409), "en"); // en-US
+        assert_eq!(locale_code_for_win32_lang_id(0x0411), "en"); // ja-JP
     }
 }

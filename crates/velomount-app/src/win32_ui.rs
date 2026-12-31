@@ -606,6 +606,9 @@ const _: () = {
 
 // ─── External Win32 Libraries ────────────────────────────────────────────────
 
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
@@ -620,6 +623,7 @@ extern "system" {
     ) -> isize;
     pub fn CloseHandle(h_object: isize) -> i32;
     pub fn GetLogicalDrives() -> u32;
+    pub fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
     pub fn GetUserDefaultUILanguage() -> u16;
     pub fn CreateActCtxW(p_act_ctx: *const ACTCTXW) -> isize;
     pub fn ActivateActCtx(h_act_ctx: isize, lp_cookie: *mut usize) -> i32;
@@ -1209,11 +1213,12 @@ pub fn unscale_dpi(px: i32, dpi: u32) -> i32 {
     }
 }
 
-/// Creates a crisp ClearType UI font (`Malgun Gothic` / `Segoe UI`) scaled to `dpi`.
+/// Creates a crisp ClearType UI font matching the active locale (`Segoe UI` / `Malgun Gothic` /
+/// `Microsoft YaHei UI`) scaled to `dpi`.
 pub fn create_ui_font(point_size: i32, bold: bool, dpi: u32) -> isize {
     let height = -((point_size as i64 * dpi as i64 + 36) / 72) as i32;
     let weight = if bold { 600 } else { 400 };
-    let face = to_wide("Malgun Gothic");
+    let face = to_wide(crate::fluent_ui::active_ui_font_family());
     unsafe {
         CreateFontW(
             height,

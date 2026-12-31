@@ -36,7 +36,7 @@ use about_wnd::{
 use activity_log::{
     activity_log_window_hwnd, close_activity_log_if_open, show_activity_log_window,
 };
-use config::{AppConfig, DriveProfile, NotificationMode, ProfileBackendKind};
+use config::{AppConfig, DriveMountMode, DriveProfile, NotificationMode, ProfileBackendKind};
 use disk_cache_wnd::{
     close_disk_cache_wnd_if_open, disk_cache_window_hwnd, show_disk_cache_window,
 };
@@ -46,8 +46,8 @@ use tray::{TrayHost, TRAY_HOST_CLASS_NAME};
 use win32_ui::{
     current_working_set_mib, ensure_startup_minimized_flag, get_control_text,
     init_modern_visual_styles_and_dpi, to_wide, CloseHandle, CreateMutexW, DispatchMessageW,
-    FindWindowW, GetLastError, PeekMessageW, PostMessageW, TranslateMessage, ERROR_ALREADY_EXISTS,
-    MSG, WM_APP_SHOW_SETTINGS, WM_CLOSE, WM_QUIT,
+    FindWindowW, GetDriveTypeW, GetLastError, PeekMessageW, PostMessageW, TranslateMessage,
+    DRIVE_FIXED, DRIVE_REMOTE, ERROR_ALREADY_EXISTS, MSG, WM_APP_SHOW_SETTINGS, WM_CLOSE, WM_QUIT,
 };
 
 fn pump_pending_messages() {
@@ -142,8 +142,17 @@ fn run_self_test() -> Result<(), String> {
         ..DriveProfile::default()
     };
 
+    let disk_prof = DriveProfile {
+        id: String::from("tray-e2e-local-disk"),
+        name: String::from("로컬 디스크 모드 테스트"),
+        backend_kind: ProfileBackendKind::LocalFolder,
+        mount_mode: DriveMountMode::LocalDisk,
+        local_backing_path: backing_dir.to_string_lossy().into_owned(),
+        ..DriveProfile::default()
+    };
+
     let manager = MountManager::new_in_memory(AppConfig {
-        profiles: vec![live_prof.clone(), ro_prof.clone()],
+        profiles: vec![live_prof.clone(), ro_prof.clone(), disk_prof.clone()],
         notifications_enabled: true,
         notification_mode: Some(NotificationMode::All),
         ..AppConfig::default()
@@ -193,6 +202,14 @@ fn run_self_test() -> Result<(), String> {
         assert!(conn_en.dialog_body.contains("Connected!"));
         assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
 
+        i18n::set_language_preference("zh-CN");
+        about_wnd::refresh_about_if_open();
+        settings_wnd::refresh_settings_if_open();
+        pump_pending_messages();
+        let conn_zh = test_profile_connection(&live_prof)?;
+        assert!(conn_zh.dialog_body.contains("连接成功！"));
+        assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
+
         i18n::set_language_preference("ko");
         about_wnd::refresh_about_if_open();
         settings_wnd::refresh_settings_if_open();
@@ -203,6 +220,12 @@ fn run_self_test() -> Result<(), String> {
 
         let drive = manager.mount_blocking(&live_prof.id)?;
         pump_pending_messages();
+        let net_root_w = to_wide(&format!("{drive}\\"));
+        let net_dtype = unsafe { GetDriveTypeW(net_root_w.as_ptr()) };
+        assert_eq!(
+            net_dtype, DRIVE_REMOTE,
+            "Network mount mode must present as DRIVE_REMOTE (4), got {net_dtype}"
+        );
         let mounted_root = PathBuf::from(format!("{drive}\\"));
         let txt = fs::read_to_string(mounted_root.join("TrayHello.txt")).map_err(|e| e.to_string())?;
         assert_eq!(txt, "Mounted from VeloMount Tray!");
@@ -283,12 +306,44 @@ fn run_self_test() -> Result<(), String> {
             "read-only mount must reject file deletion"
         );
         println!(
-            "[6/7] Mounted Read-Only drive '{ro_drive}\\' and verified reads succeed while writes & deletes are blocked"
+            "[6/8] Mounted Read-Only drive '{ro_drive}\\' and verified reads succeed while writes & deletes are blocked"
+        );
+
+        // 7. Mount the third LocalDisk (`WinFsp.Disk`) profile and verify DRIVE_FIXED + I/O + $RECYCLE.BIN guard!
+        let disk_drive = manager.mount_blocking(&disk_prof.id)?;
+        let disk_root_str = format!("{disk_drive}\\");
+        let disk_root_w = to_wide(&disk_root_str);
+        let disk_dtype = unsafe { GetDriveTypeW(disk_root_w.as_ptr()) };
+        assert_eq!(
+            disk_dtype, DRIVE_FIXED,
+            "LocalDisk mount mode must present as DRIVE_FIXED (3), got {disk_dtype}"
+        );
+        let disk_root = PathBuf::from(&disk_root_str);
+        assert_eq!(
+            fs::read_to_string(disk_root.join("TrayHello.txt")).map_err(|e| e.to_string())?,
+            "Mounted from VeloMount Tray!"
+        );
+        fs::write(disk_root.join("LocalDiskWrite.txt"), b"WinFsp.Disk OK!")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            fs::read_to_string(disk_root.join("LocalDiskWrite.txt")).map_err(|e| e.to_string())?,
+            "WinFsp.Disk OK!"
+        );
+        assert!(
+            fs::create_dir(disk_root.join("$RECYCLE.BIN")).is_err(),
+            "LocalDisk mount must block creating /$RECYCLE.BIN on remote storage"
+        );
+        assert!(
+            fs::create_dir(disk_root.join("System Volume Information")).is_err(),
+            "LocalDisk mount must block creating /System Volume Information on remote storage"
+        );
+        println!(
+            "[7/8] Mounted LocalDisk drive '{disk_drive}\\' (DRIVE_FIXED), verified R/W and blocked $RECYCLE.BIN / System Volume Information"
         );
         Ok(())
     })();
 
-    // 6. Clean shutdown (flushes staged write to backing_dir, unmounts drive, deletes tray icon)
+    // 8. Clean shutdown (flushes staged write to backing_dir, unmounts drive, deletes tray icon)
     tray.shutdown(true);
     pump_pending_messages();
 
@@ -296,7 +351,7 @@ fn run_self_test() -> Result<(), String> {
         let flushed = fs::read_to_string(backing_dir.join("WrittenWhileGuiClosed.txt"))
             .map_err(|e| e.to_string())?;
         assert_eq!(flushed, "Background tray engine still active!");
-        println!("[7/7] Flushed staged writes, unmounted all drives, and removed tray icon cleanly!");
+        println!("[8/8] Flushed staged writes, unmounted all drives, and removed tray icon cleanly!");
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);

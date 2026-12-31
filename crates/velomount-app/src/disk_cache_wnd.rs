@@ -141,6 +141,19 @@ pub fn close_disk_cache_wnd_if_open() {
 pub fn refresh_disk_cache_wnd_if_open() {
     let h = disk_cache_window_hwnd();
     if h != 0 {
+        let ptr = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } as *mut DiskCacheWndState;
+        if !ptr.is_null() {
+            let st = unsafe { &mut *ptr };
+            if st.fonts.refresh_if_locale_changed(st.dpi) {
+                for eh in [st.ed_dir, st.ed_max_gib, st.ed_min_free] {
+                    if eh != 0 {
+                        unsafe {
+                            SendMessageW(eh, WM_SETFONT, st.fonts.body as usize, 1);
+                        }
+                    }
+                }
+            }
+        }
         let title_w = to_wide(t("dcache.title"));
         unsafe {
             SetWindowTextW(h, title_w.as_ptr());

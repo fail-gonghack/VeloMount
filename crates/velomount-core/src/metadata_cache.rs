@@ -121,6 +121,28 @@ pub fn is_shell_probe_name(leaf_name: &str) -> bool {
         || leaf_name.eq_ignore_ascii_case("folder.gif")
         || leaf_name.eq_ignore_ascii_case("albumartsmall.jpg")
         || leaf_name.eq_ignore_ascii_case(".ds_store")
+        || is_windows_local_system_dir_name(leaf_name)
+}
+
+/// Returns `true` if `name` is a Windows fixed-disk OS metadata directory name
+/// (`$RECYCLE.BIN`, `System Volume Information`, `RECYCLER`, `Recycled`).
+#[inline]
+pub fn is_windows_local_system_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("$recycle.bin")
+        || name.eq_ignore_ascii_case("system volume information")
+        || name.eq_ignore_ascii_case("recycler")
+        || name.eq_ignore_ascii_case("recycled")
+}
+
+/// Returns `true` if a normalized relative path (`"/..."`) targets a Windows fixed-disk
+/// OS system directory at volume root (e.g. `"/$RECYCLE.BIN"` or `"/System Volume Information/..."`).
+pub fn is_windows_local_system_dir_path(norm_path: &str) -> bool {
+    let trimmed = norm_path.trim_start_matches('/');
+    let first = match trimmed.find('/') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    !first.is_empty() && is_windows_local_system_dir_name(first)
 }
 
 #[inline]

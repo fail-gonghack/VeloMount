@@ -104,6 +104,11 @@ pub fn close_activity_log_if_open() {
 pub fn refresh_activity_log_if_open() {
     let h = activity_log_window_hwnd();
     if h != 0 {
+        let ptr = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } as *mut ActivityLogState;
+        if !ptr.is_null() {
+            let st = unsafe { &mut *ptr };
+            st.fonts.refresh_if_locale_changed(st.dpi);
+        }
         let title_w = to_wide(t("alog.title"));
         unsafe {
             SetWindowTextW(h, title_w.as_ptr());

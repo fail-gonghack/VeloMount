@@ -35,8 +35,8 @@ use crate::config::{
     clamp_auto_mount_delay_secs, default_disk_cache_dir, default_known_hosts_path,
     default_known_tls_certs_path, export_profiles_to_json_file, import_profiles_from_json_file,
     profile_staging_dir, sanitize_settings_window_height, AppConfig, DiskCacheAppConfig,
-    DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind,
-    TlsTrustKind,
+    DriveMountMode, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
+    ProfileBackendKind, SftpAuthKind, TlsTrustKind,
 };
 use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
 use crate::drive_icon::{
@@ -795,16 +795,37 @@ pub(crate) fn dispatcher_threads_for_mount(
     }
 }
 
+/// Computes a deterministic non-zero 32-bit volume serial number from `profile_id`
+/// so multiple concurrent `WinFsp.Disk` local-disk mounts never share the same volume serial
+/// in Windows Explorer, Search, or backup tools.
+pub(crate) fn volume_serial_for_profile(profile_id: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in profile_id.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 {
+        0x5645_4C4F // "VELO"
+    } else {
+        hash
+    }
+}
+
 fn make_mount_options(
+    prof: &DriveProfile,
     share_tag: &str,
     fs_name: &str,
     read_only: bool,
     dispatcher_threads: u32,
 ) -> MountOptions {
-    MountOptions::network(current_user_unc_server(), share_tag)
-        .with_file_system_name(fs_name)
+    let base = match prof.mount_mode {
+        DriveMountMode::Network => MountOptions::network(current_user_unc_server(), share_tag),
+        DriveMountMode::LocalDisk => MountOptions::disk(),
+    };
+    base.with_file_system_name(fs_name)
         .with_read_only(read_only)
         .with_dispatcher_threads(dispatcher_threads)
+        .with_volume_serial_number(volume_serial_for_profile(&prof.id))
 }
 
 /// Polymorphic live mount guard erasing the concrete `StorageBackend` type.
@@ -2990,6 +3011,7 @@ fn build_and_mount_profile(
     let vfs_cfg = VeloVfsConfig {
         volume_label: clean_label.clone(),
         read_only: effective_read_only,
+        block_windows_system_dirs: prof.mount_mode == DriveMountMode::LocalDisk,
         max_concurrent_reads: effective_concurrent_reads,
         chunk_cache: ChunkCacheConfig {
             chunk_size: chunk_bytes,
@@ -3037,7 +3059,10 @@ fn build_and_mount_profile(
         prof.remote_root.trim()
     };
     let drive_icon_index = apply_drive_icon.then(|| icon_index_for_profile(prof));
-    let explorer_label = apply_drive_icon.then_some((share_tag_override, clean_label.as_str()));
+    // `MountPoints2\_LabelFromReg` is only used for `WinFsp.Net` UNC drives; `WinFsp.Disk`
+    // local disks natively display `VeloVfsConfig::volume_label` via `GetVolumeInfo`.
+    let explorer_label = (apply_drive_icon && prof.mount_mode == DriveMountMode::Network)
+        .then_some((share_tag_override, clean_label.as_str()));
 
     match prof.backend_kind {
         ProfileBackendKind::OneDrive => {
@@ -3053,7 +3078,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloOneDrive", prof.read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloOneDrive", prof.read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3073,7 +3098,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloDropbox", prof.read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloDropbox", prof.read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3094,7 +3119,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, spec.fs_name, prof.read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, spec.fs_name, prof.read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3121,7 +3146,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloFS", prof.read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloFS", prof.read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3140,7 +3165,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloFTP", effective_read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloFTP", effective_read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3159,7 +3184,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloSMB", effective_read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloSMB", effective_read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3178,7 +3203,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloNFS", effective_read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloNFS", effective_read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3198,7 +3223,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloHTTP", true, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloHTTP", true, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -3217,7 +3242,7 @@ fn build_and_mount_profile(
             })?;
             mount_vfs_host(
                 vfs,
-                make_mount_options(share_tag_override, "VeloSFTP", prof.read_only, dispatcher_threads),
+                make_mount_options(prof, share_tag_override, "VeloSFTP", prof.read_only, dispatcher_threads),
                 mp_arg,
                 drive_icon_index,
                 explorer_label,
@@ -5091,5 +5116,49 @@ mod tests {
         assert_eq!(snap2.len(), 1);
         release.wait();
         assert_eq!(t2.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn make_mount_options_respects_profile_mount_mode_and_unique_serial() {
+        let net_prof = DriveProfile {
+            id: String::from("prof-net-1"),
+            mount_mode: DriveMountMode::Network,
+            ..DriveProfile::default()
+        };
+        let disk_prof_a = DriveProfile {
+            id: String::from("prof-disk-a"),
+            mount_mode: DriveMountMode::LocalDisk,
+            ..DriveProfile::default()
+        };
+        let disk_prof_b = DriveProfile {
+            id: String::from("prof-disk-b"),
+            mount_mode: DriveMountMode::LocalDisk,
+            ..DriveProfile::default()
+        };
+
+        let net_opts = make_mount_options(&net_prof, "nas", "VeloSFTP", false, 12);
+        assert!(matches!(
+            net_opts.mode,
+            velomount_core::winfsp_dl::MountMode::Network { ref share, .. } if share == "nas"
+        ));
+        assert_ne!(net_opts.volume_serial_number, 0);
+
+        let disk_opts_a = make_mount_options(&disk_prof_a, "cloud", "VeloWebDAV", true, 12);
+        let disk_opts_b = make_mount_options(&disk_prof_b, "cloud", "VeloWebDAV", false, 12);
+        assert_eq!(disk_opts_a.mode, velomount_core::winfsp_dl::MountMode::Disk);
+        assert!(disk_opts_a.read_only);
+        assert_eq!(disk_opts_b.mode, velomount_core::winfsp_dl::MountMode::Disk);
+        assert!(!disk_opts_b.read_only);
+        assert_ne!(disk_opts_a.volume_serial_number, 0);
+        assert_ne!(disk_opts_b.volume_serial_number, 0);
+        assert_ne!(
+            disk_opts_a.volume_serial_number,
+            disk_opts_b.volume_serial_number,
+            "distinct LocalDisk profiles must receive distinct deterministic volume serials"
+        );
+        assert_eq!(
+            disk_opts_a.volume_serial_number,
+            volume_serial_for_profile("prof-disk-a")
+        );
     }
 }

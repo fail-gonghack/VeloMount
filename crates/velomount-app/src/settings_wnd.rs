@@ -36,8 +36,9 @@ use crate::activity_log::show_activity_log_window;
 use crate::disk_cache_wnd::show_disk_cache_window;
 use crate::config::{
     clamp_auto_mount_delay_secs, default_known_hosts_path, sanitize_settings_window_height,
-    DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind,
-    TlsTrustKind, DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL, MAX_AUTO_MOUNT_DELAY_SECS,
+    DriveMountMode, DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode,
+    ProfileBackendKind, SftpAuthKind, TlsTrustKind, DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL,
+    MAX_AUTO_MOUNT_DELAY_SECS,
 };
 use crate::drive_icon::{icon_index_for_backend_kind, icon_index_for_profile};
 use crate::fluent_ui::{
@@ -358,6 +359,7 @@ enum HotSpot {
     DropBackend,
     BtnDiscoverLan,
     DropDrive,
+    DropMountMode,
     DropAuth,
     DropHostKey,
     BtnResetTlsTrust,
@@ -552,6 +554,7 @@ struct SettingsState {
     drive_choices: Vec<String>,
     sel_backend_idx: usize,
     sel_drive_idx: usize,
+    sel_mount_mode_idx: usize,
     sel_auth_idx: usize,
     sel_hostkey_idx: usize,
 
@@ -657,6 +660,7 @@ pub fn refresh_settings_if_open() {
             }
         }
         st.clamp_dash_scroll();
+        st.refresh_fonts_if_locale_changed();
         st.sync_spinner_timer();
         st.sync_edit_controls();
     }
@@ -864,6 +868,7 @@ fn create_settings_window_inner(
         drive_choices: Vec::new(),
         sel_backend_idx: 0,
         sel_drive_idx: 0,
+        sel_mount_mode_idx: 0,
         sel_auth_idx: 0,
         sel_hostkey_idx: 0,
         val_win_startup: is_windows_startup_enabled(),
@@ -1395,11 +1400,38 @@ impl SettingsState {
         }
     }
 
+    fn refresh_fonts_if_locale_changed(&mut self) {
+        let d = self.effective_dpi();
+        if self.fonts.refresh_if_locale_changed(d) {
+            for ch in [
+                self.ed_name,
+                self.ed_label,
+                self.ed_host,
+                self.ed_port,
+                self.ed_user,
+                self.ed_keypath,
+                self.ed_secret,
+                self.ed_hostkey_val,
+                self.ed_path_or_root,
+                self.ed_chunk_mib,
+                self.ed_cache_mib,
+                self.ed_concurrency,
+            ] {
+                if ch != 0 {
+                    unsafe {
+                        SendMessageW(ch, WM_SETFONT, self.fonts.body as usize, 1);
+                    }
+                }
+            }
+        }
+    }
+
     fn compute_form_fingerprint(&self) -> String {
         format!(
-            "b={}|d={}|a={}|hk={}|am={}|amd={}|ro={}|fl={}|bo={}|dc={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
+            "b={}|d={}|mm={}|a={}|hk={}|am={}|amd={}|ro={}|fl={}|bo={}|dc={}|n={}|l={}|h={}|p={}|u={}|kp={}|s={}|hv={}|pr={}|ck={}|ca={}|co={}|es={}|ek={}|ecs={}|ert={}",
             self.sel_backend_idx,
             self.sel_drive_idx,
+            self.sel_mount_mode_idx,
             self.sel_auth_idx,
             self.sel_hostkey_idx,
             u8::from(self.val_automount),
@@ -1483,6 +1515,7 @@ impl SettingsState {
             if trimmed == t("common.default_drive_name")
                 || trimmed == "새 원격 드라이브"
                 || trimmed == "New Remote Drive"
+                || trimmed == "新远程驱动器"
             {
                 prof.name.clear();
             }
@@ -1526,6 +1559,7 @@ impl SettingsState {
             .iter()
             .position(|d| d.eq_ignore_ascii_case(&prof.drive_letter))
             .unwrap_or(0);
+        self.sel_mount_mode_idx = usize::from(prof.mount_mode == DriveMountMode::LocalDisk);
 
         self.val_automount = prof.auto_mount;
         self.val_automount_delay_secs = clamp_auto_mount_delay_secs(prof.auto_mount_delay_secs);
@@ -2400,25 +2434,35 @@ impl SettingsState {
             bold: false,
         });
 
-        // Row 2: Drive Letter & Profile Name
+        // Row 2: Drive Letter, Mount Mode (Network Drive / Local Disk), & Profile Name
         let cy = add_row(t("edit.row.drive_name"), false, &mut cur_y);
         let cur_drv = self
             .drive_choices
             .get(self.sel_drive_idx)
             .map(|s| {
                 if s == "*" {
-                    String::from(t("common.auto_assign"))
+                    String::from(t("common.drive_auto_short"))
                 } else {
-                    tf("common.network_drive", &[("drive", s.as_str())])
+                    s.clone()
                 }
             })
-            .unwrap_or_else(|| String::from(t("common.auto_assign")));
+            .unwrap_or_else(|| String::from(t("common.drive_auto_short")));
         dropdowns.push(DropdownSpec {
             spot: HotSpot::DropDrive,
             value_text: cur_drv,
-            box_rc: rect_dpi(200, cy, 148, 28, d),
+            box_rc: rect_dpi(200, cy, 92, 28, d),
         });
-        set_edit(self.ed_name, 356, cy, 384, 28, false);
+        let cur_mount_mode = if self.sel_mount_mode_idx == 1 {
+            t("mount_mode.local_disk")
+        } else {
+            t("mount_mode.network")
+        };
+        dropdowns.push(DropdownSpec {
+            spot: HotSpot::DropMountMode,
+            value_text: String::from(cur_mount_mode),
+            box_rc: rect_dpi(300, cy, 154, 28, d),
+        });
+        set_edit(self.ed_name, 462, cy, 278, 28, false);
 
         // Backend-specific rows (all strictly x = 200..740!)
         let push_remote_browse_btn = |buttons: &mut Vec<ActionBtnSpec>, cy: i32| {
@@ -3654,11 +3698,13 @@ impl SettingsState {
                 let title_w = if vol_report.is_some() { 192 } else { 348 };
                 let sub_w = if vol_report.is_some() { 242 } else { 400 };
 
-                let title_str = if prof.read_only {
-                    format!("{}  [{}]", prof.name, t("common.read_only_tag"))
-                } else {
-                    prof.name.clone()
-                };
+                let mut title_str = prof.name.clone();
+                if prof.mount_mode == DriveMountMode::LocalDisk {
+                    title_str.push_str(&format!("  [{}]", t("common.local_disk_tag")));
+                }
+                if prof.read_only {
+                    title_str.push_str(&format!("  [{}]", t("common.read_only_tag")));
+                }
                 cv.draw_text(
                     rect(
                         row.card_rc.left + scale_dpi(120, d),
@@ -5137,6 +5183,19 @@ impl SettingsState {
                         }
                     }
                 }
+                if let Some(mode_dd) = plan
+                    .dropdowns
+                    .iter()
+                    .find(|dd| dd.spot == HotSpot::DropMountMode)
+                {
+                    if pt_in_rect(mode_dd.box_rc, x, y) {
+                        return Some((
+                            TooltipKey::Hot(HotSpot::DropMountMode),
+                            mode_dd.box_rc,
+                            String::from(t("tip.edit.mount_mode")),
+                        ));
+                    }
+                }
                 if let Some(delay_dd) = plan
                     .dropdowns
                     .iter()
@@ -5589,6 +5648,7 @@ impl SettingsState {
                         self.set_banner(BannerKind::Error, e, 10);
                     } else {
                         self.banner = None;
+                        self.refresh_fonts_if_locale_changed();
                         self.sync_edit_controls();
                     }
                 }
@@ -5807,6 +5867,11 @@ impl SettingsState {
                 let Some(dd) = plan.dropdowns.iter().find(|d| d.spot == HotSpot::DropDrive) else {
                     return;
                 };
+                let drive_tpl = if self.sel_mount_mode_idx == 1 {
+                    "common.local_disk_full"
+                } else {
+                    "common.network_drive_full"
+                };
                 let labels: Vec<String> = self
                     .drive_choices
                     .iter()
@@ -5814,7 +5879,7 @@ impl SettingsState {
                         if d == "*" {
                             String::from(t("common.auto_assign"))
                         } else {
-                            tf("common.network_drive_full", &[("drive", d.as_str())])
+                            tf(drive_tpl, &[("drive", d.as_str())])
                         }
                     })
                     .collect();
@@ -5823,6 +5888,32 @@ impl SettingsState {
                     self.open_dropdown_menu(hwnd, dd.box_rc, &refs, self.sel_drive_idx, false)
                 {
                     self.sel_drive_idx = new_idx;
+                }
+            }
+            HotSpot::DropMountMode => {
+                let ViewMode::EditProfile { is_new } = self.view else {
+                    return;
+                };
+                let plan = self.compute_edit_layout(is_new);
+                let Some(dd) = plan
+                    .dropdowns
+                    .iter()
+                    .find(|d| d.spot == HotSpot::DropMountMode)
+                else {
+                    return;
+                };
+                let items = [
+                    t("mount_mode.menu_network"),
+                    t("mount_mode.menu_local_disk"),
+                ];
+                if let Some(new_idx) = self.open_dropdown_menu(
+                    hwnd,
+                    dd.box_rc,
+                    &items,
+                    self.sel_mount_mode_idx.min(1),
+                    false,
+                ) {
+                    self.sel_mount_mode_idx = new_idx;
                 }
             }
             HotSpot::DropAuth => {
@@ -6334,6 +6425,11 @@ impl SettingsState {
             .get(self.sel_drive_idx)
             .cloned()
             .unwrap_or_else(|| String::from("*"));
+        p.mount_mode = if self.sel_mount_mode_idx == 1 {
+            DriveMountMode::LocalDisk
+        } else {
+            DriveMountMode::Network
+        };
         p.volume_label = get_control_text(self.ed_label).trim().to_string();
         p.auto_mount = self.val_automount;
         p.auto_mount_delay_secs = clamp_auto_mount_delay_secs(self.val_automount_delay_secs);
@@ -8416,8 +8512,10 @@ mod tests {
         st.enter_edit_profile(DriveProfile::default(), true);
         st.val_automount = true;
         st.val_automount_delay_secs = 15;
-        for lang_code in ["en", "ko"] {
+        for loc in crate::i18n::SUPPORTED_LOCALES {
+            let lang_code = loc.code;
             crate::i18n::set_language_preference(lang_code);
+            st.refresh_fonts_if_locale_changed();
             for with_banner in [false, true] {
                 if with_banner {
                     st.set_banner(BannerKind::Info, t("banner.testing_connection"), 30);
@@ -8521,20 +8619,7 @@ mod tests {
         let cv = FluentCanvas::new(0, scale_dpi(CLIENT_W, d), scale_dpi(CLIENT_H, d))
             .expect("offscreen canvas must initialize");
 
-        let f_body = st.fonts.body;
-        let f_body_bold = st.fonts.body_bold;
         let failures = std::cell::RefCell::new(Vec::<String>::new());
-        let check_icon_btn_fits = |ctx: &str, rc: RECT, label: &str, bold: bool| {
-            let font = if bold { f_body_bold } else { f_body };
-            let text_w = cv.measure_text_width(label, font);
-            let need = scale_dpi(6 + 16 + 5 + 6, d) + text_w;
-            let have = rc.right - rc.left;
-            if need > have {
-                failures.borrow_mut().push(format!(
-                    "[{ctx}] icon+text button '{label}' clips: need {need}px > box {have}px"
-                ));
-            }
-        };
         let check_text_fits = |ctx: &str, rc: RECT, label: &str, font: isize, pad_px: i32| {
             let text_w = cv.measure_text_width(label, font);
             let need = scale_dpi(pad_px, d) + text_w;
@@ -8548,6 +8633,20 @@ mod tests {
 
         for loc in crate::i18n::SUPPORTED_LOCALES {
             crate::i18n::set_language_preference(loc.code);
+            st.refresh_fonts_if_locale_changed();
+            let f_body = st.fonts.body;
+            let f_body_bold = st.fonts.body_bold;
+            let check_icon_btn_fits = |ctx: &str, rc: RECT, label: &str, bold: bool| {
+                let font = if bold { f_body_bold } else { f_body };
+                let text_w = cv.measure_text_width(label, font);
+                let need = scale_dpi(6 + 16 + 5 + 6, d) + text_w;
+                let have = rc.right - rc.left;
+                if need > have {
+                    failures.borrow_mut().push(format!(
+                        "[{ctx}] icon+text button '{label}' clips: need {need}px > box {have}px"
+                    ));
+                }
+            };
             let dash = st.compute_dashboard_layout();
 
             // Dashboard header & empty state
@@ -8704,6 +8803,10 @@ mod tests {
                 8,
             );
             check_icon_btn_fits(loc.code, rect_dpi(200, 0, 248, 28, d), t("edit.btn.oauth_cancel"), true);
+            check_text_fits(loc.code, rect_dpi(200, 0, 92, 28, d), t("common.drive_auto_short"), st.fonts.body, 36);
+            check_text_fits(loc.code, rect_dpi(200, 0, 92, 28, d), "Z:", st.fonts.body, 36);
+            check_text_fits(loc.code, rect_dpi(300, 0, 154, 28, d), t("mount_mode.network"), st.fonts.body, 36);
+            check_text_fits(loc.code, rect_dpi(300, 0, 154, 28, d), t("mount_mode.local_disk"), st.fonts.body, 36);
             check_text_fits(loc.code, rect_dpi(34, 0, 160, 42, d), t("edit.opt.auto_mount"), st.fonts.body, 4);
             check_text_fits(loc.code, rect_dpi(246, 0, 78, 26, d), t("edit.opt.delay_immediate"), st.fonts.body, 36);
             let max_delay_lbl = format_delay_chip(MAX_AUTO_MOUNT_DELAY_SECS);
@@ -8772,6 +8875,7 @@ mod tests {
 
         for (lang_code, is_ko) in [("en", false), ("ko", true)] {
             crate::i18n::set_language_preference(lang_code);
+            st.fonts = FluentFonts::new(render_dpi);
 
             let p_sftp = DriveProfile {
                 id: String::from("demo-sftp"),
@@ -10293,5 +10397,84 @@ mod tests {
 
         crate::i18n::set_language_preference(&prev_lang);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mount_mode_selector_and_locale_font_switching_work_cleanly() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        init_modern_visual_styles_and_dpi();
+
+        let manager = MountManager::new(AppConfig::default());
+        let hwnd = create_settings_window_inner(manager.clone(), 0, false);
+        assert_ne!(hwnd, 0);
+        let st_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsState;
+        let st = unsafe { &mut *st_ptr };
+
+        // 1. Live locale switch rebuilds FluentFonts to the locale-appropriate native typeface
+        crate::i18n::set_language_preference("en");
+        st.refresh_fonts_if_locale_changed();
+        assert_eq!(st.fonts.locale, "en");
+        assert_eq!(crate::fluent_ui::resolve_ui_font_family("en"), "Segoe UI");
+
+        crate::i18n::set_language_preference("ko");
+        st.refresh_fonts_if_locale_changed();
+        assert_eq!(st.fonts.locale, "ko");
+        assert_eq!(crate::fluent_ui::resolve_ui_font_family("ko"), "Malgun Gothic");
+
+        crate::i18n::set_language_preference("zh-CN");
+        st.refresh_fonts_if_locale_changed();
+        assert_eq!(st.fonts.locale, "zh-CN");
+        let zh_face = crate::fluent_ui::resolve_ui_font_family("zh-CN");
+        assert!(
+            matches!(zh_face, "Microsoft YaHei UI" | "Microsoft YaHei" | "SimSun"),
+            "zh-CN must resolve to a native Simplified Chinese UI font, got {zh_face}"
+        );
+
+        // 2. Mount mode defaults to Network, marks dirty on change, saves & reloads LocalDisk
+        let prof = DriveProfile {
+            id: String::from("mm-ui-test"),
+            name: String::from("CSTCloud WebDAV"),
+            backend_kind: ProfileBackendKind::WebDav,
+            webdav_endpoint: String::from("https://data.cstcloud.cn/dav"),
+            ..DriveProfile::default()
+        };
+        st.enter_edit_profile(prof, false);
+        assert_eq!(st.sel_mount_mode_idx, 0);
+        assert!(!st.is_edit_form_dirty());
+
+        let plan = st.compute_edit_layout(false);
+        let mm_dd = plan
+            .dropdowns
+            .iter()
+            .find(|dd| dd.spot == HotSpot::DropMountMode)
+            .expect("EditProfile must expose DropMountMode dropdown");
+        let tip = st.resolve_tooltip(mm_dd.box_rc.left + 4, mm_dd.box_rc.top + 4);
+        assert!(
+            tip.as_ref().is_some_and(|(k, _, text)| {
+                *k == TooltipKey::Hot(HotSpot::DropMountMode) && !text.trim().is_empty()
+            }),
+            "hovering DropMountMode must display a descriptive tooltip"
+        );
+
+        st.sel_mount_mode_idx = 1; // Switch to LocalDisk
+        assert!(st.is_edit_form_dirty(), "changing mount mode must mark form dirty");
+        let saved_id = st.collect_and_save(hwnd).expect("collect_and_save must succeed");
+        assert_eq!(saved_id, "mm-ui-test");
+        assert!(!st.is_edit_form_dirty());
+
+        let snap = manager.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0.mount_mode, DriveMountMode::LocalDisk);
+
+        // Re-opening the saved profile populates sel_mount_mode_idx == 1
+        st.enter_edit_profile(snap[0].0.clone(), false);
+        assert_eq!(st.sel_mount_mode_idx, 1);
+
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert_eq!(settings_window_hwnd(), 0);
+        crate::i18n::set_language_preference(&prev_lang);
     }
 }

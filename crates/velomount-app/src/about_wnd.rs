@@ -298,6 +298,15 @@ pub fn close_about_if_open() {
 pub fn refresh_about_if_open() {
     let h = about_window_hwnd();
     if h != 0 {
+        let ptr = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } as *mut AboutState;
+        if !ptr.is_null() {
+            let st = unsafe { &mut *ptr };
+            if st.fonts.refresh_if_locale_changed(st.dpi) && st.notice_edit_hwnd != 0 {
+                unsafe {
+                    SendMessageW(st.notice_edit_hwnd, WM_SETFONT, st.fonts.caption as usize, 1);
+                }
+            }
+        }
         let title_w = to_wide(t("about.window_title"));
         unsafe {
             SetWindowTextW(h, title_w.as_ptr());
