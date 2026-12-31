@@ -142,7 +142,7 @@ fn run_self_test() -> Result<(), String> {
         ..DriveProfile::default()
     };
 
-    let manager = MountManager::new(AppConfig {
+    let manager = MountManager::new_in_memory(AppConfig {
         profiles: vec![live_prof.clone(), ro_prof.clone()],
         notifications_enabled: true,
         notification_mode: Some(NotificationMode::All),

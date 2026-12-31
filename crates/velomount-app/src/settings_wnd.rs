@@ -35,9 +35,9 @@ use crate::about_wnd::{
 use crate::activity_log::show_activity_log_window;
 use crate::disk_cache_wnd::show_disk_cache_window;
 use crate::config::{
-    clamp_auto_mount_delay_secs, default_known_hosts_path, DriveProfile, FtpSecurityKind,
-    HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
-    MAX_AUTO_MOUNT_DELAY_SECS,
+    clamp_auto_mount_delay_secs, default_known_hosts_path, sanitize_settings_window_height,
+    DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind,
+    TlsTrustKind, DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL, MAX_AUTO_MOUNT_DELAY_SECS,
 };
 use crate::drive_icon::{icon_index_for_backend_kind, icon_index_for_profile};
 use crate::fluent_ui::{
@@ -66,12 +66,12 @@ use crate::win32_ui::{
     available_drive_letters, catch_wndproc, get_control_text, is_windows_startup_enabled,
     is_winfsp_missing, pick_folder, pick_open_file, pick_open_json_file, pick_save_json_file,
     prompt_winfsp_install_guide, scale_dpi, set_control_text, set_edit_cue_banner,
-    set_windows_startup_enabled, shell_open, to_wide, trim_working_set, AdjustWindowRectEx,
-    BeginPaint, ClientToScreen, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnableWindow, EndPaint, GetClientRect, GetDpiForSystem, GetDpiForWindow, GetFocus, GetKeyState,
-    GetMessageW, GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW, InvalidateRect, IsChild,
-    IsWindow, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW,
+    set_windows_startup_enabled, shell_open, to_wide, trim_working_set, unscale_dpi,
+    AdjustWindowRectEx, BeginPaint, ClientToScreen, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnableWindow, EndPaint, GetClientRect, GetDpiForSystem, GetDpiForWindow,
+    GetFocus, GetKeyState, GetMessageW, GetModuleHandleW, GetMonitorInfoW, GetSystemMetrics,
+    GetWindowLongPtrW, InvalidateRect, IsChild, IsIconic, IsWindow, IsZoomed, KillTimer,
+    LoadCursorW, MessageBoxW, MonitorFromWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     ReleaseCapture, ScreenToClient, SendMessageW, SetBkColor, SetCapture, SetCursor, SetFocus,
     SetForegroundWindow, SetTextColor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackMouseEvent, TranslateMessage, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
@@ -79,20 +79,19 @@ use crate::win32_ui::{
     ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GWLP_USERDATA, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTSYSMENU, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MB_YESNO,
-    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PAINTSTRUCT, POINT, RECT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
+    MB_OK, MB_YESNO, MINMAXINFO, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MSG, NCCALCSIZE_PARAMS,
+    PAINTSTRUCT, POINT, RECT, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_F5, VK_HOME, VK_MENU, VK_N,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_ACTIVATE, WM_APP_MDNS_DONE,
     WM_APP_OAUTH_DONE, WM_APP_TEST_CONN_DONE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 const SETTINGS_CLASS_NAME: &str = "VeloMountSettingsWnd";
@@ -134,8 +133,49 @@ fn outer_size_for_client(dpi: u32, client_w_logical: i32, client_h_logical: i32)
     (frame.right - frame.left, frame.bottom)
 }
 
+fn primary_monitor_work_area() -> RECT {
+    let hmon = unsafe { MonitorFromWindow(0, MONITOR_DEFAULTTOPRIMARY) };
+    if hmon != 0 {
+        let mut mi = MONITORINFO {
+            cb_size: size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0
+            && mi.rc_work.right > mi.rc_work.left
+            && mi.rc_work.bottom > mi.rc_work.top
+        {
+            return mi.rc_work;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(0) }.max(CLIENT_W),
+        bottom: unsafe { GetSystemMetrics(1) }.max(CLIENT_H),
+    }
+}
+
+/// Computes the initial centered `(x, y, width, height)` for the main Settings window,
+/// restoring `saved_height_logical` (96-DPI client pixels) while clamping cleanly inside
+/// the monitor work area (`rc_work`, excluding taskbar) and never shrinking below `CLIENT_H`.
+fn compute_initial_settings_window_rect(
+    dpi: u32,
+    saved_height_logical: Option<i32>,
+    work_rc: RECT,
+) -> (i32, i32, i32, i32) {
+    let (win_w, min_win_h) = outer_size_for_client(dpi, CLIENT_W, CLIENT_H);
+    let desired_h = sanitize_settings_window_height(saved_height_logical).unwrap_or(CLIENT_H);
+    let (_, desired_win_h) = outer_size_for_client(dpi, CLIENT_W, desired_h);
+    let work_w = work_rc.right - work_rc.left;
+    let work_h = (work_rc.bottom - work_rc.top).max(min_win_h);
+    let win_h = desired_win_h.clamp(min_win_h, work_h);
+    let win_x = work_rc.left + ((work_w - win_w) / 2).max(0);
+    let win_y = work_rc.top + ((work_h - win_h) / 2).max(0);
+    (win_x, win_y, win_w, win_h)
+}
+
 const CLIENT_W: i32 = 780;
-const CLIENT_H: i32 = 608;
+const CLIENT_H: i32 = DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL;
 const TITLEBAR_H: i32 = 42;
 
 // Child EDIT Control IDs
@@ -483,6 +523,12 @@ struct SettingsState {
     hwnd_self: isize,
     dpi: u32,
     window_active: bool,
+    /// Client height in physical pixels right after creation (or last persisted resize) so
+    /// opening/closing without resizing never overwrites the remembered logical height.
+    initial_client_h_px: i32,
+    /// Latest normal (`SIZE_RESTORED`, non-minimized) 96-DPI logical client height after a
+    /// resize, awaiting persistence on `WM_EXITSIZEMOVE` or window destruction.
+    pending_saved_height_logical: Option<i32>,
     palette: FluentPalette,
     fonts: FluentFonts,
     brushes: FluentBrushes,
@@ -696,11 +742,9 @@ fn create_settings_window_inner(
         if d == 0 { 96 } else { d }
     };
 
-    let (win_w, win_h) = outer_size_for_client(dpi, CLIENT_W, CLIENT_H);
-    let screen_w = unsafe { GetSystemMetrics(0) };
-    let screen_h = unsafe { GetSystemMetrics(1) };
-    let win_x = ((screen_w - win_w) / 2).max(24);
-    let win_y = ((screen_h - win_h) / 2).max(24);
+    let work_rc = primary_monitor_work_area();
+    let saved_h = manager.settings_window_height_logical();
+    let (win_x, win_y, win_w, win_h) = compute_initial_settings_window_rect(dpi, saved_h, work_rc);
 
     let title_w = to_wide("VeloMount");
     let hwnd = unsafe {
@@ -736,6 +780,11 @@ fn create_settings_window_inner(
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+    let mut init_crc = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut init_crc);
+    }
+    let initial_client_h_px = init_crc.bottom;
     let fonts = FluentFonts::new(dpi);
     let brushes = FluentBrushes::new(&palette);
 
@@ -793,6 +842,8 @@ fn create_settings_window_inner(
         hwnd_self: hwnd,
         dpi,
         window_active: true,
+        initial_client_h_px,
+        pending_saved_height_logical: None,
         palette,
         fonts,
         brushes,
@@ -1019,6 +1070,32 @@ impl SettingsState {
             GetClientRect(self.hwnd_self, &mut crc);
         }
         (crc.bottom - scale_dpi(CLIENT_H, self.effective_dpi())).max(0)
+    }
+
+    fn record_resized_height(&mut self, hwnd: isize) {
+        if hwnd == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return;
+        }
+        let mut crc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut crc) } == 0 || crc.bottom <= 0 {
+            return;
+        }
+        if self.pending_saved_height_logical.is_some() || crc.bottom != self.initial_client_h_px {
+            let logical_h = unscale_dpi(crc.bottom, self.effective_dpi()).max(CLIENT_H);
+            self.pending_saved_height_logical = Some(logical_h);
+        }
+    }
+
+    fn persist_window_height_if_dirty(&mut self) {
+        if let Some(h) = self.pending_saved_height_logical.take() {
+            let _ = self.manager.set_settings_window_height_logical(h);
+            if self.hwnd_self != 0 && unsafe { IsIconic(self.hwnd_self) } == 0 {
+                let mut crc = RECT::default();
+                if unsafe { GetClientRect(self.hwnd_self, &mut crc) } != 0 && crc.bottom > 0 {
+                    self.initial_client_h_px = crc.bottom;
+                }
+            }
+        }
     }
 
     fn clamp_dash_scroll(&mut self) {
@@ -6769,8 +6846,17 @@ unsafe extern "system" fn settings_wnd_proc(
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     let _ = st.dismiss_tooltip();
+                    if w_param == SIZE_RESTORED {
+                        st.record_resized_height(hwnd);
+                    }
                     st.clamp_dash_scroll();
                     st.sync_edit_controls();
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                if !ptr.is_null() {
+                    unsafe { &mut *ptr }.persist_window_height_if_dirty();
                 }
                 0
             }
@@ -7395,7 +7481,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 let raw =
                     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SettingsState;
                 if !raw.is_null() {
-                    let st = unsafe { Box::from_raw(raw) };
+                    let mut st = unsafe { Box::from_raw(raw) };
+                    if let Some(h) = st.pending_saved_height_logical.take() {
+                        let _ = st.manager.set_settings_window_height_logical(h);
+                    }
                     if let Some(cancel) = &st.oauth_cancel {
                         cancel.store(true, Ordering::Release);
                     }
@@ -10045,5 +10134,164 @@ mod tests {
         }
 
         crate::i18n::set_language_preference(&prev_lang);
+    }
+
+    #[test]
+    fn settings_window_remembers_resized_height_across_close_reopen_and_clamps_to_work_area() {
+        let _ui_guard = crate::i18n::test_ui_locale_lock();
+        let prev_lang = crate::i18n::current_preference();
+        crate::i18n::set_language_preference("ko");
+        init_modern_visual_styles_and_dpi();
+
+        // 1. DPI round-trip must have zero 1px drift across standard Windows scale factors
+        for dpi in [96u32, 120, 144, 168, 192, 240] {
+            for h in [CLIENT_H, 687, 720, 815, 1024, 1400] {
+                assert_eq!(
+                    unscale_dpi(scale_dpi(h, dpi), dpi),
+                    h,
+                    "scale_dpi/unscale_dpi drifted at dpi={dpi}, h={h}"
+                );
+            }
+        }
+
+        // 2. Pure work-area geometry: restore saved height, center vertically, and clamp on small displays
+        let fhd_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (_, _, w_def, h_def) = compute_initial_settings_window_rect(96, None, fhd_work);
+        let (exp_w, exp_min_h) = outer_size_for_client(96, CLIENT_W, CLIENT_H);
+        assert_eq!((w_def, h_def), (exp_w, exp_min_h));
+
+        let (x_tall, y_tall, w_tall, h_tall) =
+            compute_initial_settings_window_rect(96, Some(720), fhd_work);
+        let (_, exp_tall_h) = outer_size_for_client(96, CLIENT_W, 720);
+        assert_eq!((w_tall, h_tall), (exp_w, exp_tall_h));
+        assert_eq!(x_tall, (1920 - exp_w) / 2);
+        assert_eq!(y_tall, (1040 - exp_tall_h) / 2);
+
+        let laptop_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        let (_, y_clamped, _, h_clamped) =
+            compute_initial_settings_window_rect(96, Some(1600), laptop_work);
+        assert_eq!(
+            h_clamped, 728,
+            "oversized remembered height must clamp to monitor work area height"
+        );
+        assert_eq!(y_clamped, 0, "clamped window must stay flush at top of work area");
+
+        // 3. Live Win32 HWND + isolated temp profiles.json E2E lifecycle
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velomount_win_h_e2e_{}",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("profiles.json");
+
+        // 3a. Open & close without resizing -> must NOT touch disk (0 writes)
+        let mgr1 = MountManager::new_with_config_path(AppConfig::default(), Some(cfg_path.clone()));
+        let hwnd1 = create_settings_window_inner(mgr1.clone(), 0, false);
+        assert_ne!(hwnd1, 0);
+        let d = unsafe {
+            let dp = GetDpiForWindow(hwnd1);
+            if dp == 0 { GetDpiForSystem().max(96) } else { dp }
+        };
+        let mut crc = RECT::default();
+        unsafe {
+            GetClientRect(hwnd1, &mut crc);
+        }
+        assert_eq!(crc.bottom, scale_dpi(CLIENT_H, d));
+        unsafe {
+            DestroyWindow(hwnd1);
+        }
+        assert!(
+            !cfg_path.exists(),
+            "closing without resizing must not perform redundant profiles.json writes"
+        );
+
+        // 3b. Open, resize taller (+80 logical px, fitting 7 drive cards), commit via WM_EXITSIZEMOVE,
+        //     then minimize before closing to verify minimized state never corrupts saved height.
+        let target_logical_h = CLIENT_H + 80;
+        let hwnd2 = create_settings_window_inner(mgr1.clone(), 0, false);
+        assert_ne!(hwnd2, 0);
+        let (fixed_w, target_outer_h) = outer_size_for_client(d, CLIENT_W, target_logical_h);
+        unsafe {
+            SetWindowPos(
+                hwnd2,
+                0,
+                0,
+                0,
+                fixed_w,
+                target_outer_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(hwnd2, WM_EXITSIZEMOVE, 0, 0);
+        }
+        let persisted_after_drag = AppConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            persisted_after_drag.settings_window_height_logical,
+            Some(target_logical_h)
+        );
+        unsafe {
+            ShowWindow(hwnd2, SW_MINIMIZE);
+            DestroyWindow(hwnd2);
+        }
+        let persisted_after_min_close = AppConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            persisted_after_min_close.settings_window_height_logical,
+            Some(target_logical_h),
+            "minimizing before close must preserve remembered normal height"
+        );
+
+        // 3c. Reopen with a brand-new MountManager loaded from disk (simulating app restart):
+        //     window must restore the remembered height (clamped only if host work area is smaller).
+        let reloaded_cfg = AppConfig::load_from(&cfg_path).unwrap();
+        let mgr2 = MountManager::new_with_config_path(reloaded_cfg, Some(cfg_path.clone()));
+        let hwnd3 = create_settings_window_inner(mgr2.clone(), 0, false);
+        assert_ne!(hwnd3, 0);
+        let mut crc3 = RECT::default();
+        unsafe {
+            GetClientRect(hwnd3, &mut crc3);
+        }
+        let work_rc = primary_monitor_work_area();
+        let (_, _, _, exp_reopen_outer_h) =
+            compute_initial_settings_window_rect(d, Some(target_logical_h), work_rc);
+        let (_, min_outer_h) = outer_size_for_client(d, CLIENT_W, CLIENT_H);
+        let frame_bottom_px = min_outer_h - scale_dpi(CLIENT_H, d);
+        let exp_reopen_client_h = exp_reopen_outer_h - frame_bottom_px;
+        assert_eq!(
+            crc3.bottom, exp_reopen_client_h,
+            "reopened window must restore remembered client height"
+        );
+
+        // 3d. Shrink back to default height without WM_EXITSIZEMOVE and destroy:
+        //     WM_NCDESTROY fallback must clear the override back to None.
+        let (_, def_outer_h) = outer_size_for_client(d, CLIENT_W, CLIENT_H);
+        unsafe {
+            SetWindowPos(
+                hwnd3,
+                0,
+                0,
+                0,
+                fixed_w,
+                def_outer_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            DestroyWindow(hwnd3);
+        }
+        let after_reset = AppConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            after_reset.settings_window_height_logical, None,
+            "shrinking back to default height must clear persisted override on close"
+        );
+
+        crate::i18n::set_language_preference(&prev_lang);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

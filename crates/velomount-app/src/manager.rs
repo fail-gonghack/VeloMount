@@ -34,8 +34,9 @@ use crate::activity_log::refresh_activity_log_if_open;
 use crate::config::{
     clamp_auto_mount_delay_secs, default_disk_cache_dir, default_known_hosts_path,
     default_known_tls_certs_path, export_profiles_to_json_file, import_profiles_from_json_file,
-    profile_staging_dir, AppConfig, DiskCacheAppConfig, DriveProfile, FtpSecurityKind,
-    HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind, TlsTrustKind,
+    profile_staging_dir, sanitize_settings_window_height, AppConfig, DiskCacheAppConfig,
+    DriveProfile, FtpSecurityKind, HostKeyMode, NotificationMode, ProfileBackendKind, SftpAuthKind,
+    TlsTrustKind,
 };
 use crate::disk_cache_wnd::refresh_disk_cache_wnd_if_open;
 use crate::drive_icon::{
@@ -1045,6 +1046,8 @@ type TestMountHook = Arc<
 
 struct ManagerInner {
     config: AppConfig,
+    /// Target `profiles.json` path (`None` disables disk persistence in unit tests / `--self-test`).
+    config_path: Option<PathBuf>,
     states: HashMap<String, MountState>,
     active_hosts: HashMap<String, Arc<dyn ActiveMountHandle>>,
     /// Tracks WinFsp UNC `share_tag` reservations (`profile_id -> share_tag`) across connecting
@@ -1071,6 +1074,13 @@ struct ManagerInner {
 }
 
 impl ManagerInner {
+    fn save_config(&self) -> Result<(), String> {
+        match &self.config_path {
+            Some(path) => self.config.save_to(path),
+            None => Ok(()),
+        }
+    }
+
     fn reserve_unique_share_tag(&mut self, profile_id: &str, prof: &DriveProfile) -> String {
         let base = preferred_share_tag_for_profile(prof);
         let tag = allocate_unique_share_tag(&base, &self.active_share_tags, profile_id);
@@ -1097,9 +1107,24 @@ pub struct MountManager {
 
 impl MountManager {
     pub fn new(config: AppConfig) -> Arc<Self> {
+        #[cfg(not(test))]
+        let config_path = Some(crate::config::default_config_path());
+        #[cfg(test)]
+        let config_path = None;
+        Self::new_with_config_path(config, config_path)
+    }
+
+    /// Creates an in-memory manager that never writes to `%APPDATA%\VeloMount\profiles.json`
+    /// (used by `--self-test` and isolated tests).
+    pub fn new_in_memory(config: AppConfig) -> Arc<Self> {
+        Self::new_with_config_path(config, None)
+    }
+
+    pub fn new_with_config_path(config: AppConfig, config_path: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(ManagerInner {
                 config,
+                config_path,
                 states: HashMap::new(),
                 active_hosts: HashMap::new(),
                 active_share_tags: HashMap::new(),
@@ -1180,7 +1205,28 @@ impl MountManager {
     pub fn set_notification_mode(&self, mode: NotificationMode) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.config.set_notification_mode(mode);
-        guard.config.save_default()
+        guard.save_config()
+    }
+
+    pub fn settings_window_height_logical(&self) -> Option<i32> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .settings_window_height_logical
+    }
+
+    /// Persists the main Dashboard/Settings window client height (in 96-DPI logical pixels)
+    /// only when the sanitized value changed. Returns `Ok(true)` if saved, `Ok(false)` if unchanged.
+    pub fn set_settings_window_height_logical(&self, height_logical: i32) -> Result<bool, String> {
+        let normalized = sanitize_settings_window_height(Some(height_logical));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.config.settings_window_height_logical == normalized {
+            return Ok(false);
+        }
+        guard.config.settings_window_height_logical = normalized;
+        guard.save_config()?;
+        Ok(true)
     }
 
     pub fn set_language_preference(&self, pref: &str) -> Result<(), String> {
@@ -1188,7 +1234,7 @@ impl MountManager {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.config.language = norm.clone();
-            guard.config.save_default()?;
+            guard.save_config()?;
         }
         set_language_preference(&norm);
         refresh_about_if_open();
@@ -1283,7 +1329,7 @@ impl MountManager {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.config.disk_cache.encrypted_master_key_hex =
                 cfg_snapshot.encrypted_master_key_hex.clone();
-            let _ = guard.config.save_default();
+            let _ = guard.save_config();
         }
 
         let max_gib = cfg_snapshot.max_size_gib.clamp(1, 1024);
@@ -1368,7 +1414,7 @@ impl MountManager {
                 let _ = next_cfg.ensure_or_decrypt_master_key()?;
             }
             guard.config.disk_cache = next_cfg.clone();
-            guard.config.save_default()?;
+            guard.save_config()?;
             let prev = guard.disk_cache.take();
             let active = !guard.active_hosts.is_empty();
             (prev, active)
@@ -1460,7 +1506,7 @@ impl MountManager {
     pub fn set_lock_owner_name(&self, name: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.config.lock_owner_name = name.trim().to_string();
-        guard.config.save_default()
+        guard.save_config()
     }
 
     /// Exports all saved profiles to a secret-free shareable JSON template file.
@@ -1497,7 +1543,7 @@ impl MountManager {
             guard.config.profiles.push(p.clone());
         }
         let count = imported.len();
-        guard.config.save_default()?;
+        guard.save_config()?;
         drop(guard);
         self.post_ui_update();
         Ok(count)
@@ -1651,7 +1697,7 @@ impl MountManager {
         } else {
             guard.config.profiles.push(profile);
         }
-        let res = guard.config.save_default();
+        let res = guard.save_config();
         drop(guard);
         if notify_wait {
             self.wait_cv.notify_all();
@@ -1668,7 +1714,7 @@ impl MountManager {
         guard.bump_wait_generation(profile_id);
         guard.config.profiles.retain(|p| p.id != profile_id);
         guard.states.remove(profile_id);
-        let res = guard.config.save_default();
+        let res = guard.save_config();
         drop(guard);
         self.wait_cv.notify_all();
         res
@@ -1718,7 +1764,7 @@ impl MountManager {
             .ok_or_else(|| String::from(t("err.duplicate_not_found")))?;
         let copy = src.duplicate_with_new_id();
         guard.config.profiles.push(copy.clone());
-        guard.config.save_default()?;
+        guard.save_config()?;
         drop(guard);
         self.post_ui_update();
         Ok(copy)
@@ -1730,7 +1776,7 @@ impl MountManager {
         if !reorder_profiles_vec(&mut guard.config.profiles, from_idx, to_idx) {
             return Ok(false);
         }
-        guard.config.save_default()?;
+        guard.save_config()?;
         drop(guard);
         self.post_ui_update();
         Ok(true)
@@ -1748,7 +1794,7 @@ impl MountManager {
         else {
             return Ok(None);
         };
-        guard.config.save_default()?;
+        guard.save_config()?;
         drop(guard);
         self.post_ui_update();
         Ok(Some(new_idx))
@@ -2427,7 +2473,7 @@ impl MountManager {
                         .set_oauth_refresh_token_plaintext(new_rt.expose())
                         .is_ok()
                     {
-                        let _ = guard.config.save_default();
+                        let _ = guard.save_config();
                     }
                 }
             }

@@ -653,6 +653,28 @@ impl NotificationMode {
     }
 }
 
+/// Default client height (in 96-DPI logical pixels) for the main Dashboard/Settings window.
+pub const DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL: i32 = 608;
+
+/// Upper safety clamp for persisted main window logical client height.
+pub const MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL: i32 = 4096;
+
+/// Sanitizes a persisted main window logical client height.
+/// Values at or below the default (`608`) normalize to `None` so default-sized windows omit the
+/// field cleanly and avoid unnecessary disk writes.
+pub const fn sanitize_settings_window_height(height: Option<i32>) -> Option<i32> {
+    match height {
+        Some(h) if h > DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL => {
+            if h > MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL {
+                Some(MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL)
+            } else {
+                Some(h)
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -674,6 +696,10 @@ pub struct AppConfig {
     /// Global shared L2 persistent SSD block cache pool settings.
     #[serde(default)]
     pub disk_cache: DiskCacheAppConfig,
+    /// Remembered main Dashboard/Settings window client height in 96-DPI logical pixels
+    /// (`None` uses `DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_window_height_logical: Option<i32>,
 }
 
 impl AppConfig {
@@ -705,6 +731,7 @@ impl Default for AppConfig {
             language: default_language(),
             lock_owner_name: String::new(),
             disk_cache: DiskCacheAppConfig::default(),
+            settings_window_height_logical: None,
         }
     }
 }
@@ -724,9 +751,12 @@ impl AppConfig {
         for p in &mut cfg.profiles {
             p.auto_mount_delay_secs = clamp_auto_mount_delay_secs(p.auto_mount_delay_secs);
         }
+        cfg.settings_window_height_logical =
+            sanitize_settings_window_height(cfg.settings_window_height_logical);
         Ok(cfg)
     }
 
+    #[allow(dead_code)]
     pub fn save_default(&self) -> Result<(), String> {
         let p = default_config_path();
         self.save_to(&p)
@@ -1241,5 +1271,58 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_window_height_config_sanitizes_and_round_trips() {
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_win_h_{}.json",
+            velomount_core::winfsp_dl::now_filetime()
+        ));
+
+        // 1. Default config omits `settings_window_height_logical` from serialized JSON
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.settings_window_height_logical, None);
+        fresh.save_to(&tmp).unwrap();
+        let raw_default = fs::read_to_string(&tmp).unwrap();
+        assert!(
+            !raw_default.contains("settings_window_height_logical"),
+            "default height must be omitted via skip_serializing_if"
+        );
+
+        // 2. Legacy JSON without the field loads cleanly as None
+        let legacy: AppConfig = serde_json::from_str(r#"{"profiles":[]}"#).unwrap();
+        assert_eq!(legacy.settings_window_height_logical, None);
+
+        // 3. Valid enlarged logical height persists & round-trips intact
+        let enlarged = AppConfig {
+            settings_window_height_logical: Some(720),
+            ..AppConfig::default()
+        };
+        enlarged.save_to(&tmp).unwrap();
+        let loaded = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(loaded.settings_window_height_logical, Some(720));
+
+        // 4. Values <= default (608) or negative sanitize to None; extreme values clamp to MAX
+        for invalid in [None, Some(-100), Some(0), Some(400), Some(DEFAULT_SETTINGS_WINDOW_HEIGHT_LOGICAL)] {
+            assert_eq!(sanitize_settings_window_height(invalid), None);
+        }
+        assert_eq!(
+            sanitize_settings_window_height(Some(99_999)),
+            Some(MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL)
+        );
+
+        let extreme = AppConfig {
+            settings_window_height_logical: Some(99_999),
+            ..AppConfig::default()
+        };
+        extreme.save_to(&tmp).unwrap();
+        let clamped = AppConfig::load_from(&tmp).unwrap();
+        assert_eq!(
+            clamped.settings_window_height_logical,
+            Some(MAX_SETTINGS_WINDOW_HEIGHT_LOGICAL)
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

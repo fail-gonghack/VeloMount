@@ -67,6 +67,8 @@ pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
+pub const WM_EXITSIZEMOVE: u32 = 0x0232;
+pub const SIZE_RESTORED: usize = 0;
 pub const PBT_APMRESUMESUSPEND: usize = 0x0007;
 pub const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -211,6 +213,7 @@ pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOW: i32 = 5;
 pub const SW_MINIMIZE: i32 = 6;
 pub const SW_RESTORE: i32 = 9;
+pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const COLOR_WINDOW: isize = 5;
 pub const COLOR_BTNFACE: isize = 15;
@@ -679,6 +682,7 @@ extern "system" {
     pub fn SetForegroundWindow(h_wnd: isize) -> i32;
     pub fn IsWindow(h_wnd: isize) -> i32;
     pub fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
+    pub fn IsIconic(h_wnd: isize) -> i32;
     pub fn IsZoomed(h_wnd: isize) -> i32;
     pub fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
     pub fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MONITORINFO) -> i32;
@@ -1192,6 +1196,17 @@ pub fn set_tooltip_title(tooltip_hwnd: isize, icon: usize, title: &str) {
 #[inline]
 pub fn scale_dpi(px: i32, dpi: u32) -> i32 {
     ((px as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+/// Converts physical pixels at `dpi` back into 96-DPI logical pixels with symmetric rounding
+/// so `unscale_dpi(scale_dpi(v, dpi), dpi) == v` for all `dpi >= 96` (no 1px drift).
+pub fn unscale_dpi(px: i32, dpi: u32) -> i32 {
+    let d = dpi.max(96) as i64;
+    if px >= 0 {
+        ((px as i64 * 96 + d / 2) / d) as i32
+    } else {
+        ((px as i64 * 96 - d / 2) / d) as i32
+    }
 }
 
 /// Creates a crisp ClearType UI font (`Malgun Gothic` / `Segoe UI`) scaled to `dpi`.
