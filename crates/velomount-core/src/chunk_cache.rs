@@ -934,8 +934,9 @@ impl<B: StorageBackend> CacheCore<B> {
                             fetch_key.start_offset,
                             fetch_key.is_full,
                         );
-                        dc.put_async_for_namespace(
+                        dc.put_async_for_path(
                             &self.disk_cache_namespace,
+                            remote_path,
                             l2_key,
                             fetch_key.is_full,
                             arc.clone(),
@@ -1306,7 +1307,7 @@ impl<B: StorageBackend> ChunkCache<B> {
             start_offset,
             true,
         );
-        dc.put_async_for_namespace(&self.core.disk_cache_namespace, key, true, bytes);
+        dc.put_async_for_path(&self.core.disk_cache_namespace, remote_path, key, true, bytes);
     }
 
     /// Streams a verified post-upload local staging snapshot into the persistent L2 SSD cache in
@@ -1365,8 +1366,9 @@ impl<B: StorageBackend> ChunkCache<B> {
                 offset,
                 true,
             );
-            dc.put_async_for_namespace(
+            dc.put_async_for_path(
                 &self.core.disk_cache_namespace,
+                remote_path,
                 key,
                 true,
                 Arc::new(buf),
@@ -1389,6 +1391,16 @@ impl<B: StorageBackend> ChunkCache<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .invalidate_file(file_id)
+    }
+
+    /// Surgically invalidates persistent L2 SSD cache entries for `canonical_path` (and
+    /// optionally descendants when `include_prefix` is true) on overwrite/delete/rename.
+    pub fn invalidate_l2_path(&self, canonical_path: &str, include_prefix: bool) {
+        if let Some(ref dc) = self.core.disk_cache {
+            if !self.core.disk_cache_namespace.is_empty() {
+                dc.invalidate_path(&self.core.disk_cache_namespace, canonical_path, include_prefix);
+            }
+        }
     }
 
     /// Populates chunk 0 of `file_id` with a complete small-file payload immediately after a

@@ -480,10 +480,20 @@ impl<'a> ContentFingerprint<'a> {
     }
 }
 
+fn normalize_etag_for_l2_key(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim()
+}
+
 /// Computes a deterministic 128-bit content-addressed block key (`SHA-256` truncated to 16 bytes).
 ///
 /// Any change in remote file size, modification timestamp, ETag/cTag, or namespace epoch
 /// produces a completely distinct key — guaranteeing zero stale reads after remote edits.
+/// Weak ETag prefixes (`W/`) are normalized away so servers like Apache `mod_dav` that promote
+/// a same-second `W/"..."` to strong `"..."` after 1 second preserve L2 SSD cache hits.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_key(
     namespace: &str,
@@ -506,8 +516,9 @@ pub fn compute_block_key(
     h.update(last_write_time.to_le_bytes());
     match etag {
         Some(tag) => {
-            h.update((tag.len() as u32).to_le_bytes());
-            h.update(tag.as_bytes());
+            let norm = normalize_etag_for_l2_key(tag);
+            h.update((norm.len() as u32).to_le_bytes());
+            h.update(norm.as_bytes());
         }
         None => {
             h.update(0u32.to_le_bytes());
@@ -1378,6 +1389,8 @@ impl DailyAnalytics {
     }
 }
 
+type TrackedPathKeys = HashMap<(String, String), Vec<(bool, [u8; 16])>>;
+
 struct DiskCacheCore {
     config: DiskCacheConfig,
     crypto: CryptoRuntime,
@@ -1386,6 +1399,11 @@ struct DiskCacheCore {
     namespace_epochs: RwLock<HashMap<String, u64>>,
     namespace_ids: RwLock<HashMap<String, u16>>,
     next_namespace_id: AtomicU64,
+    /// Per-path invalidation epochs keyed by `(namespace, canonical_path_lowercase)` so same-second
+    /// same-size overwrites on 1s-mtime backends (SFTP/FTP/NFS) can never read stale L2 blocks.
+    path_epochs: RwLock<HashMap<(String, String), u64>>,
+    /// Tracks L2 block keys written per `(namespace, canonical_path_lowercase)` for surgical slot removal.
+    path_keys: RwLock<TrackedPathKeys>,
     write_budget: Mutex<WriteBudget>,
     manifest_lock: Mutex<()>,
     nonce_epoch: AtomicU64,
@@ -1679,6 +1697,134 @@ impl DiskCacheCore {
             .unwrap_or(0)
     }
 
+    fn effective_epoch(&self, namespace: &str, canonical_path: &str) -> u64 {
+        let base = self.namespace_epoch(namespace);
+        let path_ep = {
+            let map = self.path_epochs.read().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                0
+            } else {
+                map.get(&(namespace.to_string(), canonical_path.to_lowercase()))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        };
+        if path_ep == 0 {
+            base
+        } else {
+            base ^ path_ep.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        }
+    }
+
+    fn record_path_key(&self, namespace: &str, canonical_path: &str, is_full: bool, key: [u8; 16]) {
+        if namespace.is_empty() || canonical_path.is_empty() {
+            return;
+        }
+        let mut map = self.path_keys.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 16_384 {
+            map.clear();
+        }
+        let entry = map
+            .entry((namespace.to_string(), canonical_path.to_lowercase()))
+            .or_default();
+        if entry.len() < 256 && !entry.contains(&(is_full, key)) {
+            entry.push((is_full, key));
+        }
+    }
+
+    fn evict_tracked_keys(&self, keys: Vec<(bool, [u8; 16])>) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut full_keys = Vec::new();
+        let mut sub_keys = Vec::new();
+        for (is_full, k) in keys {
+            if is_full {
+                full_keys.push(k);
+            } else {
+                sub_keys.push(k);
+            }
+        }
+        for (zone, target_keys) in [(&self.full_zone, full_keys), (&self.sub_zone, sub_keys)] {
+            if target_keys.is_empty() {
+                continue;
+            }
+            let mut idx = zone.index.write().unwrap_or_else(|e| e.into_inner());
+            let mut evicted_sids = HashSet::new();
+            for k in target_keys {
+                if let Some(meta) = idx.key_to_slot.get(&k).copied() {
+                    let sid = meta.slot_id;
+                    if !idx.in_flight_slots.contains(&sid) {
+                        let _ = idx.remove_slot_mapping(sid);
+                        zone.freqs[sid as usize].store(0, Ordering::Release);
+                        idx.free_slots.push(sid);
+                        evicted_sids.insert(sid);
+                    }
+                }
+            }
+            if !evicted_sids.is_empty() {
+                idx.small_queue.retain(|sid| !evicted_sids.contains(sid));
+                idx.main_queue.retain(|sid| !evicted_sids.contains(sid));
+                self.dirty_since_save.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn invalidate_path(&self, namespace: &str, canonical_path: &str, include_prefix: bool) {
+        if namespace.is_empty() || canonical_path.is_empty() {
+            return;
+        }
+        let lower = canonical_path.to_lowercase();
+        let prefix = if lower == "/" {
+            String::from("/")
+        } else {
+            format!("{lower}/")
+        };
+
+        // 1. Bump per-path epoch so any in-flight async writes for the prior content can never
+        //    match future lookups even within the same 1-second server mtime window.
+        {
+            let mut eps = self.path_epochs.write().unwrap_or_else(|e| e.into_inner());
+            if eps.len() > 16_384 {
+                eps.clear();
+            }
+            let ent = eps.entry((namespace.to_string(), lower.clone())).or_insert(0);
+            *ent = ent.saturating_add(1);
+            if include_prefix {
+                for ((ns, p), ep) in eps.iter_mut() {
+                    if ns == namespace && (lower == "/" || p.starts_with(&prefix)) {
+                        *ep = ep.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 2. Surgically remove tracked slots from zone indexes so stale blocks are also purged
+        //    from persisted `index.vmeta` across full app restarts.
+        let tracked: Vec<(bool, [u8; 16])> = {
+            let mut pk = self.path_keys.write().unwrap_or_else(|e| e.into_inner());
+            if include_prefix {
+                let matching: Vec<(String, String)> = pk
+                    .keys()
+                    .filter(|(ns, p)| {
+                        ns == namespace && (*p == lower || lower == "/" || p.starts_with(&prefix))
+                    })
+                    .cloned()
+                    .collect();
+                let mut out = Vec::new();
+                for k in matching {
+                    if let Some(v) = pk.remove(&k) {
+                        out.extend(v);
+                    }
+                }
+                out
+            } else {
+                pk.remove(&(namespace.to_string(), lower)).unwrap_or_default()
+            }
+        };
+        self.evict_tracked_keys(tracked);
+    }
+
     fn namespace_id(&self, namespace: &str) -> u16 {
         if namespace.is_empty() {
             return 0;
@@ -1748,6 +1894,14 @@ impl DiskCacheCore {
         }
 
         self.dirty_since_save.store(true, Ordering::Release);
+        self.path_epochs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(ns, _), _| ns != namespace);
+        self.path_keys
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(ns, _), _| ns != namespace);
         new_epoch
     }
 
@@ -2208,6 +2362,14 @@ impl DiskCacheCore {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.namespace_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.path_epochs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.path_keys
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -2703,6 +2865,8 @@ impl DiskBlockCache {
             namespace_epochs: RwLock::new(HashMap::new()),
             namespace_ids: RwLock::new(HashMap::new()),
             next_namespace_id: AtomicU64::new(1),
+            path_epochs: RwLock::new(HashMap::new()),
+            path_keys: RwLock::new(HashMap::new()),
             write_budget: Mutex::new(WriteBudget::new(write_limit)),
             manifest_lock: Mutex::new(()),
             nonce_epoch: AtomicU64::new(u64::from(initial_epoch)),
@@ -2840,7 +3004,7 @@ impl DiskBlockCache {
         start_offset: u64,
         is_full: bool,
     ) -> [u8; 16] {
-        let ep = self.core.namespace_epoch(namespace);
+        let ep = self.core.effective_epoch(namespace, canonical_path);
         compute_block_key(
             namespace,
             ep,
@@ -2851,6 +3015,26 @@ impl DiskBlockCache {
             start_offset,
             is_full,
         )
+    }
+
+    /// Non-blocking async submission tagged with both `namespace` and `canonical_path` so
+    /// surgical per-file invalidation (`invalidate_path`) can evict prior slots on overwrite.
+    pub fn put_async_for_path(
+        &self,
+        namespace: &str,
+        canonical_path: &str,
+        key: [u8; 16],
+        is_full: bool,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        self.core.record_path_key(namespace, canonical_path, is_full, key);
+        self.put_async_for_namespace(namespace, key, is_full, bytes);
+    }
+
+    /// Surgically invalidates L2 cached blocks for `canonical_path` (and optionally all
+    /// descendants when `include_prefix` is true) without disturbing any other cached files.
+    pub fn invalidate_path(&self, namespace: &str, canonical_path: &str, include_prefix: bool) {
+        self.core.invalidate_path(namespace, canonical_path, include_prefix);
     }
 
     /// Lock-free concurrent positional read from the L2 SSD slab store.
@@ -3638,6 +3822,43 @@ mod tests {
             "pressured tail slab full_0001.vcache must be deleted"
         );
         assert!(cache.stats().full_slots_used < 16);
+
+        cache.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weak_etag_normalization_and_surgical_path_invalidation() {
+        let dir = unique_tmp_dir("weak_etag_inv");
+        let cfg = base_test_config(dir.clone());
+        let cache = DiskBlockCache::open_resilient(cfg).unwrap();
+
+        let fp_weak = ContentFingerprint::new(256 * 1024, 1_700_000_000, Some("W/\"abc-123\""));
+        let fp_strong = ContentFingerprint::new(256 * 1024, 1_700_000_000, Some("\"abc-123\""));
+
+        // Weak ETag promoted to Strong ETag after 1s MUST map to the exact same L2 key!
+        let k_weak = cache.block_key("dav1", "/a.bin", fp_weak, 0, true);
+        let k_strong = cache.block_key("dav1", "/a.bin", fp_strong, 0, true);
+        assert_eq!(k_weak, k_strong);
+
+        let payload_a = Arc::new(vec![0x11u8; 256 * 1024]);
+        let payload_b = Arc::new(vec![0x22u8; 256 * 1024]);
+        cache.put_async_for_path("dav1", "/a.bin", k_weak, true, payload_a);
+        let k_b = cache.block_key("dav1", "/b.bin", fp_strong, 0, true);
+        cache.put_async_for_path("dav1", "/b.bin", k_b, true, payload_b);
+        cache.flush_blocking();
+
+        assert!(cache.get_by_key(&k_strong, true).is_some());
+        assert!(cache.get_by_key(&k_b, true).is_some());
+
+        // Surgically invalidate `/a.bin` only -> `/a.bin` misses (even with identical size+mtime+etag),
+        // while sibling `/b.bin` remains hot in L2!
+        cache.invalidate_path("dav1", "/a.bin", false);
+        let k_a_after = cache.block_key("dav1", "/a.bin", fp_strong, 0, true);
+        assert_ne!(k_a_after, k_strong);
+        assert!(cache.get_by_key(&k_a_after, true).is_none());
+        assert!(cache.get_by_key(&k_strong, true).is_none());
+        assert!(cache.get_by_key(&k_b, true).is_some());
 
         cache.shutdown();
         let _ = fs::remove_dir_all(&dir);

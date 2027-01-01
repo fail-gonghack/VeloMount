@@ -631,6 +631,7 @@ impl<B: StorageBackend> FileLockManager<B> {
         let old_lockfile_move = {
             let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
             st.peers.remove(&old_k);
+            st.peers.remove(&new_k);
             if let Some(mut owned) = st.owned.remove(&old_k) {
                 let mut move_pair = None;
                 owned.canonical_path = new_norm.clone();
@@ -640,9 +641,15 @@ impl<B: StorageBackend> FileLockManager<B> {
                         move_pair = Some((prev_lp, new_lp));
                     }
                 }
-                st.owned.entry(new_k).or_insert(owned);
+                st.owned.insert(new_k, owned);
                 move_pair
             } else {
+                // If `src` had no lock and replaced a previously deferred-unlock destination
+                // (`ref_count == 0`), clear the replaced destination's stale lock entry so
+                // future operations on `new_canonical` never send an obsolete lock token.
+                if st.owned.get(&new_k).is_some_and(|e| e.ref_count == 0) {
+                    st.owned.remove(&new_k);
+                }
                 None
             }
         };

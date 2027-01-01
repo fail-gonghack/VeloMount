@@ -862,6 +862,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         }
 
         let info = self.effective_file_info(&node);
+        self.chunk_cache.invalidate_l2_path(&node.canonical_path, false);
         let direct_write_active = self.staging.is_none();
         let initial_wt = if direct_write_active
             && self.chunk_cache.effective_write_through_limit() > 0
@@ -1013,6 +1014,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         self.ensure_write_lock_for_handle(context, &canonical)?;
 
         let inv_gen = self.chunk_cache.invalidate_file(context.file_id);
+        self.chunk_cache.invalidate_l2_path(&canonical, false);
 
         let updated_md = match &self.staging {
             None => {
@@ -1047,6 +1049,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 }
                 if !context.staged_dirty_writer.swap(true, Ordering::AcqRel) {
                     staging.mark_writer_handle(context.file_id);
+                    self.chunk_cache.invalidate_l2_path(&canonical, false);
                 }
                 RemoteMetadata {
                     size: 0,
@@ -1127,6 +1130,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     .unwrap_or_else(|e| e.into_inner()) = None;
                 self.file_lock.on_deleted(&canonical);
                 self.chunk_cache.invalidate_file(context.file_id);
+                self.chunk_cache.invalidate_l2_path(&canonical, context.is_dir);
                 self.meta_cache.on_removed(&canonical);
                 self.attr_overrides
                     .lock()
@@ -1272,7 +1276,9 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                     buf.len()
                 };
 
-                context.direct_write_active.store(true, Ordering::Release);
+                if !context.direct_write_active.swap(true, Ordering::AcqRel) {
+                    self.chunk_cache.invalidate_l2_path(&canonical, false);
+                }
                 let new_md = match self.backend.write_at(&canonical, start, &buf[..write_len]) {
                     Ok(md) => md,
                     Err(e) => {
@@ -1318,6 +1324,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 }
                 if !context.staged_dirty_writer.swap(true, Ordering::AcqRel) {
                     staging.mark_writer_handle(context.file_id);
+                    self.chunk_cache.invalidate_l2_path(&canonical, false);
                 }
                 // App companion lock files (`~$*`, `.~lock.*#`, `*.dwl*`) often stay open while
                 // the document is edited; push them promptly so sibling PCs observe them right away.
@@ -1467,6 +1474,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
         self.ensure_write_lock_for_handle(context, &canonical)?;
 
         let inv_gen = self.chunk_cache.invalidate_file(context.file_id);
+        self.chunk_cache.invalidate_l2_path(&canonical, false);
 
         match &self.staging {
             None => {
@@ -1506,6 +1514,7 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
                 }
                 if !context.staged_dirty_writer.swap(true, Ordering::AcqRel) {
                     staging.mark_writer_handle(context.file_id);
+                    self.chunk_cache.invalidate_l2_path(&canonical, false);
                 }
                 let new_md = RemoteMetadata {
                     size: sz,
@@ -1704,6 +1713,10 @@ impl<B: StorageBackend> FileSystem for VeloVfs<B> {
             }
         }
         self.chunk_cache.invalidate_file(src_node.index_number);
+        self.chunk_cache
+            .invalidate_l2_path(&src_node.canonical_path, src_node.metadata.is_dir());
+        self.chunk_cache
+            .invalidate_l2_path(&dst_canonical, src_node.metadata.is_dir());
         self.meta_cache.on_renamed_with_meta(
             &src_node.canonical_path,
             &dst_canonical,

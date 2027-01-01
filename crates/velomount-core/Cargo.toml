@@ -19,6 +19,7 @@ cloud = [
     "dep:reqwest",
     "dep:http",
     "dep:bytes",
+    "dep:futures-core",
     "dep:percent-encoding",
     "dep:serde",
     "dep:serde_json",
@@ -57,6 +58,7 @@ rustls-native-certs = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 encoding_rs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

@@ -2927,6 +2927,7 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
+ "futures-core",
  "getrandom 0.4.4",
  "hmac",
  "http",

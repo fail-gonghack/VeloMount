@@ -1468,8 +1468,9 @@ impl DualPlaneTransport {
                 }
             }
             if let Some((evict_key, _, evict_lock)) = oldest {
-                map.remove(&evict_key);
-                self.write_handle_count.store(map.len(), Ordering::Release);
+                // Keep `evict_lock` registered in `write_handles` until `close_clean` commits
+                // all buffered/in-flight writes to the server so concurrent readers serialize
+                // on `evict_lock` instead of reading uncommitted remote bytes!
                 drop(map);
                 let mut h_guard = evict_lock.lock().await;
                 if let Some(active) = h_guard.take() {
@@ -1479,6 +1480,17 @@ impl DualPlaneTransport {
                 }
                 drop(h_guard);
                 map = self.write_handles.lock().await;
+                let still_empty = map.get(&evict_key).is_some_and(|cur| {
+                    Arc::ptr_eq(cur, &evict_lock)
+                        && cur.try_lock().is_ok_and(|g| g.is_none())
+                });
+                if still_empty {
+                    map.remove(&evict_key);
+                    self.write_handle_count.store(map.len(), Ordering::Release);
+                }
+                if let Some(existing) = map.get(remote_path) {
+                    return Some(existing.clone());
+                }
             }
         }
 
@@ -1524,27 +1536,26 @@ impl DualPlaneTransport {
         } else {
             format!("{remote_path}/")
         };
-        let locks: Vec<Arc<AsyncMutex<Option<ActiveWriteHandle>>>> = {
+        // Keep matching entry locks registered in `write_handles` while `close_clean` flushes
+        // buffered & pipelined bytes so concurrent `read_at` / `stat` / `write_at` callers
+        // serialize on the per-path mutex instead of observing uncommitted remote bytes!
+        let targets: Vec<(String, Arc<AsyncMutex<Option<ActiveWriteHandle>>>)> = {
             if self.write_handle_count.load(Ordering::Acquire) == 0 {
                 return Ok(());
             }
-            let mut map = self.write_handles.lock().await;
-            let keys: Vec<String> = map
-                .keys()
-                .filter(|k| {
+            let map = self.write_handles.lock().await;
+            map.iter()
+                .filter(|(k, _)| {
                     k.as_str() == remote_path
                         || (include_prefix && (remote_path == "/" || k.starts_with(&prefix)))
                 })
-                .cloned()
-                .collect();
-            let removed = keys.into_iter().filter_map(|k| map.remove(&k)).collect();
-            self.write_handle_count.store(map.len(), Ordering::Release);
-            removed
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
 
         let mut first_err: Option<BackendError> = None;
         let stall = self.config.effective_stall_timeout();
-        for lock in locks {
+        for (_, lock) in &targets {
             let mut guard = lock.lock().await;
             if let Some(active) = guard.take() {
                 if let Err(e) = active.close_clean(stall, self).await {
@@ -1553,6 +1564,19 @@ impl DualPlaneTransport {
                     }
                 }
             }
+        }
+
+        if !targets.is_empty() {
+            let mut map = self.write_handles.lock().await;
+            for (k, lock) in targets {
+                let still_empty = map.get(&k).is_some_and(|cur| {
+                    Arc::ptr_eq(cur, &lock) && cur.try_lock().is_ok_and(|g| g.is_none())
+                });
+                if still_empty {
+                    map.remove(&k);
+                }
+            }
+            self.write_handle_count.store(map.len(), Ordering::Release);
         }
         match first_err {
             Some(e) => Err(e),

@@ -5,16 +5,20 @@
 //! `If-Match` / `If` (`PUT`, `MOVE`, `DELETE`) HTTP client built directly on VeloMount's
 //! `reqwest` + `TlsCertPolicy` + RFC 7616 Digest pipeline with zero additional dependencies.
 
-use std::io::Seek;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use bytes::Bytes;
+use futures_core::Stream;
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
+use tokio::io::{AsyncRead, ReadBuf};
 use winfsp_dl::now_filetime;
 
 use crate::backend::{
@@ -52,10 +56,68 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'+');
 
 const OWNER_TAG_PREFIX: &str = " [velomount:";
-/// Files larger than 256 KiB stream directly from disk via `reqwest::Body::from(tokio::fs::File)`
-/// with a fixed `Content-Length` header (~8 KiB RAM) instead of loading into memory.
+/// Files larger than 256 KiB stream directly from disk via `ProgressFileStream` (64 KiB chunks)
+/// with a fixed `Content-Length` header instead of buffering the entire file in memory.
 const WEBDAV_STREAMING_THRESHOLD_BYTES: u64 = 256 * 1024;
+const WEBDAV_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const WEBDAV_STALL_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
+
+/// Single-owner async file stream reporting lock-free read progress via an `AtomicU64`.
+///
+/// Crucially avoids `File::try_clone()` + `stream_position()` on a duplicated Windows handle:
+/// on Windows, `SetFilePointerEx(h, 0, FILE_CURRENT)` executes a non-atomic query+set on the
+/// shared `FILE_OBJECT->CurrentByteOffset` that races with concurrent `ReadFile`, silently
+/// rewinding the stream by one chunk and corrupting uploaded files!
+struct ProgressFileStream {
+    file: tokio::fs::File,
+    buf: Vec<u8>,
+    bytes_read: Arc<AtomicU64>,
+    remaining: u64,
+}
+
+impl ProgressFileStream {
+    fn new(file: tokio::fs::File, total_len: u64, bytes_read: Arc<AtomicU64>) -> Self {
+        let cap = (total_len as usize).clamp(4096, WEBDAV_STREAM_CHUNK_BYTES);
+        Self {
+            file,
+            buf: vec![0u8; cap],
+            bytes_read,
+            remaining: total_len,
+        }
+    }
+}
+
+impl Stream for ProgressFileStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let max_want = (this.remaining as usize).min(this.buf.len());
+        let mut read_buf = ReadBuf::new(&mut this.buf[..max_want]);
+        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                this.remaining = 0;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    this.remaining = 0;
+                    Poll::Ready(None)
+                } else {
+                    let n_u64 = n as u64;
+                    this.remaining = this.remaining.saturating_sub(n_u64);
+                    this.bytes_read.fetch_add(n_u64, Ordering::Relaxed);
+                    Poll::Ready(Some(Ok(Bytes::copy_from_slice(read_buf.filled()))))
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 enum WebDavAuth {
@@ -633,15 +695,16 @@ impl WebDavDavClient {
                 .metadata()
                 .map(|m| m.len())
                 .unwrap_or(expected_size);
-            let mut offset_probe = std_file.try_clone().ok();
             let tokio_file = tokio::fs::File::from_std(std_file);
+            let bytes_read = Arc::new(AtomicU64::new(0));
+            let stream = ProgressFileStream::new(tokio_file, actual_len, bytes_read.clone());
 
             let mut req = self
                 .client
                 .request(Method::PUT, url_str)
                 .headers(extra_headers.clone())
                 .header(CONTENT_LENGTH, actual_len)
-                .body(reqwest::Body::from(tokio_file));
+                .body(reqwest::Body::wrap_stream(stream));
             if let Some(hv) = auth_hdr {
                 req = req.header(AUTHORIZATION, hv);
             }
@@ -660,15 +723,11 @@ impl WebDavDavClient {
                         break res.map_err(map_reqwest_err)?;
                     }
                     _ = ticker.tick() => {
-                        if let Some(ref mut probe) = offset_probe {
-                            if let Ok(pos) = probe.stream_position() {
-                                let clamped = pos.min(actual_len);
-                                if clamped > last_pos {
-                                    last_pos = clamped;
-                                    last_progress_at = Instant::now();
-                                    on_progress(clamped);
-                                }
-                            }
+                        let clamped = bytes_read.load(Ordering::Relaxed).min(actual_len);
+                        if clamped > last_pos {
+                            last_pos = clamped;
+                            last_progress_at = Instant::now();
+                            on_progress(clamped);
                         }
                         if last_progress_at.elapsed() >= stall_timeout {
                             return Err(BackendError::Timeout);
@@ -676,7 +735,6 @@ impl WebDavDavClient {
                     }
                 }
             };
-            drop(offset_probe);
 
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 if let WebDavAuth::BasicOrDigest { digest, .. } = &self.auth {
@@ -708,7 +766,13 @@ impl WebDavDavClient {
         let url_str = self.build_url(rel_path, false)?;
 
         let mut headers = HeaderMap::new();
-        if let Some(etag) = expected_etag.map(str::trim).filter(|s| !s.is_empty()) {
+        // RFC 7232 §3.1: `If-Match` strictly uses strong comparison; sending a Weak ETag
+        // (`W/"..."`, which Apache `mod_dav` emits for same-second writes) unconditionally
+        // triggers HTTP 412 Precondition Failed even when nobody else modified the file!
+        if let Some(etag) = expected_etag
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_weak_etag(s))
+        {
             let formatted_etag = format_if_match_etag(etag);
             if let Ok(hv) = HeaderValue::from_str(&formatted_etag) {
                 headers.insert(IF_MATCH, hv);
@@ -720,20 +784,46 @@ impl WebDavDavClient {
             }
         }
 
-        let resp = if expected_size > WEBDAV_STREAMING_THRESHOLD_BYTES {
-            self.send_streaming_put(&url_str, headers, staged_path, expected_size, on_progress)
-                .await?
-        } else {
-            let data = if expected_size == 0 {
-                Vec::new()
+        // Retry transient connection drops (e.g. server closing an idle HTTP/1.1 keep-alive
+        // socket at `MaxKeepAliveRequests` right as PUT starts) since PUT is idempotent.
+        let mut resp_opt: Option<reqwest::Response> = None;
+        for attempt in 0..3u8 {
+            let attempt_res = if expected_size > WEBDAV_STREAMING_THRESHOLD_BYTES {
+                self.send_streaming_put(
+                    &url_str,
+                    headers.clone(),
+                    staged_path,
+                    expected_size,
+                    on_progress,
+                )
+                .await
             } else {
-                tokio::fs::read(staged_path)
+                let data = if expected_size == 0 {
+                    Vec::new()
+                } else {
+                    tokio::fs::read(staged_path)
+                        .await
+                        .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?
+                };
+                self.send_authed(Method::PUT, &url_str, headers.clone(), data, self.io_timeout)
                     .await
-                    .map_err(|e| BackendError::Io(format!("failed reading staged file: {e}")))?
             };
-            self.send_authed(Method::PUT, &url_str, headers, data, self.io_timeout)
-                .await?
-        };
+
+            match attempt_res {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(BackendError::Io(ref msg))
+                    if attempt < 2 && msg.starts_with("WebDAV HTTP error:") =>
+                {
+                    let backoff_ms = if attempt == 0 { 120 } else { 350 };
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| BackendError::Io(String::from("WebDAV PUT retry exhausted")))?;
 
         match resp.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
@@ -839,9 +929,26 @@ impl WebDavDavClient {
         src_token: Option<&str>,
         dst_token: Option<&str>,
     ) -> BackendResult<()> {
+        let had_lock_tokens = src_token
+            .map(strip_angle_brackets)
+            .is_some_and(|s| !s.is_empty())
+            || dst_token
+                .map(strip_angle_brackets)
+                .is_some_and(|s| !s.is_empty());
+
         let mut status = self
             .send_move_once(src_path, dst_path, is_dir, overwrite, src_token, dst_token)
             .await?;
+
+        // When `Overwrite: T` is sent together with an `If:` lock-token precondition and the
+        // server responds `412 Precondition Failed`, our previously cached lock token was just
+        // unlocked/expired (e.g. a deferred upload unlock completed concurrently). Retry once
+        // without `If:`: if another user holds a lock, the server will accurately reject with `423`.
+        if status == StatusCode::PRECONDITION_FAILED && overwrite && had_lock_tokens {
+            status = self
+                .send_move_once(src_path, dst_path, is_dir, overwrite, None, None)
+                .await?;
+        }
 
         if is_dir
             && (matches!(
@@ -856,6 +963,11 @@ impl WebDavDavClient {
             status = self
                 .send_move_once(src_path, dst_path, false, overwrite, src_token, dst_token)
                 .await?;
+            if status == StatusCode::PRECONDITION_FAILED && overwrite && had_lock_tokens {
+                status = self
+                    .send_move_once(src_path, dst_path, false, overwrite, None, None)
+                    .await?;
+            }
         }
 
         match status {
@@ -899,7 +1011,21 @@ impl WebDavDavClient {
             .send_authed(Method::DELETE, &url_str, headers, Vec::new(), self.op_timeout)
             .await?;
 
-        match resp.status() {
+        let status = if resp.status() == StatusCode::PRECONDITION_FAILED
+            && lock_token
+                .map(strip_angle_brackets)
+                .is_some_and(|s| !s.is_empty())
+        {
+            // Our cached lock token was just unlocked/expired; retry once without `If:`
+            // (a lock held by another user will still be rejected with `423 Locked`).
+            self.send_authed(Method::DELETE, &url_str, HeaderMap::new(), Vec::new(), self.op_timeout)
+                .await?
+                .status()
+        } else {
+            resp.status()
+        };
+
+        match status {
             StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED => Ok(()),
             StatusCode::NOT_FOUND => Err(BackendError::NotFound),
             StatusCode::LOCKED => {
@@ -1169,6 +1295,11 @@ fn encode_rel_segments(path: &str) -> String {
 
 fn decode_url_path(raw: &str) -> String {
     percent_decode_str(raw).decode_utf8_lossy().into_owned()
+}
+
+fn is_weak_etag(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("W/") || t.starts_with("w/")
 }
 
 fn format_if_match_etag(raw: &str) -> String {
@@ -1573,6 +1704,126 @@ mod tests {
             assert_eq!(got_hash.lock().unwrap().as_deref(), Some(expected_hash.as_slice()));
             assert_eq!(md.etag.as_deref(), Some("\"stream-ok\""));
             assert_eq!(max_progress.load(Ordering::SeqCst), payload_len as u64);
+        });
+    }
+
+    #[test]
+    fn webdav_streaming_put_byte_integrity_under_throttled_link() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let payload_len = 524_288usize;
+            let payload: Vec<u8> = (0..payload_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 8).wrapping_mul(17) ^ (i >> 12)) & 0xFF) as u8)
+                .collect();
+            let tmp_file = std::env::temp_dir().join(format!(
+                "velomount_dav_stream_integrity_{}.bin",
+                now_filetime()
+            ));
+            std::fs::write(&tmp_file, &payload).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let expected = Arc::new(payload);
+            let exp_srv = expected.clone();
+            let corrupt_report = Arc::new(std::sync::Mutex::new(Option::<String>::None));
+            let corr_srv = corrupt_report.clone();
+            let rounds = 4usize;
+
+            let srv = tokio::spawn(async move {
+                for r in 0..rounds {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    // Handle multiple requests on keep-alive connection or single request
+                    let mut buf = Vec::with_capacity(payload_len + 1024);
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let cl: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + cl {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[hdr_end..buf.len().min(hdr_end + cl)];
+                    if body != &exp_srv[..] {
+                        let diff = body
+                            .iter()
+                            .zip(exp_srv.iter())
+                            .position(|(a, b)| a != b);
+                        *corr_srv.lock().unwrap() = Some(format!(
+                            "round {r}: len={} vs {}, first_diff={diff:?}",
+                            body.len(),
+                            exp_srv.len()
+                        ));
+                    }
+                    let resp = "HTTP/1.1 201 Created\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let endpoint = format!("http://{addr}/dav");
+            let pw = SecretString::new("s3cr3t");
+            let (dav, _) = WebDavDavClient::new(
+                &endpoint,
+                "/",
+                Some("tester"),
+                Some(&pw),
+                None,
+                &TlsCertPolicy::SystemRoots,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            dav.digest_probed.store(true, Ordering::Release);
+
+            for r in 0..rounds {
+                dav.put_streaming(
+                    &format!("/f_{r}.bin"),
+                    &tmp_file,
+                    payload_len as u64,
+                    None,
+                    None,
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            }
+
+            let _ = srv.await;
+            let _ = std::fs::remove_file(&tmp_file);
+            let msg_opt = corrupt_report.lock().unwrap().take();
+            if let Some(msg) = msg_opt {
+                panic!("send_streaming_put corrupted wire payload: {msg}");
+            }
         });
     }
 

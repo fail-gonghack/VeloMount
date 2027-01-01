@@ -963,6 +963,31 @@ impl StorageBackend for CloudBackend {
             match self.op.read_with(&file_key).range(offset..end).await {
                 Ok(buffer) => Ok(buffer.to_bytes()),
                 Err(err) if err.kind() == ErrorKind::RangeNotSatisfied => Ok(Default::default()),
+                Err(err)
+                    if err.kind() == ErrorKind::Unexpected
+                        && err.to_string().contains("too little data") =>
+                {
+                    // OpenDAL strictly validates closed `offset..end` range lengths and errors
+                    // when `end` extends past the actual remote EOF (e.g. direct `read_at` calls
+                    // or a file that shrank remotely). Clamp to live `stat` size and retry once.
+                    let live_size = self
+                        .op
+                        .stat(&file_key)
+                        .await
+                        .map_err(map_opendal_err)?
+                        .content_length();
+                    if offset >= live_size {
+                        return Ok(Default::default());
+                    }
+                    let clamped_end = end.min(live_size);
+                    match self.op.read_with(&file_key).range(offset..clamped_end).await {
+                        Ok(buffer) => Ok(buffer.to_bytes()),
+                        Err(e2) if e2.kind() == ErrorKind::RangeNotSatisfied => {
+                            Ok(Default::default())
+                        }
+                        Err(e2) => Err(map_opendal_err(e2)),
+                    }
+                }
                 Err(err) => Err(map_opendal_err(err)),
             }
         })?;
@@ -1089,10 +1114,16 @@ impl StorageBackend for CloudBackend {
                         on_progress,
                     )
                     .await?;
-                if md.etag.is_none() {
-                    if let Ok(fresh) = self.op.stat(&file_key).await {
-                        md = metadata_to_remote(&fresh);
+                // Always fetch authoritative server metadata (`PROPFIND` `Last-Modified`, `ETag`,
+                // `Content-Length`) after PUT so `StagingManager`'s conflict fingerprint and L2 SSD
+                // Write-Through keys match the server clock/format instead of client `now_filetime()`.
+                let put_etag = md.etag.clone();
+                if let Ok(fresh) = self.op.stat(&file_key).await {
+                    let mut auth_md = metadata_to_remote(&fresh);
+                    if auth_md.etag.is_none() {
+                        auth_md.etag = put_etag;
                     }
+                    md = auth_md;
                 }
                 Ok(md)
             });
@@ -3568,5 +3599,34 @@ mod tests {
         assert_eq!(folder_name.lock().unwrap().as_str(), "Work_2026");
         assert!(backend.stat("/Work_2026").unwrap().is_dir());
         assert_eq!(backend.stat("/Work"), Err(BackendError::NotFound));
+    }
+
+    #[test]
+    fn read_at_handles_buffer_larger_than_file_cleanly() {
+        ensure_cloud_runtime_initialized();
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let backend = CloudBackend::from_operator(op, false).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_cloud_short_read_{}.bin",
+            winfsp_dl::now_filetime()
+        ));
+        let payload: Vec<u8> = (0..43_766usize).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&tmp, &payload).unwrap();
+        backend
+            .put_staged_file("/short.bin", &tmp, payload.len() as u64)
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut big_buf = vec![0u8; 512 * 1024];
+        let n = backend
+            .read_at("/short.bin", 0, &mut big_buf)
+            .expect("read_at with buffer > file_size must return actual bytes without error");
+        assert_eq!(n, payload.len());
+        assert_eq!(&big_buf[..n], &payload[..]);
+
+        let eof_n = backend
+            .read_at("/short.bin", payload.len() as u64 + 100, &mut big_buf)
+            .expect("read_at past EOF must return Ok(0)");
+        assert_eq!(eof_n, 0);
     }
 }

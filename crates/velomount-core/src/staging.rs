@@ -87,6 +87,21 @@ fn sanitize_filename_tag(raw: &str) -> String {
     }
 }
 
+fn is_strong_etag(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && !t.starts_with("W/") && !t.starts_with("w/")
+}
+
+fn normalize_etag_weak(raw: &str) -> &str {
+    let t = raw.trim();
+    let stripped = t
+        .strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim();
+    stripped.trim_matches('"')
+}
+
 /// Formats a conflict backup path preserving parent directory and file extension, e.g.
 /// `"/Docs/Report.xlsx"` -> `"/Docs/Report (conflict - OFFICE-PC - 20261226-143012).xlsx"`.
 pub fn build_conflict_copy_path(remote_path: &str, host_tag: &str) -> String {
@@ -1280,9 +1295,11 @@ impl<B: StorageBackend> StagingManager<B> {
                 && !st.uploading
             {
                 st.close_active_file();
+                let sz = st.size;
+                st.size = 0;
                 self.core
                     .total_staged_bytes
-                    .fetch_sub(st.size, Ordering::SeqCst);
+                    .fetch_sub(sz, Ordering::SeqCst);
                 remove_stage_files(&st.local_path);
                 drop(st);
                 if map
@@ -1541,8 +1558,13 @@ impl<B: StorageBackend> StagingManager<B> {
         }
     }
 
-    /// Cancels and deletes any staged data for `file_id` (called on 2-phase `CleanupFlags::DELETE`).
-    /// Returns `exists_on_remote` so the caller knows whether `backend.remove_file` is needed.
+    /// Cancels and deletes any staged data for `file_id` (called on 2-phase `CleanupFlags::DELETE`
+    /// or before replacing an existing destination file via `rename`).
+    ///
+    /// If a background worker is already uploading `file_id`, waits for that in-flight upload to
+    /// settle before returning so an old upload can never resurrect a deleted file/folder or
+    /// overwrite a newly recreated file at the same path. Returns `exists_on_remote` so the caller
+    /// knows whether `backend.remove_file` is needed.
     pub fn discard(&self, file_id: u64) -> bool {
         let removed = self
             .core
@@ -1556,14 +1578,17 @@ impl<B: StorageBackend> StagingManager<B> {
         let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         st.deleted = true;
         st.close_active_file();
-        let existed_remote = st.exists_on_remote;
-        let _ = self.adjust_staged_bytes(st.size, 0);
-        st.size = 0;
-        // If an in-flight worker is actively reading `st.local_path`, defer deletion until the
-        // worker drops its read handle (avoiding Windows `ERROR_SHARING_VIOLATION`).
-        if st.active_upload_path.as_ref() != Some(&st.local_path) {
-            remove_stage_files(&st.local_path);
+        while st.uploading {
+            st = entry
+                .upload_cvar
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
         }
+        let existed_remote = st.exists_on_remote;
+        let sz = st.size;
+        st.size = 0;
+        let _ = self.adjust_staged_bytes(sz, 0);
+        remove_stage_files(&st.local_path);
         entry.upload_cvar.notify_all();
         existed_remote
     }
@@ -1928,9 +1953,14 @@ impl<B: StorageBackend> StagingManager<B> {
         };
 
         let check_conflict = core.conflict_protection && exists_on_remote;
+        // RFC 7232 §3.1: `If-Match` strictly mandates strong ETag comparison; sending a Weak ETag
+        // (`W/"..."`, emitted by Apache `mod_dav` on same-second writes) unconditionally fails
+        // with HTTP 412 even on our own unchanged file. Use `If-Match` only for Strong ETags and
+        // fall back to weak-normalized preflight `stat` checks for Weak/missing ETags.
+        let has_strong_etag = base_etag.is_some_and(is_strong_etag);
         let primary_res = if check_conflict
             && core.backend.supports_conditional_put()
-            && base_etag.is_some()
+            && has_strong_etag
         {
             core.backend.put_staged_file_with_progress(
                 remote_path,
@@ -1941,13 +1971,14 @@ impl<B: StorageBackend> StagingManager<B> {
                 &on_progress,
             )
         } else {
-            // For backends without server-side `If-Match` (or missing ETag), perform a lightweight
-            // pre-upload `stat` check when modifying an existing file so external edits are detected.
+            // For backends without server-side `If-Match` (or weak/missing ETag), perform a
+            // lightweight pre-upload `stat` check when modifying an existing file so external
+            // edits are detected without tripping RFC 7232 weak-ETag 412 false conflicts.
             let mut preflight_conflict: Option<String> = None;
             if check_conflict && base_captured {
                 if let Ok(live_md) = core.backend.stat(remote_path) {
                     let etag_changed = match (base_etag, live_md.etag.as_deref()) {
-                        (Some(b), Some(l)) => b != l,
+                        (Some(b), Some(l)) => normalize_etag_weak(b) != normalize_etag_weak(l),
                         _ => false,
                     };
                     let mtime_changed = base_mtime.is_some_and(|m| m != live_md.last_write_time);
@@ -2341,7 +2372,9 @@ impl<B: StorageBackend> StagingManager<B> {
                         && !st.uploading
                     {
                         st.close_active_file();
-                        core.total_staged_bytes.fetch_sub(st.size, Ordering::SeqCst);
+                        let sz = st.size;
+                        st.size = 0;
+                        core.total_staged_bytes.fetch_sub(sz, Ordering::SeqCst);
                         remove_stage_files(&st.local_path);
                         drop(st);
                         if map
@@ -3571,15 +3604,24 @@ mod tests {
         mgr.on_handle_closed(88);
         gate_start.wait();
 
-        // 2. While v1 is uploading, delete & recreate the exact same file_id (88)
-        let _ = mgr.discard(88);
+        // 2. While v1 is uploading, delete must wait for v1's in-flight upload to settle
+        //    so v1 cannot resurrect a deleted file or overwrite the newly recreated v2!
+        let gate_finish_bg = gate_finish.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            gate_finish_bg.wait();
+        });
+        let existed_remote = mgr.discard(88);
+        releaser.join().unwrap();
+        assert!(
+            existed_remote,
+            "discard must observe exists_on_remote=true after awaiting in-flight upload so VFS deletes it remotely"
+        );
+
+        // 3. Recreate the exact same file_id (88) -> clean new entry with zero interference from v1!
         mgr.create_new_staged(88, "/reborn.txt").unwrap();
         mgr.write_at(88, "/reborn.txt", &empty_md, 0, false, false, b"REBORN-NEW-DATA", true)
             .unwrap();
-
-        // 3. Let old v1 upload finish -> must NOT clobber or evict the new entry!
-        gate_finish.wait();
-        std::thread::sleep(Duration::from_millis(80));
         let mut read_back = vec![0u8; 32];
         let n = mgr.read_at(88, 0, &mut read_back).unwrap().unwrap();
         assert_eq!(&read_back[..n], b"REBORN-NEW-DATA");
@@ -3666,6 +3708,171 @@ mod tests {
         mgr.on_handle_closed_ex(91, true, true);
         assert!(mgr.flush_all(Duration::from_secs(3)));
         assert_eq!(fs::read(remote_root.join("shared.bin")).unwrap(), b"world!");
+
+        drop(mgr);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn weak_etag_skips_if_match_and_promotes_cleanly_without_false_conflict() {
+        struct WeakEtagBackend {
+            live_etag: Mutex<String>,
+            live_mtime: u64,
+            saw_if_match: AtomicUsize,
+            payload: Mutex<Vec<u8>>,
+        }
+        impl StorageBackend for WeakEtagBackend {
+            fn write_strategy(&self) -> WriteStrategy {
+                WriteStrategy::StageAndUpload
+            }
+            fn supports_conditional_put(&self) -> bool {
+                true
+            }
+            fn stat(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                let len = self.payload.lock().unwrap().len() as u64;
+                Ok(RemoteMetadata {
+                    kind: EntryKind::File,
+                    size: len,
+                    read_only: false,
+                    creation_time: self.live_mtime,
+                    last_access_time: self.live_mtime,
+                    last_write_time: self.live_mtime,
+                    etag: Some(self.live_etag.lock().unwrap().clone()),
+                })
+            }
+            fn list_dir(&self, _rel_path: &str) -> BackendResult<Vec<crate::backend::RemoteEntry>> {
+                Ok(Vec::new())
+            }
+            fn read_at(&self, _rel_path: &str, offset: u64, buf: &mut [u8]) -> BackendResult<usize> {
+                let p = self.payload.lock().unwrap();
+                if offset as usize >= p.len() {
+                    return Ok(0);
+                }
+                let slice = &p[offset as usize..];
+                let n = slice.len().min(buf.len());
+                buf[..n].copy_from_slice(&slice[..n]);
+                Ok(n)
+            }
+            fn create_dir(&self, _rel_path: &str) -> BackendResult<RemoteMetadata> {
+                Err(BackendError::Unsupported)
+            }
+            fn remove_file(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn remove_dir(&self, _rel_path: &str) -> BackendResult<()> {
+                Ok(())
+            }
+            fn is_dir_empty_for_delete(&self, _rel_path: &str) -> BackendResult<bool> {
+                Ok(true)
+            }
+            fn rename(&self, _s: &str, _d: &str, _o: bool) -> BackendResult<()> {
+                Ok(())
+            }
+            fn put_staged_file(
+                &self,
+                rel_path: &str,
+                staged_path: &Path,
+                expected_size: u64,
+            ) -> BackendResult<RemoteMetadata> {
+                self.put_staged_file_conditional(rel_path, staged_path, expected_size, None, None)
+            }
+            fn put_staged_file_conditional(
+                &self,
+                _rel_path: &str,
+                staged_path: &Path,
+                _expected_size: u64,
+                expected_etag: Option<&str>,
+                _lock_token: Option<&str>,
+            ) -> BackendResult<RemoteMetadata> {
+                if let Some(et) = expected_etag {
+                    self.saw_if_match.fetch_add(1, Ordering::SeqCst);
+                    if et.trim().starts_with("W/") {
+                        return Err(BackendError::Conflict(String::from("RFC7232 weak If-Match 412")));
+                    }
+                }
+                let data = fs::read(staged_path).unwrap();
+                let sz = data.len() as u64;
+                *self.payload.lock().unwrap() = data;
+                Ok(RemoteMetadata {
+                    kind: EntryKind::File,
+                    size: sz,
+                    read_only: false,
+                    creation_time: self.live_mtime,
+                    last_access_time: self.live_mtime,
+                    last_write_time: self.live_mtime,
+                    etag: Some(String::from("W/\"same-sec-tag\"")),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "velomount_stage_weak_etag_{}",
+            now_filetime()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_root = tmp.join("stage");
+        let backend = Arc::new(WeakEtagBackend {
+            // Simulate Apache promoting W/"same-sec-tag" -> "same-sec-tag" after 1 second
+            live_etag: Mutex::new(String::from("\"same-sec-tag\"")),
+            live_mtime: 133_500_000_000_000_000,
+            saw_if_match: AtomicUsize::new(0),
+            payload: Mutex::new(b"v1-body".to_vec()),
+        });
+        let meta = Arc::new(MetadataCache::new(MetadataCacheConfig::default()));
+        let sem = Arc::new(IoSemaphore::new(2));
+        let chunks = Arc::new(ChunkCache::new(
+            backend.clone(),
+            sem,
+            ChunkCacheConfig::default(),
+        ));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let c_hook = conflicts.clone();
+        let mgr = StagingManager::new(
+            backend.clone(),
+            meta,
+            chunks,
+            StagingConfig {
+                staging_dir: Some(stage_root),
+                upload_workers: 1,
+                min_free_disk_bytes: 0,
+                conflict_protection: true,
+                on_upload_conflict: Some(Arc::new(move |_, _, _| {
+                    c_hook.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..StagingConfig::default()
+            },
+        )
+        .unwrap();
+
+        let weak_base_md = RemoteMetadata {
+            kind: EntryKind::File,
+            size: 7,
+            read_only: false,
+            creation_time: backend.live_mtime,
+            last_access_time: backend.live_mtime,
+            last_write_time: backend.live_mtime,
+            etag: Some(String::from("W/\"same-sec-tag\"")),
+        };
+        let _ = mgr
+            .overwrite_staged(701, "/doc.txt", Some(&weak_base_md), false)
+            .unwrap();
+        mgr.mark_writer_handle(701);
+        mgr.write_at(701, "/doc.txt", &weak_base_md, 0, false, false, b"v2-body", true)
+            .unwrap();
+        mgr.on_handle_closed_ex(701, true, true);
+        assert!(mgr.flush_all(Duration::from_secs(5)));
+
+        assert_eq!(
+            backend.saw_if_match.load(Ordering::SeqCst),
+            0,
+            "Weak ETag must NOT be sent in If-Match header"
+        );
+        assert_eq!(
+            conflicts.load(Ordering::SeqCst),
+            0,
+            "Weak->Strong ETag promotion on unchanged file must not create a false conflict copy"
+        );
+        assert_eq!(*backend.payload.lock().unwrap(), b"v2-body");
 
         drop(mgr);
         let _ = fs::remove_dir_all(&tmp);
