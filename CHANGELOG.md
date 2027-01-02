@@ -5,6 +5,36 @@ VeloMount의 버전별 주요 성능 개선, 기능 추가 및 버그 수정 내
 
 ---
 
+## [v0.1.11] - 2027-01-02
+
+### Added / 주요 기능 추가
+- **Japanese (`ja` / `日本語`) & Traditional Chinese (`zh-TW` / `繁體中文`) UI, Lazy Locale Loading & 5-Language READMEs:**
+  - Expanded built-in UI localization from 3 to **5 languages** (`English`, `한국어`, `日本語`, `简体中文`, `繁體中文`) with complete 625-key catalogs (`ja.json`, `zh-TW.json`), 100% key/placeholder parity, and zero-clipping GDI layout verification across every window and all 11 protocol panels.
+  - Extended automatic Windows `LANGID` detection for Japanese (`ja-JP`) and Traditional Chinese (`zh-TW` / `zh-HK` / `zh-MO` / `zh-Hant`) alongside native ClearType font probing (`Yu Gothic UI` for `ja`, `Microsoft JhengHei UI` for `zh-TW`).
+  - Switched `i18n.rs` to per-locale lazy JSON parsing (`OnceLock` per language) so unused language catalogs consume zero heap memory while idling in the system tray (`~2.4 MiB` verified resident Working Set).
+  - Added localized `README.ja.md`, `README.zh-CN.md`, and `README.zh-TW.md` with unified 5-language top navigation, conditional Japanese/Chinese Inno Setup installer localization, and portable ZIP bundling.
+- **일본어 (`ja` / `日本語`) · 중국어 번체 (`zh-TW` / `繁體中文`) UI 추가, 다국어 지연 로딩 & 5개 언어 README 완비:**
+  - 내장 UI 지원 언어를 기존 3종에서 **5개 언어**(`English`, `한국어`, `日本語`, `简体中文`, `繁體中文`)로 확장했습니다(`ja.json`, `zh-TW.json` 625키 전체 번역, 키/플레이스홀더 100% 일치 및 전 화면 픽셀 클리핑 0건 검증).
+  - 일본어(`ja-JP`) 및 대만·홍콩·마카오 번체(`zh-TW`/`zh-HK`/`zh-MO`/`zh-Hant`) Windows `LANGID` 자동 감지와 로캘별 네이티브 ClearType 폰트(`Yu Gothic UI`, `Microsoft JhengHei UI`) 실시간 전환을 적용했습니다.
+  - `i18n.rs`를 로캘별 지연 로딩(`OnceLock`) 구조로 개선해 사용하지 않는 언어 파일이 트레이 상주 메모리를 차지하지 않도록 최적화했습니다(창 종료 후 상주 메모리 **`2.4 MiB`** 실측).
+  - `README.ja.md`, `README.zh-CN.md`, `README.zh-TW.md` 3종을 신규 작성하고 5개 언어 상단 스위처, Inno Setup 일본어/중국어 인스톨러 조건부 번역 및 포터블 ZIP 번들을 일괄 정비했습니다.
+
+### Bug Fixes / 버그 수정
+- **WebDAV Streaming Upload Integrity, SFTP Flush-to-Read Serialization, ETag/Ghost-File & L2 Cache Reliability (7 Core Fixes):**
+  - **WebDAV Streaming `PUT` (`> 256 KiB`):** Replaced Windows `File::try_clone()` + `stream_position()` (which could race with `ReadFile` via non-atomic `SetFilePointerEx` and silently rewind/duplicate 4 KiB) with a single-owner 64 KiB `ProgressFileStream` and lock-free `AtomicU64` progress tracking, plus keep-alive drop retry and authoritative post-`PUT` `stat` refresh.
+  - **SFTP Write-Close Concurrency:** Kept per-path mutexes registered in `write_handles` until `close_clean()` commits all buffered/pipelined writes so concurrent readers (e.g., Windows Defender scans) serialize instead of caching partial remote bytes.
+  - **WebDAV Weak ETag & Staging Ghost-File Defense:** Stopped sending Weak ETags (`W/"..."`) in `If-Match` headers (eliminating RFC 7232 `412` false-conflict storms), normalized Weak-to-Strong ETag promotion in preflight checks, and made `discard()` wait for in-flight uploads to prevent ghost file resurrection and stale-generation overwrites.
+  - **WebDAV RFC 4918 Lock Handling:** Retried `Overwrite: T` `MOVE` / `DELETE` once without `If:` on stale self-lock `412` responses (while strictly preserving peer `423 Locked` protection) and cleared stale replaced-destination locks on rename.
+  - **L2 SSD Block Cache & VFS Freshness:** Normalized Weak ETag prefixes in `compute_block_key()` to preserve remount hit rates, and added surgical per-path `invalidate_path()` on writes, renames, and deletes to prevent same-second same-size stale reads.
+  - **Cloud `read_at` EOF Contract:** Clamped read ranges to live `stat` size on OpenDAL short-range errors to uphold `StorageBackend` EOF guarantees.
+- **WebDAV 대용량 스트리밍 무결성, SFTP 플러시 동시성, ETag/유령 파일 & L2 캐시 핵심 버그 7건 수정:**
+  - **WebDAV 스트리밍 `PUT`(`> 256 KiB`):** Windows에서 `File::try_clone()` + `stream_position()`이 `ReadFile`과 경합해 4 KiB가 되감기·중복되던 문제를 단일 소유 64 KiB `ProgressFileStream` + `AtomicU64`로 근본 수정하고 keep-alive 끊김 재시도 및 업로드 직후 `stat` 갱신을 보강했습니다.
+  - **SFTP 쓰기 종료 시 동시 읽기 보호:** `close_clean()`이 모든 파이프라인 쓰기를 완료할 때까지 경로 락을 유지해 Windows Defender 등의 동시 읽기가 불완전한 데이터를 캐시하지 않도록 수정했습니다.
+  - **WebDAV Weak ETag 오탐 충돌 & 유령 파일 부활 방지:** `If-Match`에 Weak ETag(`W/"..."`)를 전송하지 않고, `discard()`가 진행 중 업로드를 대기하도록 보강해 삭제한 파일이 되살아나거나 구버전으로 덮어씌워지는 현상을 차단했습니다.
+  - **WebDAV RFC 4918 잠금 복구 & L2 SSD 캐시 정합성:** 만료된 자기 잠금 `412` 시 `Overwrite: T` `MOVE`/`DELETE` 1회 자동 재시도(타인 잠금 `423` 유지), L2 캐시 Weak ETag 키 정규화 및 쓰기·리네임·삭제 시 경로별 즉시 무효화(`invalidate_path`), 클라우드 `read_at` EOF 클램핑을 적용했습니다.
+
+---
+
 ## [v0.1.10] - 2026-12-31
 
 ### Added / 주요 기능 추가
