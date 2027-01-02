@@ -10431,6 +10431,30 @@ mod tests {
             "zh-CN must resolve to a native Simplified Chinese UI font, got {zh_face}"
         );
 
+        crate::i18n::set_language_preference("zh-TW");
+        st.refresh_fonts_if_locale_changed();
+        assert_eq!(st.fonts.locale, "zh-TW");
+        let zh_tw_face = crate::fluent_ui::resolve_ui_font_family("zh-TW");
+        assert!(
+            matches!(
+                zh_tw_face,
+                "Microsoft JhengHei UI" | "Microsoft JhengHei" | "PMingLiU"
+            ),
+            "zh-TW must resolve to a native Traditional Chinese UI font, got {zh_tw_face}"
+        );
+
+        crate::i18n::set_language_preference("ja");
+        st.refresh_fonts_if_locale_changed();
+        assert_eq!(st.fonts.locale, "ja");
+        let ja_face = crate::fluent_ui::resolve_ui_font_family("ja");
+        assert!(
+            matches!(
+                ja_face,
+                "Yu Gothic UI" | "Meiryo UI" | "Meiryo" | "MS UI Gothic"
+            ),
+            "ja must resolve to a native Japanese UI font, got {ja_face}"
+        );
+
         // 2. Mount mode defaults to Network, marks dirty on change, saves & reloads LocalDisk
         let prof = DriveProfile {
             id: String::from("mm-ui-test"),

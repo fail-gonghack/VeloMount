@@ -1,17 +1,17 @@
 # VeloMount
 
-**English** | [한국어](./README.ko.md) | [Changelog](./CHANGELOG.md)
+**English** | [한국어](./README.ko.md) | [日本語](./README.ja.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [Changelog](./CHANGELOG.md)
 
 [![CI](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml/badge.svg)](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml)
 [![Download Latest](https://img.shields.io/github/v/release/fail-gonghack/VeloMount?color=0078D4&label=download)](https://github.com/fail-gonghack/VeloMount/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#easy-3-step-setup-for-beginners)
-[![Languages: English, Korean, Simplified Chinese](https://img.shields.io/badge/languages-English%20%7C%20한국어%20%7C%20简体中文-109E60.svg)](#supported-languages)
+[![Languages: English, Korean, Japanese, Simplified Chinese, Traditional Chinese](https://img.shields.io/badge/languages-English%20%7C%20한국어%20%7C%20日本語%20%7C%20简体中文%20%7C%20繁體中文-109E60.svg)](#supported-languages)
 [![Feedback & Discussions](https://img.shields.io/badge/feedback-Issues%20%26%20Discussions-8A2BE2.svg)](#feedback--community)
 
 **VeloMount** is an ultra-lightweight, ad-free, open-source (`Apache-2.0`) remote storage drive mounter built natively for Windows in Rust.
 
-**Supported Languages:** **English**, **Korean (한국어)**, **Simplified Chinese (简体中文)** — automatically detected from your Windows UI language, with instant in-app switching (no restart required).
+**Supported Languages:** **English**, **Korean (한국어)**, **Japanese (日本語)**, **Simplified Chinese (简体中文)**, **Traditional Chinese (繁體中文)** — automatically detected from your Windows UI language, with instant in-app switching (no restart required).
 
 It connects directly to the Windows kernel via the native UTF-16 **WinFsp** API — eliminating POSIX FUSE translation layers, browser-based UI bloat, subscription walls, and Windows Explorer freezes — while keeping idle tray memory at **`~3.4 MiB`**.
 
@@ -31,14 +31,14 @@ To display remote folders as drive letters in Windows Explorer, install the free
 
 **Step 2. Download & Run VeloMount**
 👉 Go to the [VeloMount Releases page](https://github.com/fail-gonghack/VeloMount/releases/latest) and choose either option:
-- **Standard Installer (Recommended):** Run `velomount-v0.1.10-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
-- **Portable ZIP (No Install):** Extract `velomount-v0.1.10-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
+- **Standard Installer (Recommended):** Run `velomount-v0.1.11-windows-x64-setup.exe` and follow the wizard *(installs per-user by default — no administrator UAC prompt needed)*.
+- **Portable ZIP (No Install):** Extract `velomount-v0.1.11-windows-x64-portable.zip` anywhere and double-click `velomount.exe`.
 
 > **Seeing a blue "Windows protected your PC" (SmartScreen) popup?**
 > Early open-source releases are not signed with a paid EV certificate yet, so Windows may show a standard warning. Click **More info** on the left, then click **Run anyway**.
 
 **Step 3. Connect Your Drive**
-1. Launching VeloMount opens the main Dashboard window directly *(matching your Windows UI language — English, Korean, or Simplified Chinese — with instant switching from the bottom-right Language selector; Windows logon auto-start uses `--minimized` to stay quietly in the tray)*.
+1. Launching VeloMount opens the main Dashboard window directly *(matching your Windows UI language — English, Korean, Japanese, Simplified Chinese, or Traditional Chinese — with instant switching from the bottom-right Language selector; Windows logon auto-start uses `--minimized` to stay quietly in the tray)*.
 2. Click **Add Drive**, select your service (SFTP, NAS SMB/WebDAV, OneDrive, S3, etc.), and enter your server/account details.
 3. Click **Test Connection** to verify connectivity, then click **Save & Connect** — your new drive will appear immediately in File Explorer with VeloMount's drive icon!
    *(Closing the window with `X` does not disconnect your drives; VeloMount stays quietly in the tray, and you can reopen the Dashboard, connect/disconnect, refresh caches, or manage locks anytime from the tray icon.)*
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 Verify your downloaded VeloMount archive or installer against `SHA256SUMS.txt` from the release page:
 ```powershell
-Get-FileHash .\velomount-v0.1.10-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.11-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -66,7 +66,7 @@ Get-FileHash .\velomount-v0.1.10-windows-x64-portable.zip -Algorithm SHA256
 | --- | --- | --- |
 | **Kernel Bridge** | Custom **`winfsp-dl`** (Zero-SDK, Zero-Dependency Rust FFI) | Talks directly to `FSP_FILE_SYSTEM_INTERFACE` in native UTF-16 (no POSIX FUSE layer). Compiles with plain `cargo build` (no WinFsp SDK `.h`/`.lib` or `bindgen`). Every C callback is wrapped in `catch_unwind`. |
 | **VFS & Cache Engine** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% memory-safe virtual filesystem isolating Windows Explorer from network latency via shell-spam negative caching (`0` remote RPCs for `desktop.ini`/`Thumbs.db`), thumbnail-storm concurrency semaphores, adaptive 2-tier chunk caching (`256 KiB` random seeks → `4 MiB` sequential + Read-Ahead), and post-flush small-file Write-Through caching. |
-| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, locale-aware `Segoe UI` / `Malgun Gothic` / `Microsoft YaHei UI` fonts, per-profile Network Drive / Local Disk mount mode, dark/light sync, custom Fluent popup menus, Remote Folder Browser, live transfer throughput/progress, in-memory Activity Log, mDNS LAN discovery, and live **English / Korean / Simplified Chinese** i18n via [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
+| **Desktop & Tray UI** | Pure **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Zero Electron, zero WebView2, zero bundled fonts or proprietary UI toolkits. Native Windows 11 Fluent 2-view design (`Segoe Fluent Icons` / `Segoe MDL2 Assets` runtime probe, locale-aware `Segoe UI` / `Malgun Gothic` / `Yu Gothic UI` / `Microsoft YaHei UI` / `Microsoft JhengHei UI` fonts, per-profile Network Drive / Local Disk mount mode, dark/light sync, custom Fluent popup menus, Remote Folder Browser, live transfer throughput/progress, in-memory Activity Log, mDNS LAN discovery, and live **English / Korean / Japanese / Simplified Chinese / Traditional Chinese** lazy-loaded i18n via [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)). Closing Settings destroys all windows (`DestroyWindow`) and drops resident RAM to **`~3.4 MiB`** while mounted drives keep running. |
 | **Protocols & Crypto** | Pure-Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | Dual-Plane pipelined SFTP (dedicated Metadata + multi-TCP Data lanes, 64-deep raw `SSH_FXP_READ`/`WRITE`, `AES-256-GCM` default + `ChaCha20` Low-Spec mode), plus pure-Rust native **Microsoft Graph v1.0 OneDrive**, **Dropbox HTTP API v2**, **SMB 2.1/3.0**, and **NFS v3** clients. Single audited `ring` crypto stack — no OpenSSL, no `aws-lc-rs`, **0 copyleft crates** across all 316 dependencies. |
 | **Credential & Host Security** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 Pinning** | Zero plaintext secrets on disk (`%APPDATA%\VeloMount\profiles.json` stores DPAPI ciphertext only). Blind `accept-all` modes are disallowed; SSH secondary Data lanes enforce Anti-Split-MITM host-key pinning; malicious remote filenames (`..`, ADS, `CON`/`NUL`) and FTP Bounce SSRF are blocked. |
 
@@ -149,9 +149,11 @@ All numbers below are reproducible with `cargo run --release -p velomount-core -
 
 - **English** (`en.json`, canonical fallback)
 - **Korean / 한국어** (`ko.json`)
+- **Japanese / 日本語** (`ja.json`)
 - **Simplified Chinese / 简体中文** (`zh-CN.json`)
+- **Traditional Chinese / 繁體中文** (`zh-TW.json`)
 
-VeloMount detects your Windows display language automatically on launch and lets you switch anytime from the Dashboard bottom bar (`Auto / English / 한국어 / 简体中文`). Adding a new language only requires translating a single JSON file in [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) — PRs for additional languages are welcome!
+VeloMount detects your Windows display language automatically on launch and lets you switch anytime from the Dashboard bottom bar (`Auto / English / 한국어 / 日本語 / 简体中文 / 繁體中文`). Unused language catalogs are loaded lazily so they consume zero idle memory. Adding a new language only requires translating a single JSON file in [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) — PRs for additional languages are welcome!
 
 ---
 

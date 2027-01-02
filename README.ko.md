@@ -1,17 +1,17 @@
 # VeloMount
 
-[English](./README.md) | **한국어** | [변경 이력 (패치노트)](./CHANGELOG.md)
+[English](./README.md) | **한국어** | [日本語](./README.ja.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [변경 이력 (패치노트)](./CHANGELOG.md)
 
 [![CI](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml/badge.svg)](https://github.com/fail-gonghack/VeloMount/actions/workflows/ci.yml)
 [![최신 릴리스 다운로드](https://img.shields.io/github/v/release/fail-gonghack/VeloMount?color=0078D4&label=download)](https://github.com/fail-gonghack/VeloMount/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg)](#처음-사용하시나요-3단계-간단-설치)
-[![지원 언어: 한국어, 영어, 중국어 간체](https://img.shields.io/badge/지원%20언어-한국어%20%7C%20English%20%7C%20简体中文-109E60.svg)](#지원-언어)
+[![지원 언어: 한국어, 영어, 일본어, 중국어 간체, 중국어 번체](https://img.shields.io/badge/지원%20언어-한국어%20%7C%20English%20%7C%20日本語%20%7C%20简体中文%20%7C%20繁體中文-109E60.svg)](#지원-언어)
 [![피드백 및 질문](https://img.shields.io/badge/피드백-이슈%20및%20Discussions-8A2BE2.svg)](#피드백-및-소통-창구)
 
 **VeloMount**는 Rust로 처음부터 Windows 환경에 맞춰 네이티브로 설계한 광고 없는 초경량 오픈소스(`Apache-2.0`) 원격 스토리지 드라이브 마운트 프로그램입니다.
 
-**지원 언어:** **한국어**, **영어 (English)**, **중국어 간체 (简体中文)** — Windows 표시 언어를 자동 감지하며, 앱 하단 메뉴에서 재시작 없이 실시간 전환할 수 있습니다.
+**지원 언어:** **한국어**, **영어 (English)**, **일본어 (日本語)**, **중국어 간체 (简体中文)**, **중국어 번체 (繁體中文)** — Windows 표시 언어를 자동 감지하며, 앱 하단 메뉴에서 재시작 없이 실시간 전환할 수 있습니다.
 
 POSIX FUSE 호환 계층이나 무거운 브라우저 기반 UI 없이 **WinFsp Native UTF-16 API**와 직접 연동하여, 평시 **`~3.4 MiB`** 메모리로 트레이에 상주하면서도 Windows 탐색기 프리징 없이 11종의 클라우드·NAS·사내 서버 스토리지를 쾌적하게 마운트합니다.
 
@@ -31,14 +31,14 @@ Windows 탐색기에 원격 드라이브를 표시하려면 무료 오픈소스 
 
 **2단계. VeloMount 다운로드 및 실행**
 👉 [VeloMount 다운로드 페이지(Releases)](https://github.com/fail-gonghack/VeloMount/releases/latest)에서 편한 방식 하나를 선택하세요.
-- **일반 설치형 (초보자 추천):** `velomount-v0.1.10-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
-- **무설치 포터블:** `velomount-v0.1.10-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
+- **일반 설치형 (초보자 추천):** `velomount-v0.1.11-windows-x64-setup.exe` 실행 → 안내대로 설치 *(관리자 권한 없이 사용자 폴더에 설치 가능)*
+- **무설치 포터블:** `velomount-v0.1.11-windows-x64-portable.zip` 압축 해제 → `velomount.exe` 더블클릭
 
 > **파란색 "Windows의 PC 보호(SmartScreen)" 창이 뜨나요?**
 > 비영리 오픈소스 초기 버전에는 유료 기업용 코드 서명이 아직 적용되어 있지 않아 Windows가 확인 창을 띄울 수 있습니다. 창 왼쪽의 **`추가 정보`**를 누른 뒤 **`실행`**을 클릭하시면 정상 실행됩니다.
 
 **3단계. 드라이브 연결하기**
-1. VeloMount를 실행하면 메인 대시보드 창이 바로 열립니다. *(Windows 표시 언어를 자동 감지하여 한국어·영어·중국어 간체로 실행되며, 대시보드 오른쪽 아래 언어 메뉴에서 재시작 없이 실시간 전환할 수 있습니다. Windows 자동 시작 시에는 `--minimized`로 트레이에서 조용히 실행됩니다.)*
+1. VeloMount를 실행하면 메인 대시보드 창이 바로 열립니다. *(Windows 표시 언어를 자동 감지하여 한국어·영어·일본어·중국어 간체·중국어 번체로 실행되며, 대시보드 오른쪽 아래 언어 메뉴에서 재시작 없이 실시간 전환할 수 있습니다. Windows 자동 시작 시에는 `--minimized`로 트레이에서 조용히 실행됩니다.)*
 2. **`+ 드라이브 추가`**를 누르고 사용 중인 서비스(SFTP, NAS SMB/WebDAV, OneDrive, S3 등)와 서버·계정 정보를 입력합니다.
 3. **`연결 테스트`**로 접속을 확인한 뒤 **`저장 후 연결`**을 누르면 Windows 탐색기에 VeloMount 로고 아이콘과 함께 새 드라이브가 바로 나타납니다.
    *(창을 `X`로 닫아도 드라이브 연결은 끊기지 않고 트레이에서 조용히 유지되며, 트레이 아이콘 클릭·우클릭으로 언제든 대시보드 열기·연결·해제·캐시 새로고침·잠금 관리를 할 수 있습니다.)*
@@ -53,7 +53,7 @@ winget install -e --id WinFsp.WinFsp
 
 릴리스 페이지의 `SHA256SUMS.txt`와 다운로드한 파일 해시 비교:
 ```powershell
-Get-FileHash .\velomount-v0.1.10-windows-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\velomount-v0.1.11-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 </details>
@@ -66,7 +66,7 @@ Get-FileHash .\velomount-v0.1.10-windows-x64-portable.zip -Algorithm SHA256
 | --- | --- | --- |
 | **커널 브리지** | 자체 구현 **`winfsp-dl`** (Zero-SDK · Zero-Dependency Rust FFI) | POSIX FUSE 변환 없이 Windows 커널(`FSP_FILE_SYSTEM_INTERFACE`)과 UTF-16으로 직결됩니다. WinFsp SDK(`.h`/`.lib`)나 `bindgen` 없이 순수 `cargo build`로 컴파일되며, 모든 C 콜백 경계를 `catch_unwind`로 보호합니다. |
 | **VFS & 캐시 엔진** | **`velomount-core`** (`#![forbid(unsafe_code)]`) | 100% 메모리 안전 Rust로 탐색기 프리징을 원천 차단합니다. 탐색기 스팸 네거티브 캐시(`desktop.ini`/`Thumbs.db` 등 원격 RPC `0`회), 썸네일 폭주 동시성 세마포어, **2단계 적응형 청크 캐시**(`256 KiB` 랜덤 시크 → `4 MiB` 순차 + Read-Ahead 자동 승격), 원격 플러시 검증 기반 **소형 파일 Write-Through 캐시**(`<= 1 MiB`)를 통합했습니다. |
-| **데스크톱 & 트레이 UI** | 순수 **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Electron·WebView2·상주 GPU 프레임워크 없이 네이티브 Windows 11 Fluent 2-뷰 UI를 구현했습니다(OS 내장 `Segoe Fluent Icons`/`Segoe MDL2 Assets` 런타임 프로브, 로캘별 `Segoe UI`/`Malgun Gothic`/`Microsoft YaHei UI` 자동 선택, 프로필별 네트워크 드라이브/로컬 디스크 마운트 모드, 다크/라이트 실시간 동기화, 커스텀 Fluent 팝업 메뉴, 원격 폴더 브라우저, 실시간 전송 속도·업로드 진행률, 인메모리 활동 로그 뷰어, mDNS LAN 자동 검색, [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 기반 실시간 **한국어/영어/중국어 간체** 다국어 전환). 설정 창을 닫으면 모든 창을 즉시 파괴(`DestroyWindow`)해 마운트를 유지한 채 **`~3.4 MiB`**로 상주합니다. |
+| **데스크톱 & 트레이 UI** | 순수 **Win32** + **`dwmapi.dll`** + **`gdiplus.dll`** | Electron·WebView2·상주 GPU 프레임워크 없이 네이티브 Windows 11 Fluent 2-뷰 UI를 구현했습니다(OS 내장 `Segoe Fluent Icons`/`Segoe MDL2 Assets` 런타임 프로브, 로캘별 `Segoe UI`/`Malgun Gothic`/`Yu Gothic UI`/`Microsoft YaHei UI`/`Microsoft JhengHei UI` 자동 선택, 프로필별 네트워크 드라이브/로컬 디스크 마운트 모드, 다크/라이트 실시간 동기화, 커스텀 Fluent 팝업 메뉴, 원격 폴더 브라우저, 실시간 전송 속도·업로드 진행률, 인메모리 활동 로그 뷰어, mDNS LAN 자동 검색, [`crates/velomount-app/locales/`](./crates/velomount-app/locales/) 기반 실시간 5개 언어 지연 로딩 전환). 설정 창을 닫으면 모든 창을 즉시 파괴(`DestroyWindow`)해 마운트를 유지한 채 **`~3.4 MiB`**로 상주합니다. |
 | **프로토콜 & 암호화** | 순수 Rust **`russh 0.67+`**, **`rustls 0.23`**, **`ring`**, **`Apache OpenDAL 0.60`** | 메타데이터/데이터 TCP+SSH를 물리 분리한 **Dual-Plane 파이프라이닝 SFTP**(최대 64패킷 Raw 파이프라이닝, `AES-256-GCM` 기본 + 저사양 서버용 `ChaCha20` 모드)와 외부 C 라이브러리 없는 순수 Rust 네이티브 **Microsoft Graph v1.0 OneDrive** · **Dropbox HTTP API v2** · **SMB 2.1/3.0** · **NFS v3** 클라이언트를 내장했습니다. 단일 `ring` 크립토 스택으로 OpenSSL·`aws-lc-rs`를 배제하고 전체 316개 의존성 중 **카피레프트 0건**을 유지합니다. |
 | **자격증명 & 호스트 보안** | **Windows DPAPI** + **`zeroize`** + **TOFU / SHA-256 핀 고정** | 디스크(`%APPDATA%\VeloMount\profiles.json`)에 비밀번호·개인키·토큰 평문을 일절 저장하지 않고 Windows DPAPI 암호문으로만 보관합니다. 무검증 `accept-all` 연결을 금지하며, SSH 다중 데이터 세션 **Anti-Split-MITM 지문 핀 고정**, 악성 원격 파일명(`..`, ADS, `CON`/`NUL`) 및 FTP Bounce SSRF 차단을 기본 적용했습니다. |
 
@@ -149,9 +149,11 @@ Get-FileHash .\velomount-v0.1.10-windows-x64-portable.zip -Algorithm SHA256
 
 - **한국어** (`ko.json`)
 - **영어 / English** (`en.json`, 기본 폴백)
+- **일본어 / 日本語** (`ja.json`)
 - **중국어 간체 / 简体中文** (`zh-CN.json`)
+- **중국어 번체 / 繁體中文** (`zh-TW.json`)
 
-실행 시 Windows 표시 언어를 자동으로 감지하며, 대시보드 하단 우측 언어 선택기(`자동 / English / 한국어 / 简体中文`)에서 재시작 없이 즉시 전환할 수 있습니다. 추후 다른 언어 추가 시 [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)에 JSON 파일 하나만 번역해 추가할 수 있어 다국어 기여를 환영합니다.
+실행 시 Windows 표시 언어를 자동으로 감지하며, 대시보드 하단 우측 언어 선택기(`자동 / English / 한국어 / 日本語 / 简体中文 / 繁體中文`)에서 재시작 없이 즉시 전환할 수 있습니다. 사용하지 않는 언어 파일은 지연 로딩되어 평시 상주 메모리를 차지하지 않습니다. 추후 다른 언어 추가 시 [`crates/velomount-app/locales/`](./crates/velomount-app/locales/)에 JSON 파일 하나만 번역해 추가할 수 있어 다국어 기여를 환영합니다.
 
 ---
 

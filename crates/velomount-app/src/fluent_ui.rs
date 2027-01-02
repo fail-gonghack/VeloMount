@@ -860,7 +860,9 @@ impl Drop for FluentFonts {
 }
 
 static ICON_FONT_FAMILY: OnceLock<Option<&'static str>> = OnceLock::new();
+static UI_FONT_JA: OnceLock<&'static str> = OnceLock::new();
 static UI_FONT_ZH_CN: OnceLock<&'static str> = OnceLock::new();
+static UI_FONT_ZH_TW: OnceLock<&'static str> = OnceLock::new();
 static UI_FONT_KO: OnceLock<&'static str> = OnceLock::new();
 static UI_FONT_DEFAULT: OnceLock<&'static str> = OnceLock::new();
 
@@ -897,17 +899,35 @@ fn probe_font_family_with_glyphs(
 }
 
 /// Returns the best native Windows 10/11 ClearType UI font family for `locale`.
+/// - `ja` → `Yu Gothic UI` (fallback `Meiryo UI` → `Meiryo` → `MS UI Gothic` → `Segoe UI`)
 /// - `zh-CN` → `Microsoft YaHei UI` (fallback `Microsoft YaHei` → `SimSun` → `Segoe UI`)
+/// - `zh-TW` → `Microsoft JhengHei UI` (fallback `Microsoft JhengHei` → `PMingLiU` → `Segoe UI`)
 /// - `ko` → `Malgun Gothic` (fallback `Segoe UI`)
 /// - `en` / others → `Segoe UI` (fallback `Malgun Gothic` → `Microsoft YaHei UI`)
 pub fn resolve_ui_font_family(locale: &str) -> &'static str {
     match locale {
+        "ja" => UI_FONT_JA.get_or_init(|| {
+            // Probe Japanese Hiragana, Katakana, and common Kanji (`あ`, `ア`, `設`, `接`).
+            probe_font_family_with_glyphs(
+                &["Yu Gothic UI", "Meiryo UI", "Meiryo", "MS UI Gothic", "Segoe UI"],
+                &[0x3042, 0x30A2, 0x8A2D, 0x63A5],
+                "Yu Gothic UI",
+            )
+        }),
         "zh-CN" => UI_FONT_ZH_CN.get_or_init(|| {
             // Probe Simplified-only characters (`简`, `体`, `设`, `驱`) so non-SC fonts never falsely match.
             probe_font_family_with_glyphs(
                 &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"],
                 &[0x7B80, 0x4F53, 0x8BBE, 0x9A71],
                 "Microsoft YaHei UI",
+            )
+        }),
+        "zh-TW" => UI_FONT_ZH_TW.get_or_init(|| {
+            // Probe Traditional-only characters (`繁`, `體`, `設`, `驅`) so non-TC fonts never falsely match.
+            probe_font_family_with_glyphs(
+                &["Microsoft JhengHei UI", "Microsoft JhengHei", "PMingLiU", "Segoe UI"],
+                &[0x7E41, 0x9AD4, 0x8A2D, 0x9A45],
+                "Microsoft JhengHei UI",
             )
         }),
         "ko" => UI_FONT_KO.get_or_init(|| {

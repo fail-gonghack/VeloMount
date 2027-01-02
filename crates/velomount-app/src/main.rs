@@ -210,6 +210,22 @@ fn run_self_test() -> Result<(), String> {
         assert!(conn_zh.dialog_body.contains("连接成功！"));
         assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
 
+        i18n::set_language_preference("zh-TW");
+        about_wnd::refresh_about_if_open();
+        settings_wnd::refresh_settings_if_open();
+        pump_pending_messages();
+        let conn_zh_tw = test_profile_connection(&live_prof)?;
+        assert!(conn_zh_tw.dialog_body.contains("連線成功！"));
+        assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
+
+        i18n::set_language_preference("ja");
+        about_wnd::refresh_about_if_open();
+        settings_wnd::refresh_settings_if_open();
+        pump_pending_messages();
+        let conn_ja = test_profile_connection(&live_prof)?;
+        assert!(conn_ja.dialog_body.contains("接続に成功しました！"));
+        assert!(get_control_text(notice_ctrl).contains(WINFSP_FLOSS_NOTICE));
+
         i18n::set_language_preference("ko");
         about_wnd::refresh_about_if_open();
         settings_wnd::refresh_settings_if_open();

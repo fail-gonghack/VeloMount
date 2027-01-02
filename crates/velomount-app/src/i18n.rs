@@ -20,13 +20,20 @@ pub const LANG_AUTO: &str = "auto";
 /// Canonical fallback locale code.
 pub const FALLBACK_LOCALE: &str = "en";
 
-/// Metadata for a compiled-in locale catalog.
+/// Metadata for a compiled-in locale catalog (parsed lazily on first lookup).
 #[derive(Clone, Copy, Debug)]
 pub struct LocaleMeta {
     pub code: &'static str,
     pub native_name: &'static str,
     pub raw_json: &'static str,
+    cache: &'static OnceLock<HashMap<String, String>>,
 }
+
+static CATALOG_EN: OnceLock<HashMap<String, String>> = OnceLock::new();
+static CATALOG_KO: OnceLock<HashMap<String, String>> = OnceLock::new();
+static CATALOG_JA: OnceLock<HashMap<String, String>> = OnceLock::new();
+static CATALOG_ZH_CN: OnceLock<HashMap<String, String>> = OnceLock::new();
+static CATALOG_ZH_TW: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// All compiled-in UI languages. Keep `en` as the canonical fallback.
 pub const SUPPORTED_LOCALES: &[LocaleMeta] = &[
@@ -34,42 +41,52 @@ pub const SUPPORTED_LOCALES: &[LocaleMeta] = &[
         code: "en",
         native_name: "English",
         raw_json: include_str!("../locales/en.json"),
+        cache: &CATALOG_EN,
     },
     LocaleMeta {
         code: "ko",
         native_name: "한국어",
         raw_json: include_str!("../locales/ko.json"),
+        cache: &CATALOG_KO,
+    },
+    LocaleMeta {
+        code: "ja",
+        native_name: "日本語",
+        raw_json: include_str!("../locales/ja.json"),
+        cache: &CATALOG_JA,
     },
     LocaleMeta {
         code: "zh-CN",
         native_name: "简体中文",
         raw_json: include_str!("../locales/zh-CN.json"),
+        cache: &CATALOG_ZH_CN,
+    },
+    LocaleMeta {
+        code: "zh-TW",
+        native_name: "繁體中文",
+        raw_json: include_str!("../locales/zh-TW.json"),
+        cache: &CATALOG_ZH_TW,
     },
 ];
 
-type CatalogMap = HashMap<&'static str, HashMap<String, String>>;
-
-static CATALOGS: OnceLock<CatalogMap> = OnceLock::new();
 static ACTIVE_STATE: OnceLock<RwLock<ActiveLang>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 struct ActiveLang {
-    /// Persisted preference (`"auto"` or a locale code such as `"en"`, `"ko"`).
+    /// Persisted preference (`"auto"` or a locale code such as `"en"`, `"ko"`, `"ja"`).
     preference: String,
     /// Resolved active locale code in `SUPPORTED_LOCALES`.
     resolved: &'static str,
 }
 
-fn catalogs() -> &'static CatalogMap {
-    CATALOGS.get_or_init(|| {
-        let mut map = HashMap::with_capacity(SUPPORTED_LOCALES.len());
-        for loc in SUPPORTED_LOCALES {
-            let parsed: HashMap<String, String> = serde_json::from_str(loc.raw_json)
-                .unwrap_or_else(|e| panic!("invalid locale JSON for '{}': {e}", loc.code));
-            map.insert(loc.code, parsed);
-        }
-        map
-    })
+/// Lazily parses and caches a single locale catalog on first access so unused languages
+/// consume zero heap memory while VeloMount idles in the system tray.
+fn catalog_for(locale_code: &str) -> Option<&'static HashMap<String, String>> {
+    let loc = SUPPORTED_LOCALES.iter().find(|l| l.code == locale_code)?;
+    Some(loc.cache.get_or_init(|| {
+        serde_json::from_str(loc.raw_json)
+            .unwrap_or_else(|e| panic!("invalid locale JSON for '{}': {e}", loc.code))
+    }))
 }
 
 fn active_state() -> &'static RwLock<ActiveLang> {
@@ -83,14 +100,16 @@ fn active_state() -> &'static RwLock<ActiveLang> {
 
 /// Maps a Win32 `LANGID` (`GetUserDefaultUILanguage`) to the best matching compiled-in locale code.
 ///
-/// Only Simplified Chinese (`SUBLANG_CHINESE_SIMPLIFIED` 0x02 / `SUBLANG_CHINESE_SINGAPORE` 0x04)
-/// maps to `"zh-CN"`; Traditional Chinese locales (`zh-TW` / `zh-HK` / `zh-MO`) fall back to `"en"`.
+/// Distinguishes Simplified Chinese (`zh-CN` / `zh-SG` / `zh-Hans`) from Traditional Chinese
+/// (`zh-TW` / `zh-HK` / `zh-MO` / `zh-Hant`), plus Korean (`ko`) and Japanese (`ja`).
 pub(crate) fn locale_code_for_win32_lang_id(lang_id: u16) -> &'static str {
     let primary = lang_id & 0x03FF;
     let sub = (lang_id >> 10) & 0x3F;
     match primary {
         0x12 => "ko", // LANG_KOREAN
-        0x04 if matches!(sub, 0x02 | 0x04) => "zh-CN", // LANG_CHINESE (Simplified PRC / Singapore)
+        0x11 => "ja", // LANG_JAPANESE
+        0x04 if matches!(sub, 0x00 | 0x02 | 0x04) => "zh-CN", // Simplified (Neutral / PRC / Singapore)
+        0x04 if matches!(sub, 0x01 | 0x03 | 0x05 | 0x1F) => "zh-TW", // Traditional (Taiwan / HK / Macau / Hant)
         _ => FALLBACK_LOCALE,
     }
 }
@@ -189,12 +208,13 @@ pub fn t(key: &'static str) -> &'static str {
 
 /// Looks up `key` in an explicit `locale_code`, falling back to `en` and then `key`.
 pub fn t_for(locale_code: &str, key: &'static str) -> &'static str {
-    let all = catalogs();
-    if let Some(val) = all.get(locale_code).and_then(|m| m.get(key)) {
+    if let Some(val) = catalog_for(locale_code).and_then(|m| m.get(key)) {
         return val.as_str();
     }
-    if let Some(val) = all.get(FALLBACK_LOCALE).and_then(|m| m.get(key)) {
-        return val.as_str();
+    if locale_code != FALLBACK_LOCALE {
+        if let Some(val) = catalog_for(FALLBACK_LOCALE).and_then(|m| m.get(key)) {
+            return val.as_str();
+        }
     }
     key
 }
@@ -245,14 +265,12 @@ mod tests {
 
     #[test]
     fn all_locale_catalogs_match_canonical_en_keys_and_placeholders() {
-        let all = catalogs();
-        let en = all.get(FALLBACK_LOCALE).expect("canonical en.json must exist");
+        let en = catalog_for(FALLBACK_LOCALE).expect("canonical en.json must exist");
         assert!(!en.is_empty(), "en.json must not be empty");
         let en_keys: BTreeSet<&String> = en.keys().collect();
 
         for loc in SUPPORTED_LOCALES {
-            let map = all
-                .get(loc.code)
+            let map = catalog_for(loc.code)
                 .unwrap_or_else(|| panic!("missing catalog for {}", loc.code));
             let keys: BTreeSet<&String> = map.keys().collect();
 
@@ -301,11 +319,25 @@ mod tests {
             "VeloMount (활성 마운트: 3개)"
         );
 
+        assert_eq!(set_language_preference("ja"), "ja");
+        assert_eq!(t("dash.add_drive"), "ドライブ追加");
+        assert_eq!(
+            tf("tray.menu.header", &[("count", "3")]),
+            "VeloMount（接続中: 3）"
+        );
+
         assert_eq!(set_language_preference("zh-CN"), "zh-CN");
         assert_eq!(t("dash.add_drive"), "添加驱动器");
         assert_eq!(
             tf("tray.menu.header", &[("count", "3")]),
             "VeloMount（已挂载：3 个）"
+        );
+
+        assert_eq!(set_language_preference("zh-TW"), "zh-TW");
+        assert_eq!(t("dash.add_drive"), "新增磁碟機");
+        assert_eq!(
+            tf("tray.menu.header", &[("count", "3")]),
+            "VeloMount（已掛載：3 個）"
         );
 
         // Missing key safely falls back to key name without panicking
@@ -316,14 +348,17 @@ mod tests {
     }
 
     #[test]
-    fn win32_lang_id_auto_detection_distinguishes_simplified_and_traditional_chinese() {
+    fn win32_lang_id_auto_detection_distinguishes_all_supported_locales() {
         assert_eq!(locale_code_for_win32_lang_id(0x0412), "ko"); // ko-KR
+        assert_eq!(locale_code_for_win32_lang_id(0x0411), "ja"); // ja-JP
         assert_eq!(locale_code_for_win32_lang_id(0x0804), "zh-CN"); // zh-CN (PRC)
         assert_eq!(locale_code_for_win32_lang_id(0x1004), "zh-CN"); // zh-SG (Singapore)
-        assert_eq!(locale_code_for_win32_lang_id(0x0404), "en"); // zh-TW -> English fallback
-        assert_eq!(locale_code_for_win32_lang_id(0x0C04), "en"); // zh-HK -> English fallback
-        assert_eq!(locale_code_for_win32_lang_id(0x1404), "en"); // zh-MO -> English fallback
+        assert_eq!(locale_code_for_win32_lang_id(0x0004), "zh-CN"); // zh-Hans (neutral)
+        assert_eq!(locale_code_for_win32_lang_id(0x0404), "zh-TW"); // zh-TW (Taiwan)
+        assert_eq!(locale_code_for_win32_lang_id(0x0C04), "zh-TW"); // zh-HK (Hong Kong)
+        assert_eq!(locale_code_for_win32_lang_id(0x1404), "zh-TW"); // zh-MO (Macau)
+        assert_eq!(locale_code_for_win32_lang_id(0x7C04), "zh-TW"); // zh-Hant (neutral)
         assert_eq!(locale_code_for_win32_lang_id(0x0409), "en"); // en-US
-        assert_eq!(locale_code_for_win32_lang_id(0x0411), "en"); // ja-JP
+        assert_eq!(locale_code_for_win32_lang_id(0x0407), "en"); // de-DE -> English fallback
     }
 }
